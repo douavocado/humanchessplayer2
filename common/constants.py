@@ -421,6 +421,23 @@ PROGRESS_PROMOTION_BONUS = 5.0
 PROGRESS_PAWN_ADVANCE_COEFF = 0.4
 # No king-march term: measured and rejected, see move_progress_score's
 # docstring in common/board_information.py.
+# --- Repetition pricing (engine_components/human_move_logic.py:price_repetitions)
+# A candidate that would put a position on the board for the third time is
+# worth exactly a draw, whatever the material says, so it is priced at 0
+# rather than penalised. Signed on purpose: when we are losing, a repetition
+# should become the *attractive* option.
+REPETITION_DRAW_EVAL = 0
+# A move that merely repeats a position once is the setup, not the draw. It
+# takes this penalty, but only while we are winning by more than
+# REPETITION_WINNING_EVAL + this (so giving it up still leaves us better).
+# Sized to break the near-tie that starts a shuffle -- the 2026-09-05 draw
+# began with Nb5 beating Nc4 by 3cp -- without overriding a genuinely large
+# eval gap.
+REPETITION_TWOFOLD_PENALTY = 100
+# Below this eval we are not winning enough to be spending anything to avoid
+# a repetition, and may well want one.
+REPETITION_WINNING_EVAL = 150
+
 DIFFICULTY = 3 # engine difficulty
 MOUSE_QUICKNESS = 4 # number between 0 and 10. Bigger the number the slower we are with mouse movements
 RESOLUTION_SCALE = 2.0  # Set to 2.0 for 4K, 1.0 for 1080p - adjusts mouse curve point density

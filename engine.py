@@ -48,7 +48,6 @@ from common.logging import get_logger, LogLevel, LegacyLoggerAdapter
 from engine_components import simple_decisions, state, mood_manager, stockfish_move_logic, human_move_logic, decision_logic, game_character, premover, ponderer, opening_book
 
 # TODO: Intelligent premoves
-# TODO: 3-fold repetition logic
 
 class Engine:
     """ Class for engine instance.
@@ -161,6 +160,12 @@ class Engine:
             "opp_rating": None,
             "self_rating": None,
             "last_moves": None,
+            # How many times each position of the current game has already
+            # occurred, keyed by EPD (see clients/mp_original.py:position_counts).
+            # Optional: absent for callers that do not track it (the
+            # simulator, the parity harness), in which case repetition
+            # pricing simply does not engage.
+            "position_counts": None,
                            }
         self.current_board = chess.Board()
         
@@ -443,6 +448,11 @@ class Engine:
         
         san_human_move_evals = {self.current_board.san(chess.Move.from_uci(k)): v for k, v in new_human_move_evals.items()}
         self.log += "Updated human move evaluations are: {} \n".format(san_human_move_evals)
+
+        # Price repetitions before the noise goes on, so a threefold cannot be
+        # noised back into contention. No-op unless the caller supplied
+        # position_counts.
+        new_human_move_evals = human_move_logic.price_repetitions(self, self.current_board, new_human_move_evals)
         
         # To further randomise and avoid repetitional play, we cloud the evaluations further by some Gaussian noise
         # To incentivise re-evaluated moves (so that spending longer on moves actually means better judgement)

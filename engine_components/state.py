@@ -84,6 +84,11 @@ def update_info(engine, info_dic, auto_update_analytics=True):
     engine.log += "Received and updating info_dic: \n"
     engine.log += str(info_dic) + "\n"
     engine.input_info.update(info_dic)
+    # position_counts is optional (the simulator and the parity harness do not
+    # track it). A caller that stops supplying it must not inherit the
+    # previous position's -- or the previous game's -- counts.
+    if "position_counts" not in info_dic:
+        engine.input_info["position_counts"] = None
 
     # if more than one historic fen and moves are given, then use this movestack to
     # also account for repetition

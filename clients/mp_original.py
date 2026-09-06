@@ -26,7 +26,7 @@ from common.move_timing import (MOVE_DELAY, DRAG_MOVE_DELAY, CLICK_MOVE_DELAY,
                                 click_settle_sleep, drag_probability,
                                 ponder_response_wait, scramble_response_wait,
                                 resign_pause)
-from common.utils import patch_fens, check_safe_premove, scramble_fire_veto, scraped_fen_sanity_issues, InvalidPositionError, premove_render_placement, highlights_contradict_move
+from common.utils import patch_fens, check_safe_premove, scramble_fire_veto, scraped_fen_sanity_issues, InvalidPositionError, premove_render_placement, highlights_contradict_move, reconcile_position_history
 from common.logging import get_logger, LogLevel, LegacyLoggerAdapter
 
 from chessimage.image_scrape_utils import (SCREEN_CAPTURE, START_X, START_Y, STEP, capture_board, capture_top_clock, premove_is_pending,
@@ -209,6 +209,12 @@ DYNAMIC_INFO = {"fens":[],
 
 
 PONDER_DIC = {}
+
+# Uncapped mirror of the position history for the current game, as EPD strings
+# (placement + turn + castling + legal-ep, i.e. exactly what FIDE repetition
+# compares). DYNAMIC_INFO["fens"] is capped at FEN_NO_CAP, which is far too
+# short to see a threefold coming: a knight/queen shuffle spans 12+ plies.
+POSITION_HISTORY = []
 
 HOVER_SQUARE = None
 
@@ -485,6 +491,7 @@ def await_new_game(timeout=60, expected_time=None):
 def set_game(starting_time):
     ''' Once client has found game, sets up game parameters. '''
     global HOVER_SQUARE, GAME_INFO, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT
+    # POSITION_HISTORY is mutated in place (cleared, not rebound), so no global needed for it
 
     # resetting hover square
     HOVER_SQUARE = None
@@ -597,6 +604,9 @@ def set_game(starting_time):
     LOG += "Game information updated to: {} \n".format(GAME_INFO)
     # reset ponder positions
     PONDER_DIC = {}
+    # reset the full-game position history (repetition awareness)
+    POSITION_HISTORY.clear()
+    _sync_position_history()
     return True
 
 def write_log():
@@ -619,6 +629,60 @@ def update_castling_rights(new_moves: list):
         LOG += "Updating castling rights from {} to {}. \n".format(CASTLING_RIGHTS_FEN, new_rights)
         CASTLING_RIGHTS_FEN = new_rights
                     
+
+def _repetition_key(board: chess.Board) -> str:
+    """ The identity FIDE repetition compares: placement, side to move,
+        castling rights and a *legally available* en-passant square. Move
+        number and halfmove clock are deliberately excluded, which is exactly
+        what Board.epd() gives us. """
+    return board.epd()
+
+
+def _sync_position_history():
+    """ Reconciles POSITION_HISTORY (uncapped, whole game) against the rolling
+        DYNAMIC_INFO["fens"] window.
+
+        This absorbs the window rather than appending at every mutation site
+        on purpose. The scan path appends a fen and then rolls it back several
+        different ways (unconfirmed premove drawing, highlight disagreement,
+        unlinkable frame) inside the same call, so only a window that has
+        already settled is safe to record. Calling this from the move loop
+        sees exactly that, and never the transient frames.
+
+        The window is a suffix of the true history, so we find the longest
+        overlap between the tail of what we have recorded and the head of the
+        window, and splice. A history wipe (unlinkable scan) yields no overlap
+        and simply appends the new position: we lose the plies in between,
+        which under-counts repetitions. That is the safe direction to fail --
+        the worst case is the old behaviour, never a wrongly vetoed move.
+    """
+    window = [_repetition_key(chess.Board(f)) for f in DYNAMIC_INFO.get("fens", [])]
+    reconcile_position_history(POSITION_HISTORY, window)
+
+
+def position_counts() -> dict:
+    """ How many times each position of this game has already occurred, keyed
+        by _repetition_key. Handed to the engine so move selection can price a
+        repetition as the draw it actually is (see engine_components/
+        human_move_logic.py). A plain str -> int dict, so it survives the
+        engine boundary and reads cleanly in the logs. """
+    counts = {}
+    for key in POSITION_HISTORY:
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+
+
+def current_position_seen_before() -> bool:
+    """ True when the position we are about to move in has already occurred
+        earlier this game. Used to hold back the ponder fast path, which is
+        keyed on placement alone and would otherwise replay the identical
+        cached reply every time round a loop. """
+    if not DYNAMIC_INFO.get("fens"):
+        return False
+    key = _repetition_key(chess.Board(DYNAMIC_INFO["fens"][-1]))
+    # The current position is itself the last entry in POSITION_HISTORY.
+    return POSITION_HISTORY.count(key) > 1
+
 
 def update_dynamic_info_from_screenshot(move_obj: chess.Move):
     """ The second way we can update the dynamic information, from screenshots
@@ -1727,9 +1791,20 @@ def run_game(arena=False):
         # These are positions we have already considered in the past, and their
         # corresponding responses.
         own_time = DYNAMIC_INFO["self_clock_times"][-1]
+        # Record the settled window before anything reads the history.
+        _sync_position_history()
         current_board_fen = chess.Board(DYNAMIC_INFO["fens"][-1]).board_fen()
+        # PONDER_DIC is keyed on placement alone, carries no history and is
+        # cleared only at game start, so inside a repetition loop it replays
+        # the identical cached reply with no engine call at all -- which is
+        # how half the shuffle moves in the 2026-09-05 threefold were played.
+        # Once a position comes round a second time, think again.
+        repeating_now = current_position_seen_before()
+        if repeating_now and current_board_fen in PONDER_DIC:
+            LOG += ("Position has occurred before this game; skipping the ponder fast path so the "
+                    "repetition is priced properly rather than replayed from cache. \n")
         if own_time > 10:            
-            if current_board_fen in PONDER_DIC:                    
+            if current_board_fen in PONDER_DIC and not repeating_now:
                 response_dic = PONDER_DIC[current_board_fen]
                 response_uci = response_dic["move"]
                 premove = response_dic["premove"]
@@ -1750,10 +1825,12 @@ def run_game(arena=False):
                     successful = make_move(response_uci, premove=premove)
                 write_log() 
                 continue
-            elif len(DYNAMIC_INFO["fens"]) >= 2 and len(PONDER_DIC) >= 1:
+            elif len(DYNAMIC_INFO["fens"]) >= 2 and len(PONDER_DIC) >= 1 and not repeating_now:
                 # even if the position is not in ponder dic, if the last
                 # pondered move was a safe premove in the previous position,
                 # with some probability play it if it is legal move
+                # (skipped in a repeating position for the same reason as the
+                # exact hit above -- the stale move is usually the shuffle)
                 last_pondered_move_obj = chess.Move.from_uci(list(PONDER_DIC.values())[-1]["move"])
                 last_board = chess.Board(DYNAMIC_INFO["fens"][-2])
                 curr_board = chess.Board(current_board_fen)
@@ -1795,7 +1872,11 @@ def run_game(arena=False):
             # instantly and those are their SAFEST moves (2500-2800 corpus:
             # emt0 blunder rate 0.070 vs 0.077 thought) -- quality instants
             # come from preparation, not from more blind stale fires.
-            if current_board_fen in PONDER_DIC:
+            # ...unless the position has come round again, where firing the
+            # cached reply is what closes the loop. A threefold hands back a
+            # won game outright, which costs far more than the ~0.3s of clock
+            # that re-thinking spends.
+            if current_board_fen in PONDER_DIC and not repeating_now:
                 response_dic = PONDER_DIC[current_board_fen]
                 response_uci = response_dic["move"]
                 if chess.Move.from_uci(response_uci) in dummy_board.legal_moves:
@@ -1872,6 +1953,11 @@ def run_game(arena=False):
             #print("Hover process is alive:", own_hover_proc.is_alive())
             return
         input_dic = DYNAMIC_INFO.copy()
+        # Whole-game repetition counts, which DYNAMIC_INFO["fens"] is far too
+        # short to carry. Without these the engine cannot tell a repetition
+        # from any other quiet move.
+        _sync_position_history()
+        input_dic["position_counts"] = position_counts()
         input_dic["side"] = GAME_INFO["playing_side"]
         input_dic["self_initial_time"] = GAME_INFO["self_initial_time"]
         input_dic["opp_initial_time"] = GAME_INFO["opp_initial_time"]

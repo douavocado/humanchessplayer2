@@ -18,6 +18,7 @@ import numpy as np
 import chess
 
 from common.utils import extend_mate_score
+from engine_components import human_move_logic
 from common.board_information import move_progress_score, seen_position_keys
 from common.constants import (
     FLAG_RACE_TIME, FLAG_RACE_EVAL_CAP,
@@ -52,6 +53,11 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
         engine.log += "Choosing to sample {} moves from analysis object. \n".format(sample_n)
     sampled_moves = random.sample(analysis, sample_n)
     move_eval_dic = {entry["pv"][0].uci(): extend_mate_score(entry["score"].pov(board.turn).score(mate_score=2500)) for entry in sampled_moves}
+    # move_progress_score below already penalises A-B-A shuffles, but only as
+    # far back as the 7-ply move stack and only as an appeal penalty. Price an
+    # actual threefold as the draw it is, using the whole-game history.
+    move_eval_dic = {k: v[0] for k, v in human_move_logic.price_repetitions(
+        engine, board, {k: [v, 0] for k, v in move_eval_dic.items()}, log=log).items()}
     # if we are winning by a big margin such that we have mate in less than 10 moves, and we have sufficient time, than with large probability we play the
     # zeroing moves. This helps us out in closing games
     own_time = max(engine.input_info["self_clock_times"][-1],1)

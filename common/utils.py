@@ -362,3 +362,34 @@ if __name__ == "__main__":
     print(check_safe_premove(before, "d8b6"))
     end = time.time()
     print(end-start)
+
+def reconcile_position_history(history: list, window: list):
+    """ Splices a rolling window of position keys onto the full-game history
+        it is a suffix of, in place.
+
+        The client keeps only FEN_NO_CAP fens (8), which is far too short to
+        see a threefold coming -- a knight or queen shuffle spans a dozen
+        plies. This rebuilds the uncapped history by absorbing that window
+        rather than appending at every mutation site, because the scan path
+        appends a fen and then rolls it back several different ways inside the
+        same call; only a window that has already settled is safe to record.
+
+        We take the longest overlap between the tail of `history` and the head
+        of `window` and splice there. Longest-first matters: a shorter
+        accidental match exists whenever a position recurs, which in a
+        repetition loop is exactly the situation.
+
+        A history wipe (an unlinkable scan resets the window to one fen)
+        leaves no overlap and simply appends, losing the plies in between.
+        That under-counts repetitions, which is the safe direction to fail --
+        the worst case is the behaviour we had before, never a wrongly vetoed
+        move.
+    """
+    if not window:
+        return history
+    for overlap in range(min(len(history), len(window)), -1, -1):
+        if overlap == 0 or history[len(history) - overlap:] == window[:overlap]:
+            del history[len(history) - overlap:]
+            history.extend(window)
+            return history
+    return history

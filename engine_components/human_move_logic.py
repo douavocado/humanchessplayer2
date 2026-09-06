@@ -37,6 +37,7 @@ from common.constants import (
     NEW_THREATENED_SF_DIC, EXCHANGE_SF_DIC, EXCHANGE_K_DANGER_SF_DIC,
     PROMOTION_STOP_SF, ADVANCED_PASSED_PAWN_DEFENCE_SF, FORK_DEFENCE_SF,
     PASSED_PAWN_END_SF, SOLO_FACTOR_SF, THREATENED_LVL_DIFF_SF,
+    REPETITION_DRAW_EVAL, REPETITION_TWOFOLD_PENALTY, REPETITION_WINNING_EVAL,
 )
 
 
@@ -577,3 +578,66 @@ def alter_move_probabilties(engine, move_dic, board, prev_board=None, prev_prev_
         engine.log += "Move_dic after alteration: {} \n".format(log_move_dic)
         engine.log += "Move_dic alterations performed in {} seconds. \n".format(end-start)
     return move_dic
+
+
+def price_repetitions(engine, board, move_evals, log=True):
+    """ Re-prices candidate moves that repeat a position earlier in the game.
+
+        The engine's own board carries only the last few plies (the client
+        caps its fen window), and Stockfish is handed that same short stack,
+        so neither can see a threefold coming: a knight or queen shuffle
+        spans a dozen plies. Left unpriced, a repetition looks like any other
+        quiet move and gets picked on a few centipawns of eval noise -- which
+        is how a won game was drawn by repetition on 2026-09-05 while five
+        pawns up with 43 seconds on the clock.
+
+        Two adjustments, both driven by the whole-game position_counts the
+        client supplies:
+
+        - A move whose resulting position has already occurred twice puts it
+          on the board for the third time, so its true value is a draw. We
+          say so: the eval becomes 0. This is deliberately signed rather than
+          a penalty -- when we are losing, a repetition is worth more than
+          the alternatives and should now be *preferred*.
+        - A move that merely repeats a position once is the setup rather than
+          the draw itself, so it takes a modest penalty, and only while we
+          are winning enough that giving up REPETITION_TWOFOLD_PENALTY still
+          leaves us better. That is what breaks the near-tie which starts a
+          shuffle in the first place.
+
+        Returns a new {move_uci: [eval, depth_considered]} dict; the input is
+        left untouched. A caller with no position_counts (the simulator, the
+        parity harness) gets it back unchanged, so this cannot perturb any
+        pre-existing behaviour.
+    """
+    counts = engine.input_info.get("position_counts")
+    if not counts:
+        return move_evals
+
+    priced = {}
+    drawn, discouraged = [], []
+    for move_uci, value in move_evals.items():
+        eval_, depth_considered = value
+        if eval_ is None:
+            priced[move_uci] = value
+            continue
+        dummy_board = board.copy(stack=False)
+        try:
+            dummy_board.push_uci(move_uci)
+        except (ValueError, AssertionError):
+            priced[move_uci] = value
+            continue
+        seen = counts.get(dummy_board.epd(), 0)
+        if seen >= 2:
+            priced[move_uci] = [REPETITION_DRAW_EVAL, depth_considered]
+            drawn.append(board.san(chess.Move.from_uci(move_uci)))
+        elif seen == 1 and eval_ > REPETITION_WINNING_EVAL + REPETITION_TWOFOLD_PENALTY:
+            priced[move_uci] = [eval_ - REPETITION_TWOFOLD_PENALTY, depth_considered]
+            discouraged.append(board.san(chess.Move.from_uci(move_uci)))
+        else:
+            priced[move_uci] = value
+
+    if log and (drawn or discouraged):
+        engine.log += "Repetition pricing: {} would be a threefold (priced as a draw), {} repeat a position once (penalised {}cp). \n".format(
+            drawn or "none", discouraged or "none", REPETITION_TWOFOLD_PENALTY)
+    return priced
