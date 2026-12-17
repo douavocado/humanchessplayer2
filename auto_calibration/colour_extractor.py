@@ -95,21 +95,25 @@ def extract_colour_scheme(
         except Exception:
             pass
 
-    # If no FEN or FEN sampling failed, fall back to standard start position sampling
+    # If no FEN or FEN sampling failed, sample outer square corners across all
+    # squares (immune to pieces standing in square centres on midgame frames)
     if not light_samples or not dark_samples:
-        for row in range(2, 6):  # Empty rows in start pos
+        margin = max(3, step // 20)
+        for row in range(8):
             for col in range(8):
-                cx = col * step + step // 2
-                cy = row * step + step // 2
-                margin = step // 6
-                region = board_img[cy - margin:cy + margin, cx - margin:cx + margin]
-                if region.size > 0:
-                    avg_colour = region.mean(axis=(0, 1)).astype(int).tolist()
-                    is_light = (row + col) % 2 == 0
-                    if is_light:
-                        light_samples.append(avg_colour)
-                    else:
-                        dark_samples.append(avg_colour)
+                sq = board_img[row * step:(row + 1) * step, col * step:(col + 1) * step]
+                if sq.size == 0:
+                    continue
+                corners = [
+                    sq[margin, step - margin],
+                    sq[step - margin, margin],
+                ]
+                med_colour = np.median(corners, axis=0).astype(int).tolist()
+                is_light = (row + col) % 2 == 0
+                if is_light:
+                    light_samples.append(med_colour)
+                else:
+                    dark_samples.append(med_colour)
     
     if not light_samples or not dark_samples:
         # Last resort: adaptive detection
@@ -120,9 +124,9 @@ def extract_colour_scheme(
         else:
             return {}
     else:
-        # Average the samples
-        light_square = np.mean(light_samples, axis=0).astype(int).tolist()
-        dark_square = np.mean(dark_samples, axis=0).astype(int).tolist()
+        # Median across squares (immune to 2 highlighted squares)
+        light_square = np.median(light_samples, axis=0).astype(int).tolist()
+        dark_square = np.median(dark_samples, axis=0).astype(int).tolist()
     
     # 2. Extract highlight colours
     highlight_light = None
@@ -136,9 +140,10 @@ def extract_colour_scheme(
         for sq in highlighted_squares:
             row, col = sq_to_img_coords(sq)
             
-            # Sample near corners to avoid pieces in the middle
-            # (Top-left, top-right, bottom-left, bottom-right)
-            margin = step // 8
+            # Sample close to the outer corners (outside any chess piece) and
+            # use median across the 4 corners so a rank/file label on 1 corner
+            # cannot bias the pure highlight background colour.
+            margin = max(3, step // 20)
             corner_offsets = [
                 (margin, margin),
                 (step - margin, margin),
@@ -150,24 +155,19 @@ def extract_colour_scheme(
             for ox, oy in corner_offsets:
                 px = col * step + ox
                 py = row * step + oy
-                # Sample a small region around each corner
                 r_margin = 2
-                region = board_img[max(0, py-r_margin):min(board_img.shape[0], py+r_margin), 
-                                   max(0, px-r_margin):min(board_img.shape[1], px+r_margin)]
+                region = board_img[max(0, py-r_margin):min(board_img.shape[0], py+r_margin+1), 
+                                   max(0, px-r_margin):min(board_img.shape[1], px+r_margin+1)]
                 if region.size > 0:
-                    square_samples.append(region.mean(axis=(0, 1)))
+                    square_samples.append(np.median(region.reshape(-1, 3), axis=0))
             
             if square_samples:
-                # Use the sample that is MOST likely to be a highlight (not a piece)
-                # For Lichess highlights, this is usually the most colorful/saturated or simply the brightest
-                # for light squares, darkest for dark squares.
-                # Let's just average them for now, but corners are much safer than center.
-                avg_colour = np.mean(square_samples, axis=0).astype(int).tolist()
+                med_colour = np.median(square_samples, axis=0).astype(int).tolist()
                 is_light = (row + col) % 2 == 0
                 if is_light:
-                    h_light_samples.append(avg_colour)
+                    h_light_samples.append(med_colour)
                 else:
-                    h_dark_samples.append(avg_colour)
+                    h_dark_samples.append(med_colour)
         
         if h_light_samples:
             highlight_light = np.mean(h_light_samples, axis=0).astype(int).tolist()
@@ -237,19 +237,15 @@ def _estimate_highlight_colour(base_colour: List[int], is_light: bool) -> List[i
 
 def _estimate_premove_colour(base_colour: List[int]) -> List[int]:
     """
-    Estimate the premove colour based on the base square colour.
-    
-    Premoves have a greyish/desaturated tint.
+    Estimate the Lichess premove colour based on the base square colour.
+
+    Lichess blends ``rgba(20, 30, 85, 0.5)`` (BGR ``[85, 30, 20]`` at alpha 0.5)
+    over the underlying square.
     """
     b, g, r = base_colour
-    
-    # Desaturate by moving towards grey
-    avg = (b + g + r) // 3
-    
-    p_b = int(b * 0.7 + avg * 0.3)
-    p_g = int(g * 0.7 + avg * 0.3)
-    p_r = int(r * 0.7 + avg * 0.3)
-    
+    p_b = round(b * 0.5 + 85 * 0.5)
+    p_g = round(g * 0.5 + 30 * 0.5)
+    p_r = round(r * 0.5 + 20 * 0.5)
     return [p_b, p_g, p_r]
 
 

@@ -583,15 +583,36 @@ class OfflineFitter:
         self.calculator.set_clocks(combined_clocks)
         coordinates = self.calculator.calculate_all()
 
+        # Refine Lichess result_region and rating boxes directly from the
+        # captured screenshots: on Lichess the right-hand card has a fixed
+        # ~400px CSS width rather than scaling linearly with board size, so
+        # the scaled heuristic can miss the centred score line ("1-0"/"0-1")
+        # and right-aligned ratings on 1080p viewports.
+        if self.site == "lichess":
+            self._refine_lichess_panel_regions(detections, coordinates, clock_x)
+
         # Estimate missing states to fill gaps
         estimated_clocks = self.calculator.estimate_missing_clock_states(combined_clocks)
         for clock_type in ['bottom_clock', 'top_clock']:
             if clock_type in estimated_clocks:
                 if clock_type not in coordinates:
                     coordinates[clock_type] = {}
+                play_box = coordinates[clock_type].get('play')
+                end1_box = coordinates[clock_type].get('end1')
                 for state, coords in estimated_clocks[clock_type].items():
                     if state not in coordinates[clock_type]:
-                        coordinates[clock_type][state] = coords
+                        # Don't let an estimated end* box overlap the play clock
+                        # (e.g. ref_bottom_offsets['end2'] = +5px sits right on
+                        # top of play and causes 100% false game-end triggers).
+                        if (
+                            state.startswith('end')
+                            and play_box is not None
+                            and end1_box is not None
+                            and abs(coords['y'] - play_box['y']) < play_box['height']
+                        ):
+                            coordinates[clock_type][state] = {**end1_box, 'estimated': True}
+                        else:
+                            coordinates[clock_type][state] = coords
 
         config = {
             'calibration_info': {
@@ -619,7 +640,208 @@ class OfflineFitter:
         }
 
         return config
-    
+
+    def _refine_lichess_panel_regions(
+        self,
+        detections: List[Dict],
+        coordinates: Dict,
+        clock_x: int,
+    ) -> None:
+        """Refine Lichess ``result_region`` and ``rating`` boxes from real pixels.
+
+        Leaves ``coordinates`` unchanged if no matching text/card is found.
+        """
+        try:
+            import pytesseract
+        except ImportError:
+            return
+
+        board = coordinates.get('board', {})
+        if not board:
+            return
+        panel_x0 = max(0, clock_x - 10)
+        score_re = re.compile(r"^(?:1\s*[-–—]\s*0|0\s*[-–—]\s*1|1/2\s*[-–—]\s*1/2|½\s*[-–—]\s*½)$")
+
+        # 1. Locate actual score line ("1-0" / "0-1" / "1/2-1/2") on end* frames
+        score_boxes = []
+        top_end = coordinates.get('top_clock', {}).get('end1') or coordinates.get('top_clock', {}).get('play')
+        bot_end = coordinates.get('bottom_clock', {}).get('end1') or coordinates.get('bottom_clock', {}).get('play')
+        if top_end and bot_end:
+            y0 = top_end['y'] + top_end['height']
+            y1 = bot_end['y']
+            for det in detections:
+                hint = (det.get('state_hint') or '').lower()
+                if not any(k in hint for k in ('end', 'white_win', 'black_win', 'draw')):
+                    continue
+                img = det.get('image')
+                if img is None or y1 <= y0 + 20:
+                    continue
+                panel_x1 = min(img.shape[1], clock_x + 480)
+                crop = img[y0:y1, panel_x0:panel_x1]
+                if crop.size == 0:
+                    continue
+                try:
+                    data = pytesseract.image_to_data(crop, output_type=pytesseract.Output.DICT)
+                except Exception:
+                    continue
+                for i, txt in enumerate(data.get('text', [])):
+                    s = txt.strip()
+                    if s and score_re.match(s):
+                        lx = data['left'][i] + panel_x0
+                        ly = data['top'][i] + y0
+                        lw = data['width'][i]
+                        lh = data['height'][i]
+                        if lw >= 10 and lh >= 6:
+                            score_boxes.append((lx, ly, lw, lh))
+                            break
+
+        if score_boxes and 'result_region' in coordinates:
+            cx = int(np.median([b[0] + b[2] / 2 for b in score_boxes]))
+            cy = int(np.median([b[1] + b[3] / 2 for b in score_boxes]))
+            med_h = int(np.median([b[3] for b in score_boxes]))
+            rw = coordinates['result_region']['width']
+            rh = max(coordinates['result_region']['height'], med_h + 4)
+            coordinates['result_region'] = {
+                'x': max(0, cx - rw // 2),
+                'y': max(0, cy - rh // 2),
+                'width': rw,
+                'height': rh,
+            }
+            print(
+                f"✓ Refined result_region from {len(score_boxes)} ending(s): "
+                f"{coordinates['result_region']}"
+            )
+
+        # 2. Locate right-aligned 3-4 digit ratings on play and start frames
+        top_play = coordinates.get('top_clock', {}).get('play')
+        bot_play = coordinates.get('bottom_clock', {}).get('play')
+        if top_play and bot_play and 'rating' in coordinates:
+            rating_re = re.compile(r"^\d{3,4}$")
+
+            def _scan_rating_boxes(frame_dets, top_y_band, bot_y_band):
+                t_boxes, b_boxes = [], []
+                for det in frame_dets:
+                    img = det.get('image')
+                    if img is None:
+                        continue
+                    panel_x1 = min(img.shape[1], clock_x + 480)
+                    for (by0, by1), acc in ((top_y_band, t_boxes), (bot_y_band, b_boxes)):
+                        if by1 <= by0 + 10:
+                            continue
+                        crop = img[by0:by1, panel_x0:panel_x1]
+                        if crop.size == 0:
+                            continue
+                        try:
+                            data = pytesseract.image_to_data(crop, output_type=pytesseract.Output.DICT)
+                        except Exception:
+                            continue
+                        row_hits = []
+                        for i, txt in enumerate(data.get('text', [])):
+                            s = txt.strip().rstrip('?')
+                            if rating_re.match(s) and 500 <= int(s) <= 3600:
+                                lx = data['left'][i] + panel_x0
+                                ly = data['top'][i] + by0
+                                lw = data['width'][i]
+                                lh = data['height'][i]
+                                row_hits.append((lx, ly, lw, lh))
+                        if row_hits:
+                            acc.append(max(row_hits, key=lambda b: b[0]))
+                return t_boxes, b_boxes
+
+            def _make_box(boxes):
+                x0 = int(np.median([b[0] for b in boxes])) - 6
+                y0 = int(np.median([b[1] for b in boxes])) - 6
+                w = int(np.median([b[2] for b in boxes])) + 14
+                h = int(np.median([b[3] for b in boxes])) + 12
+                return {'x': max(0, x0), 'y': max(0, y0), 'width': w, 'height': h}
+
+            play_dets = [d for d in detections if (d.get('state_hint') or 'play') == 'play'][:6]
+            top_play_band = (top_play['y'] + top_play['height'], top_play['y'] + top_play['height'] + 45)
+            bot_play_band = (max(0, bot_play['y'] - 45), bot_play['y'])
+            top_boxes, bot_boxes = _scan_rating_boxes(play_dets, top_play_band, bot_play_band)
+
+            if top_boxes and bot_boxes:
+                top_r = _make_box(top_boxes)
+                bot_r = _make_box(bot_boxes)
+
+                # Also locate start-state ratings directly from start* frames
+                # (in image_scrape_utils.capture_rating(), *_white = 'start',
+                # *_black = 'playing'; opp_* = top player, own_* = bottom player).
+                start_dets = [d for d in detections if (d.get('state_hint') or '').startswith('start')][:4]
+                top_start_band = (max(0, top_play['y'] - 10), top_play['y'] + top_play['height'] + 60)
+                bot_start_band = (max(0, bot_play['y'] - 45), bot_play['y'] + 45)
+                ts_boxes, bs_boxes = _scan_rating_boxes(start_dets, top_start_band, bot_start_band)
+                # Use two distinct Y positions when start-state ratings differ
+                # from play so capture_rating_agreed covers start1, start2 & play.
+                top_start_r = _make_box(ts_boxes) if ts_boxes else dict(top_r)
+                bot_start_r = _make_box(bs_boxes) if bs_boxes else dict(bot_r)
+                if abs(top_start_r['y'] - top_r['y']) < 6:
+                    # Pick the shifted start clock offset if available (~14px up)
+                    top_start2 = coordinates.get('top_clock', {}).get('start2')
+                    top_start1 = coordinates.get('top_clock', {}).get('start1')
+                    ref_top = top_start2 or top_start1
+                    if ref_top is not None:
+                        top_start_r = {**top_r, 'y': max(0, top_r['y'] + (ref_top['y'] - top_play['y']))}
+                if abs(bot_start_r['y'] - bot_r['y']) < 6:
+                    bot_start1 = coordinates.get('bottom_clock', {}).get('start1')
+                    if bot_start1 is not None:
+                        bot_start_r = {**bot_r, 'y': max(0, bot_r['y'] + (bot_start1['y'] - bot_play['y']))}
+
+                coordinates['rating'] = {
+                    'opp_white': top_start_r,
+                    'opp_black': dict(top_r),
+                    'own_white': bot_start_r,
+                    'own_black': dict(bot_r),
+                }
+                print(
+                    f"✓ Refined Lichess rating boxes from {len(top_boxes)} play frame(s): "
+                    f"top_start={top_start_r}, top_play={top_r}, "
+                    f"bot_start={bot_start_r}, bot_play={bot_r}"
+                )
+
+                # 3. Locate the resign flag icon (rightmost of the 3 control
+                # buttons in the row just above the bottom player/rating line)
+                if 'resign_button' in coordinates:
+                    btn_y0 = max(0, bot_r['y'] - 55)
+                    btn_y1 = max(btn_y0 + 1, bot_r['y'] - 4)
+                    btn_x0 = clock_x + 40
+                    btn_x1 = bot_r['x'] + bot_r['width'] - 20
+                    flag_centres = []
+                    for det in play_dets:
+                        img = det.get('image')
+                        if img is None or btn_x1 <= btn_x0 + 40:
+                            continue
+                        strip = img[btn_y0:btn_y1, btn_x0:btn_x1]
+                        if strip.size == 0:
+                            continue
+                        gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+                        # Button icons are medium/dark grey (<185) on white bg (>245)
+                        mask = (gray < 185).astype(np.uint8) * 255
+                        mask = cv2.dilate(mask, np.ones((5, 5), np.uint8), iterations=1)
+                        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                        icons = []
+                        for cnt in contours:
+                            ix, iy, iw, ih = cv2.boundingRect(cnt)
+                            if 12 <= iw <= 50 and 12 <= ih <= 45:
+                                icons.append((ix + iw // 2 + btn_x0, iy + ih // 2 + btn_y0))
+                        if len(icons) >= 2:
+                            icons.sort(key=lambda pt: pt[0])
+                            flag_centres.append(icons[-1])
+                    if flag_centres:
+                        fcx = int(np.median([p[0] for p in flag_centres]))
+                        fcy = int(np.median([p[1] for p in flag_centres]))
+                        rsize = coordinates['resign_button']['width']
+                        coordinates['resign_button'] = {
+                            'x': max(0, fcx - rsize // 2),
+                            'y': max(0, fcy - rsize // 2),
+                            'width': rsize,
+                            'height': rsize,
+                        }
+                        print(
+                            f"✓ Refined resign_button from {len(flag_centres)} play frame(s): "
+                            f"centre=({fcx}, {fcy})"
+                        )
+
     def extract_templates_and_colours(
         self,
         detections: List[Dict],
@@ -644,6 +866,7 @@ class OfflineFitter:
         
         # Buffer for colour schemes from different frames
         colour_schemes = []
+        guided_colour_schemes = []
         
         for detection in detections:
             image = detection.get('image')
@@ -743,16 +966,24 @@ class OfflineFitter:
             )
             if current_scheme:
                 colour_schemes.append(current_scheme)
+                if fen or highlighted_squares:
+                    guided_colour_schemes.append(current_scheme)
+
+        # Prefer frames with explicit FEN or highlighted_squares when available:
+        # unguided midgame play frames assume ranks 3..6 are empty and can pull
+        # piece pixels into the highlight-colour average.
+        if guided_colour_schemes:
+            colour_schemes = guided_colour_schemes
 
         # --- Finalize Colour Scheme (Average across frames) ---
         if colour_schemes:
             final_scheme = {}
             
-            # Base colours: average all
+            # Base colours: median across frames
             for key in ['light_square', 'dark_square', 'premove_light', 'premove_dark']:
                 vals = [s[key] for s in colour_schemes if key in s]
                 if vals:
-                    final_scheme[key] = np.mean(vals, axis=0).astype(int).tolist()
+                    final_scheme[key] = np.median(vals, axis=0).astype(int).tolist()
             
             # Highlights: prefer extracted over estimated
             from .colour_extractor import _estimate_highlight_colour
@@ -761,7 +992,7 @@ class OfflineFitter:
                 real_highlights = [s[key] for s in colour_schemes if key in s]
                 
                 if real_highlights:
-                    final_scheme[key] = np.mean(real_highlights, axis=0).astype(int).tolist()
+                    final_scheme[key] = np.median(real_highlights, axis=0).astype(int).tolist()
                     print(f"  ✓ {key} extracted from {len(real_highlights)} frames")
                 else:
                     # Fallback to estimate based on the finalized base colour

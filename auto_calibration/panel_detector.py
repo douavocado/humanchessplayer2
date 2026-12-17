@@ -39,8 +39,10 @@ class ClockTextDetector:
     # Maximum clock width (relative to board size). A real clock chip is a
     # compact element; a block this wide is almost always several merged UI
     # elements (nav bar, ad text) that happen to land in the clock aspect
-    # range, not an actual clock.
-    MAX_CLOCK_WIDTH_RATIO = 0.25
+    # range, not an actual clock. Must stay >= ~0.30 so Lichess's "show
+    # tenths always" layout (e.g. "00:38.1" at ~0.28 of board width) isn't
+    # dropped.
+    MAX_CLOCK_WIDTH_RATIO = 0.32
     
     def __init__(self, board_detection: Optional[Dict] = None):
         """
