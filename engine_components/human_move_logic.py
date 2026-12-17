@@ -21,7 +21,7 @@ import numpy as np
 import chess
 
 from common.board_information import (
-    phase_of_game, PIECE_VALS, is_capturing_move, is_capturable,
+    phase_of_game, phase_weights, PIECE_VALS, is_capturing_move, is_capturable,
     is_attacked_by_pinned, is_check_move, is_takeback, is_newly_attacked, get_threatened_board,
     is_offer_exchange, king_danger, is_open_file, calculate_threatened_levels,
     is_weird_move, is_under_mate_threat,
@@ -79,24 +79,13 @@ def adjust_human_prob(engine, move_dic, board=None):
     return return_move_dic
 
 
-def get_human_probabilities(engine, board, game_phase, log=True):
-    """ Given a chess.Board item, returns the top move ucis along with their
-        human move probabilties, evaluated from neural network only. These bare
-        no extra tinkering methods and are purely from the neural net.
+def _scorer_move_dic(scorer, board):
+    """ Raw NN move distribution from a single MoveScorer, keyed by uci in
+        `board`'s own orientation and normalised to sum to 1.
+
+        Extracted verbatim from get_human_probabilities so the same body can
+        serve both the single-scorer path and each leg of a phase blend.
     """
-    if log:
-        engine.log += "Getting human probabilities. \n"
-
-    # if the current side of the board is under a mate threat, then we use the defensive tactics model
-    if is_under_mate_threat(board, board.turn, engine=engine.stockfish_engine):
-        scorer = engine.human_scorers["defensive_tactics"]
-        if log:
-            engine.log += "Using defensive tactics model. \n"
-    else:
-        scorer = engine.human_scorers[game_phase]
-        if log:
-            engine.log += "Using {} model. \n".format(game_phase)
-
     # The model has been trained to only score from the perspective of white pieces,
     # we flip the board if it is black's turn
     if board.turn == chess.WHITE:
@@ -111,7 +100,59 @@ def get_human_probabilities(engine, board, game_phase, log=True):
 
     # Normalising probabilities such that they add to 1
     total = sum(nn_top_move_dic.values())
-    nn_top_move_dic = {k: v/total for k, v in nn_top_move_dic.items()}
+    return {k: v/total for k, v in nn_top_move_dic.items()}
+
+
+def get_human_probabilities(engine, board, game_phase, log=True):
+    """ Given a chess.Board item, returns the top move ucis along with their
+        human move probabilties, evaluated from neural network only. These bare
+        no extra tinkering methods and are purely from the neural net.
+    """
+    if log:
+        engine.log += "Getting human probabilities. \n"
+
+    # if the current side of the board is under a mate threat, then we use the defensive tactics model
+    if is_under_mate_threat(board, board.turn, engine=engine.stockfish_engine):
+        weights = {"defensive_tactics": 1.0}
+        if log:
+            engine.log += "Using defensive tactics model. \n"
+    else:
+        # Soft phase membership (see common.board_information.phase_weights).
+        # At PHASE_BRIDGE_WIDTH 0 this is one-hot on game_phase and the single
+        # scorer below is the pre-bridge path verbatim.
+        weights = phase_weights(board, hard_phase=game_phase)
+        if log:
+            if len(weights) == 1:
+                engine.log += "Using {} model. \n".format(next(iter(weights)))
+            else:
+                engine.log += "Using blended phase models: {} \n".format(
+                    ", ".join("{} {:.3f}".format(ph, w)
+                              for ph, w in sorted(weights.items())))
+
+    if len(weights) == 1:
+        nn_top_move_dic = _scorer_move_dic(engine.human_scorers[next(iter(weights))], board)
+    else:
+        # Mix the final per-move distributions, NOT the two heads separately.
+        # get_move_dic returns P_from(sq) * P_to(dest | sq); blending the heads
+        # before multiplying would invent cross terms (one phase's piece choice
+        # against the other phase's square choice) that neither model ever
+        # produced, and the product of the mixtures is not the mixture of the
+        # products.
+        per_phase = {ph: _scorer_move_dic(engine.human_scorers[ph], board)
+                     for ph in weights}
+        all_ucis = set().union(*per_phase.values())
+        nn_top_move_dic = {
+            uci: sum(w * per_phase[ph].get(uci, 0.0) for ph, w in weights.items())
+            for uci in all_ucis
+        }
+        # Each per-phase dic is already normalised, so this only corrects for
+        # get_move_dic's top-100 truncation differing between the two models.
+        # Re-sorted descending because get_move_dic's own output is, and the
+        # union above is a set: callers run the alteration net (which re-sorts)
+        # before slicing, but nothing should depend on set iteration order.
+        total = sum(nn_top_move_dic.values())
+        nn_top_move_dic = {k: v/total for k, v in
+                           sorted(nn_top_move_dic.items(), key=lambda kv: kv[1], reverse=True)}
 
     if log:
         log_move_dic = {board.san(chess.Move.from_uci(k)) : round(v, 5) for k,v in nn_top_move_dic.items()}

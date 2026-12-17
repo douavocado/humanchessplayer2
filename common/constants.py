@@ -449,3 +449,57 @@ DIFFICULTY   |   QUICKNESS   |    ELO
 
 
 """
+
+
+# ---------------------------------------------------------------------------
+# Phase-model bridging (see common/board_information.py:phase_weights)
+# ---------------------------------------------------------------------------
+# phase_of_game() labels a position opening/midgame/endgame on a hard cutoff
+# in min/major piece count, and human_move_logic picks a single MoveScorer
+# from that label. The scorers were *trained* on data labelled by the same
+# cutoff (scripts/data_generation/*_data_creator.py), so neither has ever
+# seen a position from the other side of it, and a position sitting one
+# piece off the boundary is scored by a model at the edge of its training
+# distribution.
+#
+# This width turns that hard pick into a mixture over the two adjacent phase
+# models, ramped on the same piece count the label uses. It is a width in
+# pieces: 0.0 reproduces the hard cutoff exactly (single scorer, verbatim
+# old code path), and larger values widen the band either side of the
+# midgame/endgame boundary towards a 50/50 ensemble.
+#
+# Ships at 0.0 -- INERT. Measured over 8400 held-out 2300+ bullet positions
+# (top-1 agreement with the human's actual move, McNemar exact on the paired
+# discordants, vs the hard cutoff):
+#
+#            pooled            min/maj == 6 (the boundary band)
+#   W=4.0    +0.40pp p=0.023   +1.58pp p=0.040
+#   W=8.0    +0.64pp p=0.005   +1.75pp p=0.044
+#   flat 0.5 +0.43pp p=0.21    +1.92pp p=0.038
+#
+# A flat 50/50 wins the boundary band but is NOT pooled-significant, because
+# it damages the piece-dense bands (-1.1pp at min/maj 12) where the endgame
+# model has nothing useful to say. So the ramp, not a flat blend. Note the
+# per-band p-values are uncorrected and do not survive a Bonferroni over the
+# eight bands tested; the pooled W=8 result does survive one over the arms.
+#
+# Choosing between the two ramps is a coverage question, not just a p-value:
+#   W=4.0 only ever blends min/maj 4-7, every one of which was measured.
+#   W=8.0 has the better pooled number but also reaches min/maj 2, 3 and 9,
+#         which the 8400-position run did NOT cover (it sampled 4-8 and
+#         10-12). At W=8 a two-piece endgame gets 6.25% of the midgame model.
+# W=4.0 is therefore the safer first step; W=8.0 needs those three bands
+# measured before it is the defensible choice.
+#
+# ⚠ Turning this on is a strength change as much as a realism one -- the
+# effect is the same order as the entire documented effect of
+# MIDGAME_BREADTH_STRENGTH_BONUS / REEVAL_ORDER (~+0.02 each on top-1 match).
+# Wire it through common/strength_profiles.py as an owning knob before
+# shipping it non-zero, rather than raising the constant here.
+#
+# ⚠ testing/engine_parity/ cannot gate this. Every one of its scenarios sits
+# at min/maj <= 2 or >= 8, i.e. outside the ramp at any width, so the harness
+# passes unchanged whatever this is set to. Add a scenario inside the band
+# before trusting a green run on it (same trap as the REEVAL_ORDER default
+# flip).
+PHASE_BRIDGE_WIDTH = 0.0

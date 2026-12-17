@@ -12,7 +12,7 @@ import sys
 import os
 
 from common.constants import (
-    PATH_TO_STOCKFISH, FORK_MIN_GAIN,
+    PATH_TO_STOCKFISH, FORK_MIN_GAIN, PHASE_BRIDGE_WIDTH,
     PROGRESS_REPEAT_PENALTY, PROGRESS_UNDO_PENALTY, PROGRESS_CAPTURE_BONUS,
     PROGRESS_PAWN_PUSH_BONUS, PROGRESS_PASSED_PAWN_BONUS, PROGRESS_PROMOTION_BONUS,
     PROGRESS_PAWN_ADVANCE_COEFF,
@@ -725,6 +725,68 @@ def phase_of_game(board):
         
         # otherwise, it is the opening
         return 'opening'
+
+def min_maj_pieces(board):
+    ''' Number of minor and major pieces on the board (everything that is not
+        a pawn or a king). This is the statistic phase_of_game() cuts on, and
+        the one phase_weights() ramps over. '''
+    count = 0
+    for square in chess.SQUARES:
+        piece_type = board.piece_type_at(square)
+        if piece_type is not None and piece_type != chess.PAWN and piece_type != chess.KING:
+            count += 1
+    return count
+
+
+# Midgame/endgame cutoff used by phase_of_game(): min_maj_pieces < 6 is an
+# endgame. The bridge ramp below is centred on the boundary itself, i.e. the
+# midpoint between the last endgame count (5) and the first midgame one (6).
+MID_END_CUTOFF = 6
+_MID_END_BOUNDARY = MID_END_CUTOFF - 0.5
+
+
+def phase_weights(board, bridge_width=None, hard_phase=None):
+    ''' Soft phase membership, for MOVE-SCORER SELECTION ONLY.
+
+        Returns a dict of {phase: weight} summing to 1, listing only phases
+        with a non-zero weight. At bridge_width 0 this is one-hot and always
+        agrees with phase_of_game(), so the caller falls back to the single
+        scorer it uses today; above 0 the midgame/endgame boundary ramps into
+        a mixture of the two models either side of it.
+
+        hard_phase lets a caller that has already computed phase_of_game(board)
+        pass it in, so the width-0 case is structurally the caller's own label
+        rather than a recomputation that has to be argued equal to it.
+
+        Only the midgame/endgame boundary is bridged. The opening/midgame one
+        carries an extra back-rank predicate that a piece count cannot
+        express, so it stays hard.
+
+        NOT a replacement for phase_of_game(). That stays the hard label for
+        pacing envelopes, mood, search breadth, the alteration net's own phase
+        feature and training-data labelling -- see PHASE_BRIDGE_WIDTH in
+        common/constants.py.
+    '''
+    if bridge_width is None:
+        bridge_width = PHASE_BRIDGE_WIDTH
+    if hard_phase is None:
+        hard_phase = phase_of_game(board)
+
+    if bridge_width <= 0 or hard_phase == "opening":
+        return {hard_phase: 1.0}
+
+    # Ramp only around the midgame/endgame boundary. An opening-side position
+    # that phase_of_game() called "midgame" via the back-rank rule still has a
+    # large piece count, so it lands at w_end == 0 and stays pure anyway.
+    w_end = 0.5 + (_MID_END_BOUNDARY - min_maj_pieces(board)) / bridge_width
+    w_end = float(min(max(w_end, 0.0), 1.0))
+
+    if w_end >= 1.0:
+        return {"endgame": 1.0}
+    if w_end <= 0.0:
+        return {"midgame": 1.0}
+    return {"endgame": w_end, "midgame": 1.0 - w_end}
+
 
 def is_under_mate_threat(board: chess.Board, side: bool, engine: chess.engine.SimpleEngine = None):
     ''' Given a board and a side, return True if the side is under mate threat, if the opposition had the turn. If the current board is not opposition turn, make it the opposition turn. '''
