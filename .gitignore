@@ -47,6 +47,7 @@ auto_calibration/calibration_debug/
 auto_calibration/calibration_outputs/
 auto_calibration/calibrations/*.json
 auto_calibration/templates/
+auto_calibration/recordings/
 
 # Ephemeral debug and test images
 check_box.png
