@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# Launch or manage a nested X11 (Xephyr) window for running HumanChessPlayer
+# in the background without stealing focus or fighting your main cursor.
+#
+# Works on Linux under both Wayland (including Ubuntu 26.04+ where GNOME
+# dropped Xorg) and X11. Not applicable to Windows.
+#
+# Usage:
+#   scripts/utilities/xephyr_session.sh start [options]
+#   scripts/utilities/xephyr_session.sh stop  [--display :2]
+#   scripts/utilities/xephyr_session.sh status [--display :2]
+#
+# Options:
+#   --display :N        X11 display number to create (default: :2)
+#   --size WxH          Virtual screen resolution (default: 1920x1080)
+#   --browser NAME      Browser to launch: auto|chrome|firefox|none (default: auto)
+#   --url URL           Initial URL to open (default: https://lichess.org)
+#   --profile-dir DIR   Isolated browser profile directory
+#                       (default: ~/.config/hcp-xephyr-<browser>)
+
+set -euo pipefail
+
+DISPLAY_NUM=":2"
+SCREEN_SIZE="1920x1080"
+BROWSER="auto"
+URL="https://lichess.org"
+PROFILE_DIR=""
+ACTION="${1:-help}"
+
+if [[ $# -gt 0 ]]; then
+    shift
+fi
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --display)     DISPLAY_NUM="$2"; shift 2 ;;
+        --size)        SCREEN_SIZE="$2"; shift 2 ;;
+        --browser)     BROWSER="$2"; shift 2 ;;
+        --url)         URL="$2"; shift 2 ;;
+        --profile-dir) PROFILE_DIR="$2"; shift 2 ;;
+        -h|--help)     ACTION="help"; shift ;;
+        *)             echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+done
+
+DISPLAY_TAG="${DISPLAY_NUM#:}"
+PID_FILE="/tmp/hcp-xephyr-${DISPLAY_TAG}.pids"
+
+usage() {
+    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+resolve_browser() {
+    if [[ "$BROWSER" != "auto" ]]; then
+        echo "$BROWSER"
+        return
+    fi
+    if command -v google-chrome >/dev/null 2>&1; then
+        echo "chrome"
+    elif command -v chromium >/dev/null 2>&1 || command -v chromium-browser >/dev/null 2>&1; then
+        echo "chromium"
+    elif command -v firefox >/dev/null 2>&1; then
+        echo "firefox"
+    else
+        echo "none"
+    fi
+}
+
+is_running() {
+    [[ -f "$PID_FILE" ]] || return 1
+    local xpid
+    xpid="$(head -n 1 "$PID_FILE" 2>/dev/null || true)"
+    [[ -n "$xpid" ]] && kill -0 "$xpid" 2>/dev/null
+}
+
+cmd_status() {
+    if is_running; then
+        echo "Xephyr session on DISPLAY=${DISPLAY_NUM} is RUNNING (PID file: ${PID_FILE})"
+        while read -r pid; do
+            [[ -n "$pid" ]] && ps -p "$pid" -o pid=,comm=,args= 2>/dev/null || true
+        done < "$PID_FILE"
+    else
+        echo "Xephyr session on DISPLAY=${DISPLAY_NUM} is NOT running."
+        return 1
+    fi
+}
+
+cmd_stop() {
+    if [[ ! -f "$PID_FILE" ]]; then
+        echo "No PID file found for DISPLAY=${DISPLAY_NUM} (${PID_FILE})."
+        return 0
+    fi
+    echo "Stopping Xephyr session on DISPLAY=${DISPLAY_NUM}..."
+    # Kill in reverse order (browser -> openbox -> Xephyr)
+    tac "$PID_FILE" | while read -r pid; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+        fi
+    done
+    sleep 0.4
+    rm -f "$PID_FILE"
+    echo "Stopped."
+}
+
+cmd_start() {
+    if is_running; then
+        echo "Xephyr session on DISPLAY=${DISPLAY_NUM} is already running."
+        cmd_status
+        return 0
+    fi
+
+    local missing=()
+    command -v Xephyr >/dev/null 2>&1 || missing+=("xserver-xephyr")
+    command -v openbox >/dev/null 2>&1 || missing+=("openbox")
+    if [[ ${#missing[@]} -gt 0 ]]; then
+        echo "Missing required packages: ${missing[*]}" >&2
+        echo "Install with: sudo apt update && sudo apt install -y ${missing[*]}" >&2
+        exit 1
+    fi
+
+    local width="${SCREEN_SIZE%x*}"
+    local height="${SCREEN_SIZE#*x}"
+    local chosen_browser
+    chosen_browser="$(resolve_browser)"
+
+    : > "$PID_FILE"
+
+    echo "Starting Xephyr on DISPLAY=${DISPLAY_NUM} (${SCREEN_SIZE}x24)..."
+    Xephyr "$DISPLAY_NUM" -screen "${SCREEN_SIZE}x24" -ac -title "HumanChessPlayer (${DISPLAY_NUM})" >/dev/null 2>&1 &
+    local xephyr_pid=$!
+    echo "$xephyr_pid" >> "$PID_FILE"
+
+    # Wait briefly for Xephyr socket to accept connections
+    for _ in $(seq 1 20); do
+        if ! kill -0 "$xephyr_pid" 2>/dev/null; then
+            echo "Error: Xephyr exited immediately. Is DISPLAY=${DISPLAY_NUM} already in use?" >&2
+            rm -f "$PID_FILE"
+            exit 1
+        fi
+        if [[ -S "/tmp/.X11-unix/X${DISPLAY_TAG}" ]]; then
+            break
+        fi
+        sleep 0.1
+    done
+
+    DISPLAY="$DISPLAY_NUM" openbox >/dev/null 2>&1 &
+    echo "$!" >> "$PID_FILE"
+    sleep 0.4
+
+    if [[ "$chosen_browser" != "none" ]]; then
+        local pdir="${PROFILE_DIR:-$HOME/.config/hcp-xephyr-${chosen_browser}}"
+        mkdir -p "$pdir"
+        case "$chosen_browser" in
+            chrome)
+                DISPLAY="$DISPLAY_NUM" google-chrome \
+                    --ozone-platform=x11 \
+                    --user-data-dir="$pdir" \
+                    --window-position=0,0 \
+                    --window-size="${width},${height}" \
+                    --start-maximized \
+                    "$URL" >/dev/null 2>&1 &
+                echo "$!" >> "$PID_FILE"
+                ;;
+            chromium)
+                local bin
+                bin="$(command -v chromium || command -v chromium-browser)"
+                DISPLAY="$DISPLAY_NUM" "$bin" \
+                    --ozone-platform=x11 \
+                    --user-data-dir="$pdir" \
+                    --window-position=0,0 \
+                    --window-size="${width},${height}" \
+                    --start-maximized \
+                    "$URL" >/dev/null 2>&1 &
+                echo "$!" >> "$PID_FILE"
+                ;;
+            firefox)
+                DISPLAY="$DISPLAY_NUM" MOZ_ENABLE_WAYLAND=0 firefox \
+                    --no-remote \
+                    --profile "$pdir" \
+                    --width "$width" \
+                    --height "$height" \
+                    "$URL" >/dev/null 2>&1 &
+                echo "$!" >> "$PID_FILE"
+                ;;
+            *)
+                echo "Unsupported browser: $chosen_browser (expected auto|chrome|firefox|none)" >&2
+                cmd_stop
+                exit 2
+                ;;
+        esac
+        echo "Launched ${chosen_browser} inside DISPLAY=${DISPLAY_NUM} (profile: ${pdir})"
+    fi
+
+    cat <<EOF
+
+Nested X11 session ready on DISPLAY=${DISPLAY_NUM}!
+You can cover this window with other windows or move it to another workspace
+while the bot plays (avoid minimizing it).
+
+Next steps:
+  # 1. Auto-calibrate while playing 1-2 games:
+  DISPLAY=${DISPLAY_NUM} venv/bin/python -m auto_calibration.live_calibrator --profile xephyr --site lichess
+
+  # 2. Run the bot:
+  DISPLAY=${DISPLAY_NUM} venv/bin/python main.py --calibration-profile xephyr
+
+  # 3. Tear down when finished:
+  $0 stop --display ${DISPLAY_NUM}
+EOF
+}
+
+case "$ACTION" in
+    start)          cmd_start ;;
+    stop)           cmd_stop ;;
+    status)         cmd_status ;;
+    help|-h|--help) usage ;;
+    *)              echo "Unknown action: $ACTION" >&2; usage; exit 2 ;;
+esac

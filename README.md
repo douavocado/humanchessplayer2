@@ -40,10 +40,14 @@ which site it was fitted against. See `docs/site-abstraction.md`.
 - Python 3.12 (the repo expects a virtualenv at `venv/`)
 - Stockfish, plus the Python dependencies in `requirements.txt`
 - Tesseract for clock and rating OCR (`sudo apt install tesseract-ocr`; on
-  Windows, the UB-Mannheim build, with `pytesseract.tesseract_cmd` pointed at it)
+  Linux you'll also want `build-essential libx11-dev linux-libc-dev mpg123` so
+  `fastgrab`/`pynput` build cleanly and audio chimes work; on Windows, use the
+  UB-Mannheim Tesseract build with `pytesseract.tesseract_cmd` pointed at it)
 - A desktop session — the bot drives a real cursor. Linux/X11 and Windows are
   both supported; everything that differs between them lives in
-  `common/platform_compat.py`.
+  `common/platform_compat.py`. On Linux Wayland sessions (or if you want the
+  bot to play in an unfocused/covered window without touching your main
+  cursor), use the bundled `Xephyr` helper below (`sudo apt install xserver-xephyr openbox`).
 
 On Windows, run with `PYTHONUTF8=1` (or `python -X utf8`): several modules print
 non-ASCII status characters and read PGN corpora that contain them, and the
@@ -56,24 +60,53 @@ python3.12 -m venv venv
 venv/bin/pip install -r requirements.txt
 ```
 
-Then supply the pieces that are deliberately not in git:
+Stockfish binaries (`Engines/`), all 9 neural-network weights
+(`models/model_weights/`), and both opening books
+(`assets/data/Opening_books/bullet.bin` and `repertoire.bin`) are already
+tracked in git, so a fresh clone is ready to run offline immediately.
 
-- **Stockfish binaries** in `Engines/` — paths set in `common/constants.py`
-  (`PATH_TO_STOCKFISH`, `PATH_TO_PONDER_STOCKFISH`)
-- **Model weights** (9 `.pth` files) in `models/model_weights/`
-- **Opening books** at `assets/data/Opening_books/bullet.bin` and
-  `repertoire.bin` (build the latter with
-  `scripts/utilities/build_repertoire.py`)
-- **A calibration profile** — fit one for your screen:
+The one piece you must fit per machine is **a calibration profile** (screen
+geometry, theme colours, and piece/digit/result templates):
+
+- **Live auto-calibration (recommended)** — run alongside your browser while
+  playing 1–2 games. Captures all states automatically, records lossless FFV1
+  playthrough footage for future offline re-calibration, fits the profile on
+  `Ctrl+C`, and audits any missing coverage:
+
+  ```bash
+  venv/bin/python -m auto_calibration.live_calibrator \
+      --profile desktop --site lichess
+  ```
+
+  Re-run offline later from archived recordings with `--replay auto_calibration/recordings/desktop --fresh`.
+
+- **Offline fitting from existing screenshots**:
 
   ```bash
   venv/bin/python -m auto_calibration.offline_fitter \
       --dir <screenshots/> --profile desktop --site lichess --extract-all --visualise
   ```
 
-  Select it at runtime with `--calibration-profile desktop`, or the
-  `HCP_CALIBRATION_PROFILE` environment variable. Without one the bot falls
-  back to hardcoded 1920x1080 coordinates.
+Select your profile at runtime with `--calibration-profile desktop`, or the
+`HCP_CALIBRATION_PROFILE` environment variable. Without one the bot falls back
+to hardcoded 1920x1080 coordinates.
+
+### Running in a background window on Linux (Xephyr / Wayland)
+
+On Linux (including Wayland desktops such as Ubuntu 26.04 where GNOME no longer
+ships an Xorg session), you can run the bot inside a nested X11 window that
+keeps its own virtual cursor and framebuffer — so you can cover it with other
+windows or work on another workspace while it plays:
+
+```bash
+scripts/utilities/xephyr_session.sh start --display :2 --size 1920x1080
+DISPLAY=:2 venv/bin/python -m auto_calibration.live_calibrator --profile xephyr --site lichess
+DISPLAY=:2 venv/bin/python main.py --calibration-profile xephyr
+scripts/utilities/xephyr_session.sh stop --display :2
+```
+
+*(Avoid minimizing the Xephyr window; covering it or moving it to another
+workspace works fine.)*
 
 ## Usage
 
@@ -104,6 +137,7 @@ venv/bin/python -m unittest discover -s testing/client         # must stay green
 venv/bin/python -m unittest discover -s testing/engine_parity  # real-Stockfish golden master
 venv/bin/python -m auto_calibration.calibration_readback_test \
     --screenshots auto_calibration/offline_screenshots/desktop --profile desktop
+venv/bin/python -m scripts.utilities.benchmark_machine --profile desktop --log logs/latest/client.log
 ```
 
 Every client test is a regression from a real logged game; each file's

@@ -2,6 +2,19 @@
 
 Automated chess board detection and UI calibration for Lichess. This module fits coordinates for the board, clocks, and other UI elements, and extracts piece/digit templates from saved screenshots.
 
+## Quick Start (Live Auto-Calibration)
+
+Watch live play, automatically snapshot every needed state (`start1`, `start2`, `play`, `end1` + results), record lossless FFV1 `.mkv` playthrough footage, fit the profile on `Ctrl+C`, and audit any missing coverage:
+
+```bash
+# Live capture + automatic fit (add DISPLAY=:2 if using Xephyr)
+python -m auto_calibration.live_calibrator --profile laptop --site lichess
+
+# Re-calibrate completely offline from archived recordings (no display needed)
+python -m auto_calibration.live_calibrator --profile laptop --site lichess \
+    --replay auto_calibration/recordings/laptop --fresh
+```
+
 ## Quick Start (Offline Fitting)
 
 The preferred way to calibrate is using a directory of screenshots:
@@ -37,6 +50,7 @@ python -m auto_calibration.calibration_readback_test --screenshots ./my_screensh
 ## Directory Structure
 
 ### Core Scripts
+*   `live_calibrator.py`: Watches live play (or replays lossless `.mkv` recordings), captures labelled screenshots with sidecars, fits the profile, and reports missing coverage.
 *   `offline_fitter.py`: Main entry point for fitting calibration from screenshots.
 *   `calibration_readback_test.py`: Verifies calibration accuracy against ground truth.
 *   `board_detector.py`: Core logic for finding the chess board using colour segmentation.
