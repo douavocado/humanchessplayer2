@@ -17,6 +17,25 @@ import chess.engine
 from common.board_information import is_takeback, calculate_threatened_levels, PIECE_VALS
 
 
+def _board_after_pv_captures(board, stockfish_analysis):
+    """Return a copy of ``board`` with leading PV captures resolved.
+
+    Prevents ``decide_resign`` from seeing a temporary mid-exchange deficit
+    (e.g. opponent just played Rxd6 and our forced recapture Rxd6 has not been
+    played yet) as a real material collapse, while still counting material
+    honestly when the opponent can recapture back.
+    """
+    resolved = board.copy()
+    if not stockfish_analysis:
+        return resolved
+    pv = stockfish_analysis[0].get("pv") or ()
+    for move in pv:
+        if not resolved.is_legal(move) or not resolved.is_capture(move):
+            break
+        resolved.push(move)
+    return resolved
+
+
 def decide_resign(engine):
     """ The decision making function which decides whether to resign.
 
@@ -41,10 +60,13 @@ def decide_resign(engine):
     win_pct = engine.lucas_analytics["win_prob"]
 
     # We shall only resign if our win percentage is sufficiently low, and the material
-    # imbalance is obvious
+    # imbalance is obvious AFTER any immediate capture/recapture chain resolves.
     mat_dic = {1:1, 2:3.1, 3:3.5, 4:5.5, 5:9.9, 6:3}
-    our_mat = sum([len(engine.current_board.pieces(x, engine.input_info["side"]))*mat_dic[x] for x in range(1,7)])
-    opp_mat = sum([len(engine.current_board.pieces(x, not engine.input_info["side"]))*mat_dic[x] for x in range(1,7)])
+    eval_board = _board_after_pv_captures(
+        engine.current_board, getattr(engine, "stockfish_analysis", None)
+    )
+    our_mat = sum([len(eval_board.pieces(x, engine.input_info["side"]))*mat_dic[x] for x in range(1,7)])
+    opp_mat = sum([len(eval_board.pieces(x, not engine.input_info["side"]))*mat_dic[x] for x in range(1,7)])
     if win_pct < np.log(starting_time)* opp_time/(500*starting_time) and opp_mat - our_mat > 5:
         engine.log += "Win percentage too low, material imbalance too large and opponent time too high, resigning... \n"
         return True
