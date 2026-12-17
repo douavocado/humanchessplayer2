@@ -31,32 +31,35 @@ def remove_background_colours(img: np.ndarray, thresh: float = 1.04) -> np.ndarr
     """
     if img is None or img.size == 0:
         return np.zeros((10, 10), dtype=np.uint8)
-    
+
     if img.ndim == 2:
         return img  # Already grayscale
-    
-    img_f = img.astype(np.float32)
+
+    bgr = img if img.shape[2] == 3 else img[:, :, :3]
+    t = thresh - 1.0
+
+    # For uint8 with t * 255 <= 11 (e.g. default thresh=1.04), the ratio test
+    # is a strict subset of (abs_spread < 12) -- bit-exact via OpenCV SIMD.
+    if bgr.dtype == np.uint8 and t * 255.0 <= 11.0:
+        b, g, r = cv2.split(bgr)
+        spread = cv2.subtract(cv2.max(cv2.max(b, g), r), cv2.min(cv2.min(b, g), r))
+        _, mask = cv2.threshold(spread, 11, 255, cv2.THRESH_BINARY_INV)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        return cv2.bitwise_and(gray, mask)
+
+    img_f = bgr.astype(np.float32)
     b, g, r = img_f[:, :, 0], img_f[:, :, 1], img_f[:, :, 2]
     eps = 1e-10
-    t = thresh - 1
-    
+
     mask = (
         (np.abs(b / (g + eps) - 1.0) < t) &
         (np.abs(b / (r + eps) - 1.0) < t) &
         (np.abs(g / (r + eps) - 1.0) < t)
     )
-
-    # Ratio checks are unstable near zero: a near-black pixel like
-    # (31,33,34) has only a 3-unit spread but fails the ~4% ratio
-    # tolerance, so true-black chess pieces (e.g. chess.com's, darker than
-    # Lichess's charcoal) get zeroed out as if they were background. An
-    # absolute-spread fallback catches these without affecting the ratio
-    # test's behaviour on board squares (light ~24-unit spread, dark
-    # ~64-unit - both well above this threshold).
     abs_spread = np.max(img_f, axis=-1) - np.min(img_f, axis=-1)
     mask = mask | (abs_spread < 12)
 
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     return (gray * mask).astype(np.uint8)
 
 

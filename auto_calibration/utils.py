@@ -115,20 +115,28 @@ def remove_background_colours(img: np.ndarray, thresh: float = 1.04) -> np.ndarr
     Returns:
         Greyscale image with background removed.
     """
+    if img is None or img.size == 0:
+        return np.zeros((10, 10), dtype=np.uint8)
+    if img.ndim == 2:
+        return img
+
+    bgr = img if img.shape[2] == 3 else img[:, :, :3]
+    t = thresh - 1.0
+    if bgr.dtype == np.uint8 and t * 255.0 <= 11.0:
+        b, g, r = cv2.split(bgr)
+        spread = cv2.subtract(cv2.max(cv2.max(b, g), r), cv2.min(cv2.min(b, g), r))
+        _, mask = cv2.threshold(spread, 11, 255, cv2.THRESH_BINARY_INV)
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        return cv2.bitwise_and(gray, mask)
+
     ratio_mask = (
-        (np.abs(img[:, :, 0] / (img[:, :, 1] + 1e-10) - 1) < thresh - 1) &
-        (np.abs(img[:, :, 0] / (img[:, :, 2] + 1e-10) - 1) < thresh - 1) &
-        (np.abs(img[:, :, 1] / (img[:, :, 2] + 1e-10) - 1) < thresh - 1)
+        (np.abs(bgr[:, :, 0] / (bgr[:, :, 1] + 1e-10) - 1) < t) &
+        (np.abs(bgr[:, :, 0] / (bgr[:, :, 2] + 1e-10) - 1) < t) &
+        (np.abs(bgr[:, :, 1] / (bgr[:, :, 2] + 1e-10) - 1) < t)
     )
-    # Ratio checks are unstable near zero: a near-black pixel like
-    # (31,33,34) has only a 3-unit spread but fails the ~4% ratio
-    # tolerance, so true-black chess pieces get zeroed out as if they were
-    # coloured background. An absolute-spread fallback catches these
-    # without affecting the ratio test's behaviour on board squares (light
-    # ~24-unit spread, dark ~64-unit - both well above this threshold).
-    abs_spread = img[:, :, :3].max(axis=-1).astype(np.float32) - img[:, :, :3].min(axis=-1).astype(np.float32)
+    abs_spread = bgr.max(axis=-1).astype(np.float32) - bgr.min(axis=-1).astype(np.float32)
     mask = ratio_mask | (abs_spread < 12)
-    res = (img * np.expand_dims(mask, -1)).astype(np.uint8)
+    res = (bgr * np.expand_dims(mask, -1)).astype(np.uint8)
 
     # Convert to greyscale
     res = cv2.cvtColor(res, cv2.COLOR_BGR2GRAY)
