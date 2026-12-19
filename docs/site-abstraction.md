@@ -4,9 +4,10 @@ Status: **all four stages implemented.** Verification results are recorded
 under each stage below.
 
 chess.com interaction is now implemented too: resign is a single click with
-no confirmation step, and the lobby sequence (Play -> Play Online ->
-time-control dropdown -> control -> Start Game) is calibrated from the
-find_new_game_* screenshots.
+no confirmation step (OCR-refined during calibration), and the lobby sequence
+(Play -> Play Online -> time-control dropdown -> control -> Start Game) uses
+resolution-independent OCR + Start Game button geometry with 4K board-step
+offsets as fallbacks.
 
 ## The problem
 
@@ -199,9 +200,13 @@ existing debug-screenshot and log lines keep their current detail.
 
 ### 3. Per-site lifecycle
 
-**`LichessSite.detect_game_end`** is today's Methods 1 → 2 → 2b → 3, in
-order, unchanged. This is the correctness anchor: the refactor must not alter
-lichess behaviour at all.
+**`LichessSite.detect_game_end`** runs Methods 1 → 2 → 2b → 3 in order.
+Method 2b (`find_game_over_message`) first searches the full status panel for
+calibrated message templates and falls back to throttled dark-theme-aware OCR
+over the trimmed status panel (so aborted / "didn't move" / result messages are
+detected even when a profile lacks those templates). `LichessSite.detect_new_game`
+likewise guards against `game_over_screen_visible()` so an aborted game left on
+the starting position cannot falsely re-trigger a new game.
 
 **`ChessComSite.detect_game_end`** is Methods 1 → 2 only:
 
@@ -470,14 +475,19 @@ Each stage is independently shippable and independently verifiable.
   sequences compared exactly: `berserk`, `back_to_lobby`, `resign` and all
   ten time-control lobby fallbacks produce **identical (x, y, tolerance,
   clicks)** sequences.
-- chess.com's lobby is calibrated from the `find_new_game_*` screenshots.
-  Two details are worth keeping: the green **Start Game** button is located
-  by colour rather than position, because opening the time-control dropdown
-  pushes it down the panel (measured at y=308 collapsed, y=788 open) and a
-  missed click would land on the variant selector and silently change the
-  game type; and an **unsupported time control is refused rather than
-  approximated**, since chess.com's default grid has no 5+3 and clicking the
-  nearest cell would start a game whose pacing the engine then gets wrong.
+- chess.com's lobby was initially calibrated from 4K `find_new_game_*`
+  screenshots and subsequently upgraded to be resolution-independent (working on
+  both 1080p Xephyr and 4K desktops): `Play Online`, the time-control dropdown,
+  and the 3-column time-control grid are located via dark-theme-inverted OCR
+  (with the grid anchored on the green **Start Game** button's horizontal span
+  and screen-clamped captures), keeping the original board-step offsets as
+  fallbacks. Two details are worth keeping: the green **Start Game** button is
+  located by colour + aspect ratio rather than fixed position, because opening
+  the time-control dropdown pushes it down the panel and a missed click would
+  land on the variant selector and silently change the game type; and an
+  **unsupported time control is refused rather than approximated**, since
+  chess.com's default grid has no 5+3 and clicking the nearest cell would start
+  a game whose pacing the engine then gets wrong.
 - *Verification (done):* every planned click was replayed against the
   screenshots and checked to land inside its intended control - all five
   lobby steps, and all nine time-control cells dead-centre. The Start Game

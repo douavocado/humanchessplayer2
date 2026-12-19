@@ -75,7 +75,7 @@ geometry, theme colours, and piece/digit/result templates):
 
   ```bash
   venv/bin/python -m auto_calibration.live_calibrator \
-      --profile desktop --site lichess
+      --profile desktop --site lichess   # or --site chess_com
   ```
 
   Re-run offline later from archived recordings with `--replay auto_calibration/recordings/desktop --fresh`.
@@ -100,7 +100,7 @@ windows or work on another workspace while it plays:
 
 ```bash
 scripts/utilities/xephyr_session.sh start --display :2 --size 1920x1080
-DISPLAY=:2 venv/bin/python -m auto_calibration.live_calibrator --profile xephyr --site lichess
+DISPLAY=:2 venv/bin/python -m auto_calibration.live_calibrator --profile xephyr --site lichess  # or --site chess_com
 DISPLAY=:2 venv/bin/python main.py --calibration-profile xephyr
 scripts/utilities/xephyr_session.sh stop --display :2
 ```

@@ -1,28 +1,32 @@
 # Auto-Calibration Module
 
-Automated chess board detection and UI calibration for Lichess. This module fits coordinates for the board, clocks, and other UI elements, and extracts piece/digit templates from saved screenshots.
+Automated chess board detection and UI calibration for Lichess and chess.com. This module fits coordinates for the board, clocks, and other UI elements, and extracts piece/digit templates and highlight/premove colour schemes from live play or saved screenshots.
 
 ## Quick Start (Live Auto-Calibration)
 
-Watch live play, automatically snapshot every needed state (`start1`, `start2`, `play`, `end1` + results), record lossless FFV1 `.mkv` playthrough footage, fit the profile on `Ctrl+C`, and audit any missing coverage:
+Watch live play, automatically snapshot every needed state (`start1`, `start2`, `play`, `end1` + results on Lichess; `start1`, `play`, and centre game-over modal `end1` on chess.com), record lossless FFV1 `.mkv` playthrough footage, fit the profile on `Ctrl+C`, and audit any missing coverage:
 
 ```bash
 # Live capture + automatic fit (add DISPLAY=:2 if using Xephyr)
-python -m auto_calibration.live_calibrator --profile laptop --site lichess
+venv/bin/python -m auto_calibration.live_calibrator --profile laptop --site lichess
+venv/bin/python -m auto_calibration.live_calibrator --profile xephyr_chess_com --site chess_com
 
 # Re-calibrate completely offline from archived recordings (no display needed)
-python -m auto_calibration.live_calibrator --profile laptop --site lichess \
+venv/bin/python -m auto_calibration.live_calibrator --profile laptop --site lichess \
     --replay auto_calibration/recordings/laptop --fresh
 ```
 
 ## Quick Start (Offline Fitting)
 
-The preferred way to calibrate is using a directory of screenshots:
+The preferred way to calibrate from an existing screenshot folder:
 
 ```bash
 # Fit coordinates and extract all templates from a directory with debug visualisations
-python -m auto_calibration.offline_fitter --dir ./my_screenshots/ --profile laptop --extract-all --visualise
+venv/bin/python -m auto_calibration.offline_fitter \
+    --dir ./my_screenshots/ --profile laptop --site lichess --extract-all --visualise
 ```
+
+Pass `--site chess_com` for chess.com screenshots so player/rating rows, zero-offset clock states, salmon premove colours, and OCR-refined `resign_button` coordinates are fitted appropriately.
 
 ### Fitting from a single screenshot
 
@@ -68,4 +72,5 @@ python -m auto_calibration.calibration_readback_test --screenshots ./my_screensh
 *   `calibration_outputs/`: Timestamped folders containing debug visualisations of the fitting process.
 *   `calibration_debug/`: Output directory for `calibration_readback_test.py` verification images.
 *   `offline_screenshots/`: Recommended location for storing calibration screenshots.
+*   `recordings/`: Lossless FFV1 `.mkv` playthrough recordings saved by `live_calibrator.py` for offline `--replay` re-calibration.
 *   `debug_calibration.ipynb`: Jupyter notebook for interactive debugging of calibration logic.
