@@ -44,7 +44,7 @@ from common.search_constants import (
     FAST_PONDER_TIME_ALLOWED, FAST_PONDER_WIDTH_OFFSET,
     FAST_PONDER_MAX_WIDTH, FAST_PONDER_MIN_CLOCK,
 )
-from common.utils import (extend_mate_score)
+from common.utils import cap_winning_mate_score
 from common import strength_profiles
 from common.logging import get_logger, LogLevel, LegacyLoggerAdapter
 from engine_components import simple_decisions, state, mood_manager, stockfish_move_logic, human_move_logic, decision_logic, game_character, premover, ponderer, opening_book
@@ -379,7 +379,7 @@ class Engine:
         for analysis_object in self.stockfish_analysis:
             move_uci = analysis_object['pv'][0].uci()
             if move_uci in root_moves:
-                eval_ = extend_mate_score(analysis_object['score'].pov(self.input_info["side"]).score(mate_score=2500))
+                eval_ = cap_winning_mate_score(analysis_object['score'].pov(self.input_info["side"]))
 
                 human_move_evals[move_uci] = eval_
         

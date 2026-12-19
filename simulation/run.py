@@ -182,7 +182,8 @@ def main(argv=None) -> int:
                    help="probability of vetting an ordinary premove with "
                         "check_safe_premove, for both bots (default "
                         "common.search_constants.MIDGAME_PREMOVE_VETO_P)")
-    p.add_argument("--reeval-order", choices=("random", "human", "eval"),
+    from common.search_constants import REEVAL_ORDERS
+    p.add_argument("--reeval-order", choices=REEVAL_ORDERS,
                    help="which root moves get the deeper second look when "
                         "there is not time for all of them (default "
                         "common.search_constants.REEVAL_ORDER)")

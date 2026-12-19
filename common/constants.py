@@ -128,13 +128,12 @@ QUICKNESS = 2.5 # adjust depending on computer fastness. The bigger the number t
 # this the bot's per-game mean move time is unnaturally consistent. 0 disables.
 GAME_PACE_SIGMA = 0.36
 GAME_PACE_CLIP = (0.5, 2.0)
-# Mean bias on the pace draw. 0.90 for the 2500-2800 comparison band:
-# that population averages 1.16s/move vs the bot's 1.26s (z +0.3..+0.4
-# across four 300-game runs) -- stronger bullet players simply move
-# faster. The realised trim is smaller than x0.90 because the engine
-# compute floor bounds short think times; also nudges near-boundary moves
-# under the 1s instant cutoff and lifts movetime_cv toward the human mean.
-GAME_PACE_MEAN = 0.83
+# Mean bias on the pace draw. 0.74 for the 2500-2800 comparison band:
+# that population averages 1.16s/move; after restoring the 60+0 long-think
+# tail (CLOCK_BUDGET_SHORT_TC_EXPONENT), 0.83 ran at 1.256s (+0.92 player_z).
+# Trimming to 0.74 re-centres movetime_mean onto ~1.16s, lifts movetime_cv
+# toward 1.13, and nudges near-boundary moves under the 1s instant cutoff.
+GAME_PACE_MEAN = 0.74
 # Correlation between this game's snappiness latent z_snap and its log-pace
 # draw (engine_components/game_character.py). Uncoupled draws let a
 # fast-think-time game draw low ponder/premove propensity (and vice versa),
@@ -523,4 +522,20 @@ DIFFICULTY   |   QUICKNESS   |    ELO
 # passes unchanged whatever this is set to. Add a scenario inside the band
 # before trusting a green run on it (same trap as the REEVAL_ORDER default
 # flip).
-PHASE_BRIDGE_WIDTH = 0.0
+# Winning-mate compression for human-filtered move selection (>=10s path;
+# common/utils.py:cap_winning_mate_score). extend_mate_score maps M4 to +3596cp,
+# making it impossible for human eval noise to choose a practical +700cp win
+# (e.g. grabbing a hanging queen/rook) over a quiet M4 mating net. Humans in
+# 2500-2800 bullet spot M1/M2 reliably but miss M3+ while still winning at
+# ~7x the bot's rate (median played alternative +682cp), driving a large slice
+# of the ACPL gap at near-zero win-chance loss. Keeping M1/M2 fully extended
+# while compressing M3+ into the ~650..770cp winning band preserves M3>M4>...
+# ordering and keeps M3+ >500cp above equal moves (never throws to equal).
+WINNING_MATE_MIN_MOVES = 3
+WINNING_MATE_CAP = 650
+WINNING_MATE_STEP = 10
+
+# Activated at 4.0: blends only min/maj 4-7, every band of which was measured
+# in the 8400-position held-out sweep (+0.40pp pooled p=0.023, +1.58pp at the
+# 6-piece boundary p=0.040).
+PHASE_BRIDGE_WIDTH = 4.0

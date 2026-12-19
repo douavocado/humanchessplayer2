@@ -9,6 +9,9 @@ import chess.engine
 import time
 
 from common.board_information import calculate_threatened_levels, get_threatened_board, PIECE_VALS
+from common.constants import (
+    WINNING_MATE_MIN_MOVES, WINNING_MATE_CAP, WINNING_MATE_STEP,
+)
 
 class InvalidPositionError(Exception):
     """ A board given to the engine is structurally impossible (e.g. a king
@@ -78,6 +81,41 @@ def extend_mate_score(score, mate_score=2500, extension=100):
         return score + (score+15 -mate_score)*extension
     else:
         return score
+
+
+def cap_winning_mate_score(
+    pov_score,
+    mate_score=2500,
+    extension=100,
+    min_mate=WINNING_MATE_MIN_MOVES,
+    cap=WINNING_MATE_CAP,
+    step=WINNING_MATE_STEP,
+    move_offset=0,
+):
+    """ Score a python-chess POV Score for human-filtered move selection,
+        compressing deep winning mates (M3+) into the ordinary winning cp band.
+
+        - M1 and M2 (effective mate distance < min_mate) keep full
+          extend_mate_score so obvious mates are never missed.
+        - Opponent mates (m <= 0) and non-mate cp scores (m is None) are
+          untouched (avoids confusing +2450cp non-mate evals with Mate(+50)).
+        - M3+ compresses to cap + max(0, 15 - eff_m) * step (~650..770cp),
+          keeping M3 > M4 > ... ordering and staying >500cp above equal moves
+          while letting practical +650..+900cp wins compete naturally.
+        - move_offset=1 is used when scoring the board immediately after our
+          candidate move (opponent to move), where python-chess's mate() has
+          decremented by 1 relative to the root mate distance.
+    """
+    m = pov_score.mate()
+    if m is not None and m > 0:
+        eff_m = m + move_offset
+        if eff_m >= min_mate:
+            return cap + max(0, 15 - eff_m) * step
+    return extend_mate_score(
+        pov_score.score(mate_score=mate_score),
+        mate_score=mate_score,
+        extension=extension,
+    )
 
 def scramble_fire_veto(board_now: chess.Board, move_uci: str) -> bool:
     """ Whether a blind scramble fire (a stale pondered move played on the

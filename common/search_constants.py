@@ -281,7 +281,11 @@ FAST_PONDER_MIN_CLOCK = 10.0
 # construction (rarely more than 2-3 real branches at any position), so its
 # cap is tighter than the broad fallback book's.
 OPENING_REPERTOIRE_TOP_N = 3
-OPENING_BOOK_TOP_N = 5
+# Tightened from 5 -> 2 (2026-12): measured over 1,709 bullet.bin positions in
+# val150, TOP_N=5 gave expected t1=0.317 / t2=0.519 vs 2500-2800 human opening
+# t1=0.359 / t2=0.567; TOP_N=2 lifts bullet.bin to t1=0.348 / t2=0.575 while
+# keeping two main lines per position and leaving repertoire.bin untouched.
+OPENING_BOOK_TOP_N = 2
 
 # ---------------------------------------------------------------------------
 # 8. Stockfish engine config (Threads / Hash)

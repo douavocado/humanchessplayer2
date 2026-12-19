@@ -63,8 +63,9 @@ class TestPhaseWeightsShape(unittest.TestCase):
 class TestBridgeIsInertAtZero(unittest.TestCase):
     """Width 0 must reproduce the hard cutoff exactly."""
 
-    def test_ships_inert(self):
-        self.assertEqual(PHASE_BRIDGE_WIDTH, 0.0)
+    def test_default_bridge_width(self):
+        # Activated at 4.0 (blends measured bands min/maj 4-7 only).
+        self.assertEqual(PHASE_BRIDGE_WIDTH, 4.0)
 
     def test_zero_width_is_one_hot_on_phase_of_game(self):
         for fen in FENS_BY_COUNT.values():

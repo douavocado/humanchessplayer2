@@ -30,7 +30,7 @@ import chess
 import chess.engine
 
 from common.board_information import phase_of_game, calculate_threatened_levels
-from common.utils import extend_mate_score
+from common.utils import extend_mate_score, cap_winning_mate_score
 from common.search_constants import (
     MAX_CALC_DEPTH_COEFF, REEVAL_ORDER, PONDER_MIN_ROOT_MOVES,
 )
@@ -99,13 +99,19 @@ def ponder_moves(engine, board, move_ucis, search_width, prev_board=None, log=Tr
             single_analysis = engine.ponder_stockfish_engine.analyse(dummy_board, chess.engine.Limit(time=0.05), root_moves=root_moves)
         else:
             single_analysis = engine.stockfish_engine.analyse(dummy_board, chess.engine.Limit(time=0.02), root_moves=root_moves)
+        _move_offset = 1 if dummy_board.turn != engine.input_info["side"] else 0
         if "pv" in single_analysis:
             response = single_analysis["pv"][0].uci()
-            eval_ = extend_mate_score(single_analysis['score'].pov(engine.input_info["side"]).score(mate_score=2500))
+            eval_ = cap_winning_mate_score(
+                single_analysis['score'].pov(engine.input_info["side"]),
+                move_offset=_move_offset,
+            )
         else:
             engine.log += "ERROR: KeyError pv not in analysis object {}. Returning random response as well as retaining current_eval. \n".format(single_analysis)
             response = root_moves[0].uci() # pick first one
-            eval_ = extend_mate_score(engine.stockfish_analysis[0]["score"].pov(engine.input_info["side"]).score(mate_score=2500))
+            eval_ = cap_winning_mate_score(
+                engine.stockfish_analysis[0]["score"].pov(engine.input_info["side"]),
+            )
 
         return_dic[move_uci] = [response, eval_]
 
@@ -406,7 +412,7 @@ def ponder(engine, board, time_allowed, search_width, time_per_position=0.1, pre
                 if use_ponder:
                     an_obj = engine.ponder_stockfish_engine.analyse(dummy_board, limit=chess.engine.Limit(depth=8, time=0.02), root_moves=[chess.Move.from_uci(move_uci)])
                     if "score" in an_obj:
-                        new_eval = extend_mate_score(an_obj["score"].pov(engine.input_info["side"]).score(mate_score=2500))
+                        new_eval = cap_winning_mate_score(an_obj["score"].pov(engine.input_info["side"]))
                     else:
                         # something went wrong
                         engine.log += "Something went wrong with analysis object with use_ponder: {}. Returning no ponder dic. \n".format(an_obj)
@@ -414,7 +420,7 @@ def ponder(engine, board, time_allowed, search_width, time_per_position=0.1, pre
                 else:
                     an_obj = engine.stockfish_engine.analyse(dummy_board, limit=chess.engine.Limit(depth=8, time=0.02), root_moves=[chess.Move.from_uci(move_uci)])
                     if "score" in an_obj:
-                        new_eval = extend_mate_score(an_obj["score"].pov(engine.input_info["side"]).score(mate_score=2500))
+                        new_eval = cap_winning_mate_score(an_obj["score"].pov(engine.input_info["side"]))
                     else:
                         # something went wrong
                         engine.log += "Something went wrong with analysis object: {}. Returning no ponder dic. \n".format(an_obj)
