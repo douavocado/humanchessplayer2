@@ -19,6 +19,11 @@ import chess
 
 from common.utils import extend_mate_score
 from engine_components import human_move_logic
+from engine_components.liquidation import (
+    is_liquidation_active,
+    probe_missing_captures,
+    score_liquidation_moves,
+)
 from common.board_information import move_progress_score, seen_position_keys
 from common.constants import (
     FLAG_RACE_TIME, FLAG_RACE_EVAL_CAP,
@@ -63,7 +68,23 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
     own_time = max(engine.input_info["self_clock_times"][-1],1)
     opp_time = max(engine.input_info["opp_clock_times"][-1],1)
     top_engine_move = max(move_eval_dic.keys(), key= lambda x: move_eval_dic[x])
-    if opp_time > own_time and max(move_eval_dic.values()) >= 2490 and engine.mood == "hurry": #mate in less than 15 and we are under time pressure
+
+    # Check flag-insurance / opponent-piece liquidation before the mate/endgame
+    # early-returns: when we are low and decently behind on clock, decisively
+    # ahead (without an immediate M1/M2), and the opponent still has 1..4
+    # non-king pieces/pawns, prefer stripping their mating material first; once
+    # they are down to a bare king, liq_urgency drops to 0 and normal closing
+    # logic resumes.
+    top_pov = analysis[0]["score"].pov(board.turn) if analysis else None
+    top_mate_in = top_pov.mate() if top_pov is not None else None
+    top_analysis_eval = (
+        extend_mate_score(top_pov.score(mate_score=2500))
+        if top_pov is not None else max(move_eval_dic.values())
+    )
+    gate_eval = max(max(move_eval_dic.values()), top_analysis_eval)
+    liq_urgency = is_liquidation_active(board, own_time, opp_time, gate_eval, mate_in=top_mate_in)
+
+    if liq_urgency == 0.0 and opp_time > own_time and max(move_eval_dic.values()) >= 2490 and engine.mood == "hurry": #mate in less than 15 and we are under time pressure
         # Humans dash out a spotted mate in a flag race -- but far from
         # always (see FLAG_RACE_* in constants: throwing the won endgame
         # is a signature human catastrophe the analyser looks for).
@@ -74,7 +95,7 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
         else:
             if log:
                 engine.log += "We spotted mate in {}, but by chance we don't go for top move. \n".format(2500-move_eval_dic[top_engine_move])
-    else:
+    elif liq_urgency == 0.0:
         no_pieces = len(chess.SquareSet(board.occupied))
         if no_pieces < 10 and engine.mood == "hurry": # less than 10 pieces including kings
             # with some probability play best move
@@ -87,6 +108,15 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
                     engine.log += "Less than 10 pieces on the board, but by chance not playing top engine move. \n"
     if log:
         engine.log += "Sampled the following moves and their corresponding evals: {} \n".format(move_eval_dic)
+
+    if liq_urgency > 0.0:
+        probed_captures = probe_missing_captures(engine, board, move_eval_dic, cap_winning_mate=False)
+        if probed_captures:
+            move_eval_dic.update(probed_captures)
+            if log:
+                engine.log += "Flag-insurance (urgency {:.2f}): probed missing captures {}. \n".format(
+                    liq_urgency, probed_captures)
+
     move_distance_dic = {}
     for move_uci in move_eval_dic.keys():
         distance = 0
@@ -135,6 +165,7 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
     # games scramble cleanly, a minority blunder-prone, and a blind move
     # drops the eval term entirely -- pure hand-distance + noise -- which
     # is how a won ending actually gets thrown.
+    is_blind_move = False
     if own_time < FLAG_RACE_TIME:
         skill = engine.game_scramble_skill
         if skill is None:
@@ -144,6 +175,7 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
             eval_cap = FLAG_RACE_CAP_MIN + skill * (FLAG_RACE_CAP_MAX - FLAG_RACE_CAP_MIN)
             blind_p = FLAG_RACE_BLIND_P_MAX * (1 - skill) ** 2
         if np.random.random() < blind_p:
+            is_blind_move = True
             appeal_eval_dic = {m: 0 for m in move_eval_dic}
             if log:
                 engine.log += "Scramble blind move (skill {:.2f}, p {:.3f}): dropping evals, picking on hand distance and noise alone. \n".format(skill, blind_p)
@@ -177,7 +209,23 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
             engine.log += "Winning position, scoring conversion progress per move: {} \n".format(
                 {m: round(v, 2) for m, v in move_progress_dic.items() if v != 0.0})
 
-    move_appealing_dic = {move_uci : 10 + appeal_eval_dic[move_uci]*(own_time+5)/2000 - move_distance_dic[move_uci] + move_progress_dic[move_uci] for move_uci in move_eval_dic.keys()}
+    liq_bonuses = {}
+    if liq_urgency > 0.0 and not is_blind_move:
+        liq_bonuses = score_liquidation_moves(board, move_eval_dic, liq_urgency, mode="appeal")
+        if liq_bonuses and log:
+            engine.log += "Flag-insurance liquidation bonuses (urgency {:.2f}): {} \n".format(
+                liq_urgency, {m: round(v, 2) for m, v in liq_bonuses.items()})
+
+    move_appealing_dic = {
+        move_uci: (
+            10
+            + appeal_eval_dic[move_uci] * (own_time + 5) / 2000
+            - move_distance_dic[move_uci]
+            + move_progress_dic[move_uci]
+            + liq_bonuses.get(move_uci, 0.0)
+        )
+        for move_uci in move_eval_dic.keys()
+    }
     if log:
         engine.log += "Combining both the dictionary preferences, we have their move preferences: {} \n".format(move_appealing_dic)
     # Add noise to introduce randomness. The lower our time, the more the noise

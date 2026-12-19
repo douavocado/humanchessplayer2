@@ -458,6 +458,51 @@ REPETITION_TWOFOLD_PENALTY = 100
 # a repetition, and may well want one.
 REPETITION_WINNING_EVAL = 150
 
+# --- Flag-insurance / opponent-piece liquidation (engine_components/liquidation.py)
+# In a time scramble where we are significantly behind on the clock but
+# decisively winning on the board and the opponent only has a handful of
+# pieces/pawns left, real bullet players switch from pure checkmate/conversion
+# to stripping the opponent's remaining mating material (even via material
+# sacrifices that preserve our big lead, or trading down to a bare enemy king
+# at critical clocks) so running out of time guarantees at least a draw.
+LIQUIDATE_MAX_OWN_TIME = 12.0
+LIQUIDATE_MIN_TIME_DEFICIT = 4.0
+LIQUIDATE_MAX_TIME_RATIO = 0.60
+LIQUIDATE_MIN_BEST_EVAL = 400
+# Do not override immediate forced M1 / M2.
+LIQUIDATE_MATE_BYPASS_MOVES = 2
+LIQUIDATE_MAX_OPP_PIECES = 4
+LIQUIDATE_HUNT_MAX_OPP_PIECES = 3
+# Post-move eval floors as a function of urgency in [0.25, 1.0]:
+# - Clearing the opponent's very last piece/pawn (bare king -> guaranteed draw
+#   on both Lichess and chess.com): ramps from +250cp at mild urgency down to
+#   0cp at extreme urgency (critical clock vs large opponent clock).
+# - Chipping away when opponent still has pieces left: strictly preserves a
+#   decisive lead, ramping from +400cp down to +250cp.
+LIQUIDATE_LAST_PIECE_FLOOR_LO = 0
+LIQUIDATE_LAST_PIECE_FLOOR_HI = 250
+LIQUIDATE_MULTI_PIECE_FLOOR_LO = 250
+LIQUIDATE_MULTI_PIECE_FLOOR_HI = 400
+# Shallow Stockfish probe for legal captures missed by NN top-k / multipv sample.
+LIQUIDATE_PROBE_DEPTH = 6
+LIQUIDATE_PROBE_TIME = 0.015
+# Appeal-point bonuses in stockfish_move_logic.get_stockfish_move.
+# Sized against the ~2-3pt hand-distance spread, ~2pt sac eval drop, and the
+# max-of-20 Gaussian noise (~1.6pt at 3s) so a last-piece capture reliably
+# wins the scramble while still remaining probabilistic.
+LIQUIDATE_LAST_PIECE_APPEAL = 8.0
+LIQUIDATE_CAPTURE_APPEAL = 5.0
+LIQUIDATE_HUNT_ATTACK_APPEAL = 2.0
+LIQUIDATE_HUNT_APPROACH_APPEAL = 0.40
+# Centipawn bonuses in engine.get_human_move (where winning non-mate evals are
+# capped at LIQUIDATE_HUMAN_EVAL_CAP while liquidation is active so a +1300
+# quiet move doesn't drown out a +500 bare-king rook sacrifice).
+LIQUIDATE_HUMAN_EVAL_CAP = 700
+LIQUIDATE_LAST_PIECE_CP = 650
+LIQUIDATE_CAPTURE_CP = 350
+LIQUIDATE_HUNT_ATTACK_CP = 90
+LIQUIDATE_HUNT_APPROACH_CP = 35
+
 DIFFICULTY = 3 # engine difficulty
 MOUSE_QUICKNESS = 4 # number between 0 and 10. Bigger the number the slower we are with mouse movements
 RESOLUTION_SCALE = 2.0  # Set to 2.0 for 4K, 1.0 for 1080p - adjusts mouse curve point density

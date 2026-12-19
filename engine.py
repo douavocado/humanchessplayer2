@@ -31,6 +31,7 @@ from common.constants import (PATH_TO_STOCKFISH, MOVE_FROM_WEIGHTS_OP_PTH, MOVE_
                               OPENING_REPERTOIRE_PATH,
                               AMBIGUITY_FORCED_SNAP_DELTA, AMBIGUITY_MESSY_SNAP_DELTA,
                               OPENING_BOOK_FAST_PATH, GAME_PONDER_WIDTH_BASE,
+                              LIQUIDATE_HUMAN_EVAL_CAP,
                               )
 
 from common.board_information import (
@@ -47,7 +48,7 @@ from common.search_constants import (
 from common.utils import cap_winning_mate_score
 from common import strength_profiles
 from common.logging import get_logger, LogLevel, LegacyLoggerAdapter
-from engine_components import simple_decisions, state, mood_manager, stockfish_move_logic, human_move_logic, decision_logic, game_character, premover, ponderer, opening_book
+from engine_components import simple_decisions, state, mood_manager, stockfish_move_logic, human_move_logic, decision_logic, game_character, premover, ponderer, opening_book, liquidation
 
 # TODO: Intelligent premoves
 
@@ -455,7 +456,40 @@ class Engine:
         # noised back into contention. No-op unless the caller supplied
         # position_counts.
         new_human_move_evals = human_move_logic.price_repetitions(self, self.current_board, new_human_move_evals)
-        
+
+        # Flag-insurance / opponent-piece liquidation: when we are low and
+        # decently behind on clock, decisively ahead on the board (without
+        # immediate M1/M2), and the opponent only has a few pieces/pawns left,
+        # probe missing legal captures (so NN top-k doesn't miss intentional
+        # material sacs) and reward stripping opponent mating material.
+        own_time = max(self.input_info["self_clock_times"][-1], 1)
+        opp_time = max(self.input_info["opp_clock_times"][-1], 1)
+        top_pov = self.stockfish_analysis[0]["score"].pov(self.current_board.turn) if self.stockfish_analysis else None
+        top_mate_in = top_pov.mate() if top_pov is not None else None
+        top_sf_raw = top_pov.score(mate_score=2500) if top_pov is not None else 0
+        best_cand_eval = max(v[0] for v in new_human_move_evals.values())
+        liq_urgency = liquidation.is_liquidation_active(
+            self.current_board, own_time, opp_time, max(best_cand_eval, top_sf_raw),
+            mate_in=top_mate_in,
+        )
+        liq_bonuses = {}
+        if liq_urgency > 0.0:
+            probed_captures = liquidation.probe_missing_captures(
+                self, self.current_board, new_human_move_evals, cap_winning_mate=True
+            )
+            if probed_captures:
+                for uci, score in probed_captures.items():
+                    new_human_move_evals[uci] = [score, 1]
+                self.log += "Flag-insurance (urgency {:.2f}): probed missing captures {}. \n".format(
+                    liq_urgency, probed_captures)
+            raw_evals = {k: v[0] for k, v in new_human_move_evals.items()}
+            liq_bonuses = liquidation.score_liquidation_moves(
+                self.current_board, raw_evals, liq_urgency, mode="cp"
+            )
+            if liq_bonuses:
+                self.log += "Flag-insurance liquidation bonuses (urgency {:.2f}): {} \n".format(
+                    liq_urgency, {m: round(v, 1) for m, v in liq_bonuses.items()})
+
         # To further randomise and avoid repetitional play, we cloud the evaluations further by some Gaussian noise
         # To incentivise re-evaluated moves (so that spending longer on moves actually means better judgement)
         # we have larger noise levels for non re-evaluated moves. The greater the depth 
@@ -488,8 +522,17 @@ class Engine:
                 capture_bonus = CAPTURE_BONUS* int(calculate_threatened_levels(move_obj.to_square, self.current_board.copy()))
             else:
                 capture_bonus = 0
-            
-            eval_only_dic[move_uci] = eval_ + noise + capture_bonus
+
+            # While liquidation is active, gently compress overkill eval above
+            # LIQUIDATE_HUMAN_EVAL_CAP so a +1300 quiet move doesn't drown out
+            # a +500 bare-king rook sacrifice, while still preferring cleaner
+            # captures over costlier sacs.
+            if liq_urgency > 0.0 and eval_ > LIQUIDATE_HUMAN_EVAL_CAP:
+                effective_eval = LIQUIDATE_HUMAN_EVAL_CAP + 0.1 * (eval_ - LIQUIDATE_HUMAN_EVAL_CAP)
+            else:
+                effective_eval = eval_
+
+            eval_only_dic[move_uci] = effective_eval + noise + capture_bonus + liq_bonuses.get(move_uci, 0.0)
         
         san_human_move_evals = {self.current_board.san(chess.Move.from_uci(k)): v for k, v in eval_only_dic.items()}
         self.log += "Updated human move evaluations after noise and capture bonuses are: {} \n".format(san_human_move_evals)
