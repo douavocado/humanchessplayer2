@@ -58,8 +58,8 @@ class CoordinateCalculator:
     # from the clock at all. Offsets are in board steps (one square), measured
     # on a 1872px board at 3840x2160.
     CHESS_COM_RATING_X_STEPS = 0.192       # From board left: past the avatar
-    CHESS_COM_RATING_WIDTH_STEPS = 1.795   # Long username plus the rating
-    CHESS_COM_RATING_HEIGHT_STEPS = 0.145
+    CHESS_COM_RATING_WIDTH_STEPS = 2.70    # Long username plus the rating (fits 1080p..4K)
+    CHESS_COM_RATING_HEIGHT_STEPS = 0.22
     CHESS_COM_RATING_ABOVE_BOARD_STEPS = 0.244   # Top row, above the board
     CHESS_COM_RATING_BELOW_BOARD_STEPS = 0.162   # Bottom row, below the board
 
@@ -158,7 +158,7 @@ class CoordinateCalculator:
         # Calculate rating positions
         if self.site == "chess_com":
             coordinates['rating'] = self._calculate_ratings_chess_com(
-                board_x, board_y, board_size)
+                board_x, board_y, board_size, self.clocks)
         else:
             coordinates['rating'] = self._calculate_ratings(clock_x, self.clocks)
         
@@ -201,9 +201,11 @@ class CoordinateCalculator:
         }
     
     def _calculate_ratings_chess_com(self, board_x: int, board_y: int,
-                                     board_size: int) -> Dict:
+                                     board_size: int,
+                                     clock_detection: Optional[Dict] = None) -> Dict:
         """
-        Player-line positions for chess.com, derived from the board.
+        Player-line positions for chess.com, derived from the board and
+        vertically aligned to the detected play clocks when available.
 
         The four Lichess variants collapse to two rows here: chess.com never
         swaps the player panels, we are always the bottom player whatever
@@ -212,15 +214,35 @@ class CoordinateCalculator:
         unpredictable length, so a narrow box lands on whatever characters
         happen to fall at that x (it was reading "53)" - every game of
         2026-07-25 detected no rating at all).
+
+        Because chess.com's player header bar keeps a near-fixed CSS height
+        across 1080p..4K while the board shrinks, anchoring y to the detected
+        top/bottom play clocks (which share the exact same player row) avoids
+        putting the crop in the blank gap between player name and board at
+        1080p.
         """
         step = board_size / 8
+
+        top_play = (clock_detection or {}).get('top_clock', {}).get('play')
+        bot_play = (clock_detection or {}).get('bottom_clock', {}).get('play')
 
         x = int(board_x + self.CHESS_COM_RATING_X_STEPS * step)
         width = int(self.CHESS_COM_RATING_WIDTH_STEPS * step)
         height = int(self.CHESS_COM_RATING_HEIGHT_STEPS * step)
-        opp_y = int(board_y - self.CHESS_COM_RATING_ABOVE_BOARD_STEPS * step)
-        own_y = int(board_y + board_size
-                    + self.CHESS_COM_RATING_BELOW_BOARD_STEPS * step)
+
+        # Only anchor to a detected clock when it actually sits on the
+        # expected side of this board (synthetic unit tests may pair a 4K
+        # clock dict with a half-scale board).
+        board_bottom = board_y + board_size
+        if top_play is not None and top_play['y'] < board_y:
+            opp_y = max(0, int(top_play['y']) - 6)
+        else:
+            opp_y = int(board_y - self.CHESS_COM_RATING_ABOVE_BOARD_STEPS * step)
+        if bot_play is not None and bot_play['y'] > board_bottom:
+            own_y = max(board_bottom + 1, int(bot_play['y']) - 6)
+        else:
+            own_y = int(board_bottom
+                        + self.CHESS_COM_RATING_BELOW_BOARD_STEPS * step)
 
         def row(y):
             return {'x': x, 'y': y, 'width': width, 'height': height}

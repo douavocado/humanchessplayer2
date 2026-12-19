@@ -248,6 +248,14 @@ def run_debug_mode(interval=2.0, offline=False, offline_dir="auto_calibration/of
         img_height, img_width = processed.shape
         result['width'] = img_width
         result['height'] = img_height
+
+        # Use the production clock reader (handles both Lichess 4-digit and
+        # chess.com 3-digit clocks, plus active-clock grey-chip backgrounds).
+        prod_val = read_clock(clock_img)
+        if prod_val is not None:
+            result['clock_value'] = prod_val
+            result['success'] = True
+            return result
         
         # Get template dimensions
         template_h, template_w = TEMPLATES.shape[1:3]
@@ -257,13 +265,14 @@ def run_debug_mode(interval=2.0, offline=False, offline_dir="auto_calibration/of
             from auto_calibration.config import get_config
             config = get_config()
             digit_pos = config.get_digit_positions()
-        except:
+        except Exception:
             digit_pos = None
         
-        if digit_pos:
-            # Use calibrated positions (as fractions of width)
-            d1_start = int(digit_pos['d1_start'] * img_width)
-            d1_end = int(digit_pos['d1_end'] * img_width)
+        if digit_pos and 'd2_start' in digit_pos:
+            # Use calibrated positions (as fractions of width); d1 is optional
+            # on 3-digit chess.com bullet/blitz clocks.
+            d1_start = int(digit_pos['d1_start'] * img_width) if 'd1_start' in digit_pos else 0
+            d1_end = int(digit_pos['d1_end'] * img_width) if 'd1_end' in digit_pos else 0
             d2_start = int(digit_pos['d2_start'] * img_width)
             d2_end = int(digit_pos['d2_end'] * img_width)
             d3_start = int(digit_pos['d3_start'] * img_width)
@@ -847,15 +856,13 @@ def run_debug_mode(interval=2.0, offline=False, offline_dir="auto_calibration/of
                         log(f"  ✗ {state:8s}: EXCEPTION - {e}")
                         detection_results[state] = {'error': str(e)}
                 
-                # Check if new game was detected (start1 or start2 success)
-                game_detected = False
-                detected_time = None
-                
-                for state in ['start1', 'start2']:
-                    if detection_results.get(state, {}).get('success'):
-                        game_detected = True
-                        detected_time = detection_results[state]['clock_value']
-                        break
+                # Check if new game was detected using the active site's detector
+                # (handles both Lichess start1/start2 clocks and chess.com's
+                # single play clock + game-controls / modal discriminators).
+                import clients.mp_original as _mp_dbg
+                site_res = _mp_dbg.SITE.detect_new_game(expected_time=args.time if args.time > 0 else None)
+                game_detected = site_res is not None
+                detected_time = site_res
                 
                 if game_detected:
                     success_count += 1
