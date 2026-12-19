@@ -977,10 +977,18 @@ class Engine:
         return return_dic
 
     def close_engines(self):
-        """ Close all the engines """
-        self.stockfish_engine.quit()
-        self.ponder_stockfish_engine.quit()
-        self.stockfish_scorer.engine.quit()
+        """Close all Stockfish engine instances (idempotent)."""
+        for eng in (
+            getattr(self, "stockfish_engine", None),
+            getattr(self, "ponder_stockfish_engine", None),
+            getattr(getattr(self, "stockfish_scorer", None), "engine", None),
+        ):
+            if eng is None:
+                continue
+            try:
+                eng.quit()
+            except Exception:
+                pass
 
 if __name__ == "__main__":
     engine = Engine(playing_level=3)    

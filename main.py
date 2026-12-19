@@ -153,6 +153,20 @@ elif getattr(args, "calibration_profile", None):
 # Now import mp_original after constants are set
 from clients.mp_original import run_game, await_new_game, set_game, new_game, back_to_lobby, berserk
 
+
+def _cleanup_engines():
+    """Close Stockfish engines so their non-daemon threads don't block interpreter exit."""
+    try:
+        import clients.mp_original as _mp_original
+        eng = getattr(_mp_original, "ENGINE", None)
+        if eng is not None:
+            eng.close_engines()
+    except Exception:
+        pass
+
+
+atexit.register(_cleanup_engines)
+
 # Debug mode imports (only loaded when needed)
 def run_debug_mode(interval=2.0, offline=False, offline_dir="auto_calibration/offline_screenshots"):
     """
@@ -883,6 +897,9 @@ def verify_and_patch_constants():
     # always passing it would silently defeat --target-rating.
     if args.difficulty is not None or args.target_rating is not None:
         from engine import Engine
+        old_engine = getattr(mp_original, "ENGINE", None)
+        if old_engine is not None:
+            old_engine.close_engines()
         mp_original.ENGINE = Engine(
             playing_level=DIFFICULTY,
             quickness=(args.quickness if args.quickness is not None else None),
@@ -1065,5 +1082,6 @@ else:
 
 # Final cleanup
 session_logger.client_info("Session complete")
+_cleanup_engines()
 session_logger.close()
 sys.exit()
