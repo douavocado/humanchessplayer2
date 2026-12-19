@@ -1261,7 +1261,7 @@ def await_move(arena=False):
                         move1 = chess.Move(chess.E1, chess.C1)
                 elif last_board.piece_type_at(move1.from_square) == chess.KING and last_board.color_at(move1.from_square) == chess.BLACK:
                     if move1.from_square == chess.E8 and move1.to_square == chess.H8:
-                        move1 = chess.Move(chess.E1, chess.G1)
+                        move1 = chess.Move(chess.E8, chess.G8)
                     elif move1.from_square == chess.E8 and move1.to_square == chess.A8:
                         move1 = chess.Move(chess.E8, chess.C8)
                 move2 = chess.Move.from_uci(move2_uci)
@@ -1272,17 +1272,24 @@ def await_move(arena=False):
                         move2 = chess.Move(chess.E1, chess.C1)
                 elif last_board.piece_type_at(move2.from_square) == chess.KING and last_board.color_at(move2.from_square) == chess.BLACK:
                     if move2.from_square == chess.E8 and move2.to_square == chess.H8:
-                        move2 = chess.Move(chess.E1, chess.G1)
+                        move2 = chess.Move(chess.E8, chess.G8)
                     elif move2.from_square == chess.E8 and move2.to_square == chess.A8:
                         move2 = chess.Move(chess.E8, chess.C8)
                 if move1 in last_board.legal_moves:
-                    # then we have truly found a move update
+                    # then we have truly found a move update; only return if
+                    # it is now our turn (when AWAITING_FRESH_SCAN held us in
+                    # this loop after a discarded transient full-image frame,
+                    # move_change can report our own just-completed move).
                     update_dynamic_info_from_screenshot(move1)
-                    return True
+                    if check_our_turn():
+                        return True
+                    break
                 elif move2 in last_board.legal_moves:
                     # then we have truly found a move update
                     update_dynamic_info_from_screenshot(move2)
-                    return True
+                    if check_our_turn():
+                        return True
+                    break
             
             # end_time = time.time()
             

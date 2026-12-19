@@ -174,28 +174,36 @@ class ButtonDetector:
         
         img_h, img_w = image.shape[:2]
         
-        # The time control buttons appear in the centre/upper portion of the screen
-        # when the play menu is open
+        # The Quick Pairing time control grid sits in the centre band of the
+        # Lichess lobby (x in 25%..75%, y in 0..60%). Searching that band
+        # excludes the "1+0 • Rated • Bullet" game-info badge in the top-left
+        # sidebar (x < 25%) on a finished game page, which otherwise produces a
+        # false hit if navigation from PLAY is still in flight.
         search_region_top = 0
-        search_region_bottom = int(img_h * 0.6)  # Top 60% of screen
-        search_region = image[search_region_top:search_region_bottom, :]
-        
+        search_region_bottom = int(img_h * 0.6)
+        search_region_left = int(img_w * 0.25)
+        search_region_right = int(img_w * 0.75)
+        search_region = image[search_region_top:search_region_bottom,
+                              search_region_left:search_region_right]
+
         # Use OCR to find the time control text
         result = self._find_text_in_region(
-            search_region, 
-            time_control, 
-            offset_y=search_region_top
+            search_region,
+            time_control,
+            offset_x=search_region_left,
+            offset_y=search_region_top,
         )
-        
+
         if result is not None:
             return result
-        
+
         # Try with different formatting (some OCR might add spaces)
         alt_format = time_control.replace("+", " + ")
         result = self._find_text_in_region(
             search_region,
             alt_format,
-            offset_y=search_region_top
+            offset_x=search_region_left,
+            offset_y=search_region_top,
         )
         
         return result

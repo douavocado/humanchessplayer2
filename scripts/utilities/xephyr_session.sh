@@ -17,7 +17,8 @@
 #   --url URL           Initial URL to open (default: https://lichess.org)
 #   --profile-dir DIR   Isolated browser profile directory
 #                       (default: ~/.config/hcp-xephyr-<browser>)
-#   --no-glamor         Disable Xephyr -glamor GPU acceleration (software fallback)
+#   --glamor            Force Xephyr -glamor 2D acceleration (off by default on Wayland)
+#   --no-glamor         Disable Xephyr -glamor 2D acceleration (software outer blit)
 
 set -euo pipefail
 
@@ -51,7 +52,7 @@ DISPLAY_TAG="${DISPLAY_NUM#:}"
 PID_FILE="/tmp/hcp-xephyr-${DISPLAY_TAG}.pids"
 
 usage() {
-    sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 resolve_browser() {
@@ -127,18 +128,48 @@ cmd_start() {
     local chosen_browser
     chosen_browser="$(resolve_browser)"
 
+    local is_wayland=false
+    if [[ "${XDG_SESSION_TYPE:-}" == "wayland" || -n "${WAYLAND_DISPLAY:-}" ]]; then
+        is_wayland=true
+    fi
+
+    local has_nvidia=false
+    if [[ -e /dev/nvidiactl ]]; then
+        has_nvidia=true
+    fi
+
+    local has_hw_vulkan=false
+    local icd
+    for icd in /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json; do
+        [[ -f "$icd" ]] || continue
+        case "$(basename "$icd")" in
+            *lvp*|*swiftshader*) continue ;;
+            *) has_hw_vulkan=true; break ;;
+        esac
+    done
+
     local glamor_args=()
     if [[ "$USE_GLAMOR" == "yes" ]]; then
         glamor_args=("-glamor")
-    elif [[ "$USE_GLAMOR" == "auto" ]] && [[ -e /dev/dri/renderD128 ]] && Xephyr -help 2>&1 | grep -q -- "-glamor"; then
+    elif [[ "$USE_GLAMOR" == "auto" ]] && ! $is_wayland && [[ -e /dev/dri/renderD128 ]] && Xephyr -help 2>&1 | grep -q -- "-glamor"; then
+        # Skip Xephyr -glamor on Wayland: GNOME Mutter throttles occluded
+        # GLX swaps to 1 Hz (stalling mouse drags by 3-4s when covered) and
+        # NVIDIA explicit sync can deadlock on occlusion. Chrome/Chromium
+        # still gets full hardware WebGL/WebGPU directly via ANGLE Vulkan.
         glamor_args=("-glamor")
+    fi
+
+    local xephyr_env=()
+    if $has_nvidia; then
+        # Prevent NVIDIA explicit-sync deadlock if --glamor is forced on Wayland.
+        xephyr_env+=(__NV_DISABLE_EXPLICIT_SYNC=1)
     fi
 
     start_xephyr() {
         local extra=("$@")
         : > "$PID_FILE"
         echo "Starting Xephyr on DISPLAY=${DISPLAY_NUM} (${SCREEN_SIZE}x24${extra[*]:+, ${extra[*]}})..."
-        Xephyr "$DISPLAY_NUM" -screen "${SCREEN_SIZE}x24" "${extra[@]}" -ac -title "HumanChessPlayer (${DISPLAY_NUM})" >/dev/null 2>&1 &
+        env "${xephyr_env[@]}" Xephyr "$DISPLAY_NUM" -screen "${SCREEN_SIZE}x24" "${extra[@]}" -ac -title "HumanChessPlayer (${DISPLAY_NUM})" >/dev/null 2>&1 &
         local xpid=$!
         echo "$xpid" >> "$PID_FILE"
 
@@ -176,26 +207,49 @@ cmd_start() {
     if [[ "$chosen_browser" != "none" ]]; then
         local pdir="${PROFILE_DIR:-$HOME/.config/hcp-xephyr-${chosen_browser}}"
         mkdir -p "$pdir"
+        local browser_env=(DISPLAY="$DISPLAY_NUM")
+        if $has_nvidia; then
+            browser_env+=(__NV_PRIME_RENDER_OFFLOAD=1 __GLX_VENDOR_LIBRARY_NAME=nvidia)
+        fi
+        local chrome_gpu_args=()
+        if $has_hw_vulkan; then
+            chrome_gpu_args=(
+                --use-gl=angle
+                --use-angle=vulkan
+                --enable-features=Vulkan
+                --ignore-gpu-blocklist
+            )
+        fi
         case "$chosen_browser" in
             chrome)
-                DISPLAY="$DISPLAY_NUM" google-chrome \
+                env "${browser_env[@]}" \
+                google-chrome \
                     --ozone-platform=x11 \
                     --user-data-dir="$pdir" \
                     --window-position=0,0 \
                     --window-size="${width},${height}" \
                     --start-maximized \
+                    "${chrome_gpu_args[@]}" \
+                    --disable-background-timer-throttling \
+                    --disable-renderer-backgrounding \
+                    --disable-backgrounding-occluded-windows \
                     "$URL" >/dev/null 2>&1 &
                 echo "$!" >> "$PID_FILE"
                 ;;
             chromium)
                 local bin
                 bin="$(command -v chromium || command -v chromium-browser)"
-                DISPLAY="$DISPLAY_NUM" "$bin" \
+                env "${browser_env[@]}" \
+                "$bin" \
                     --ozone-platform=x11 \
                     --user-data-dir="$pdir" \
                     --window-position=0,0 \
                     --window-size="${width},${height}" \
                     --start-maximized \
+                    "${chrome_gpu_args[@]}" \
+                    --disable-background-timer-throttling \
+                    --disable-renderer-backgrounding \
+                    --disable-backgrounding-occluded-windows \
                     "$URL" >/dev/null 2>&1 &
                 echo "$!" >> "$PID_FILE"
                 ;;
