@@ -17,6 +17,7 @@
 #   --url URL           Initial URL to open (default: https://lichess.org)
 #   --profile-dir DIR   Isolated browser profile directory
 #                       (default: ~/.config/hcp-xephyr-<browser>)
+#   --no-glamor         Disable Xephyr -glamor GPU acceleration (software fallback)
 
 set -euo pipefail
 
@@ -25,6 +26,7 @@ SCREEN_SIZE="1920x1080"
 BROWSER="auto"
 URL="https://lichess.org"
 PROFILE_DIR=""
+USE_GLAMOR="auto"
 ACTION="${1:-help}"
 
 if [[ $# -gt 0 ]]; then
@@ -38,6 +40,8 @@ while [[ $# -gt 0 ]]; do
         --browser)     BROWSER="$2"; shift 2 ;;
         --url)         URL="$2"; shift 2 ;;
         --profile-dir) PROFILE_DIR="$2"; shift 2 ;;
+        --glamor)      USE_GLAMOR="yes"; shift ;;
+        --no-glamor)   USE_GLAMOR="no"; shift ;;
         -h|--help)     ACTION="help"; shift ;;
         *)             echo "Unknown option: $1" >&2; exit 2 ;;
     esac
@@ -123,25 +127,47 @@ cmd_start() {
     local chosen_browser
     chosen_browser="$(resolve_browser)"
 
-    : > "$PID_FILE"
+    local glamor_args=()
+    if [[ "$USE_GLAMOR" == "yes" ]]; then
+        glamor_args=("-glamor")
+    elif [[ "$USE_GLAMOR" == "auto" ]] && [[ -e /dev/dri/renderD128 ]] && Xephyr -help 2>&1 | grep -q -- "-glamor"; then
+        glamor_args=("-glamor")
+    fi
 
-    echo "Starting Xephyr on DISPLAY=${DISPLAY_NUM} (${SCREEN_SIZE}x24)..."
-    Xephyr "$DISPLAY_NUM" -screen "${SCREEN_SIZE}x24" -ac -title "HumanChessPlayer (${DISPLAY_NUM})" >/dev/null 2>&1 &
-    local xephyr_pid=$!
-    echo "$xephyr_pid" >> "$PID_FILE"
+    start_xephyr() {
+        local extra=("$@")
+        : > "$PID_FILE"
+        echo "Starting Xephyr on DISPLAY=${DISPLAY_NUM} (${SCREEN_SIZE}x24${extra[*]:+, ${extra[*]}})..."
+        Xephyr "$DISPLAY_NUM" -screen "${SCREEN_SIZE}x24" "${extra[@]}" -ac -title "HumanChessPlayer (${DISPLAY_NUM})" >/dev/null 2>&1 &
+        local xpid=$!
+        echo "$xpid" >> "$PID_FILE"
 
-    # Wait briefly for Xephyr socket to accept connections
-    for _ in $(seq 1 20); do
-        if ! kill -0 "$xephyr_pid" 2>/dev/null; then
+        # Wait briefly for Xephyr socket to accept connections
+        for _ in $(seq 1 20); do
+            if ! kill -0 "$xpid" 2>/dev/null; then
+                rm -f "$PID_FILE"
+                return 1
+            fi
+            if [[ -S "/tmp/.X11-unix/X${DISPLAY_TAG}" ]]; then
+                return 0
+            fi
+            sleep 0.1
+        done
+        return 0
+    }
+
+    if ! start_xephyr "${glamor_args[@]}"; then
+        if [[ ${#glamor_args[@]} -gt 0 && "$USE_GLAMOR" == "auto" ]]; then
+            echo "Xephyr -glamor failed to start; falling back to software rendering..." >&2
+            if ! start_xephyr; then
+                echo "Error: Xephyr exited immediately. Is DISPLAY=${DISPLAY_NUM} already in use?" >&2
+                exit 1
+            fi
+        else
             echo "Error: Xephyr exited immediately. Is DISPLAY=${DISPLAY_NUM} already in use?" >&2
-            rm -f "$PID_FILE"
             exit 1
         fi
-        if [[ -S "/tmp/.X11-unix/X${DISPLAY_TAG}" ]]; then
-            break
-        fi
-        sleep 0.1
-    done
+    fi
 
     DISPLAY="$DISPLAY_NUM" openbox >/dev/null 2>&1 &
     echo "$!" >> "$PID_FILE"
