@@ -8,28 +8,77 @@ in Lichess's offline readback numbers while this class is in play is a bug in
 the extraction, not an improvement.
 """
 
+import re
+import time
+
 import chess
 import cv2
+import numpy as np
+import pytesseract
 
 from chessimage.image_scrape_utils import (
+    BOTTOM_CLOCK_X,
+    BOTTOM_CLOCK_Y,
+    CLOCK_HEIGHT,
+    SCREEN_CAPTURE,
     START_X,
     START_Y,
     STEP,
+    TOP_CLOCK_X,
+    TOP_CLOCK_Y,
     capture_board,
     capture_bottom_clock,
     capture_result,
     capture_white_notation,
     compare_result_images,
+    get_clock_info,
     get_fen_from_image,
     read_clock,
 )
 
 from .base import GameEndSignal, Site
 
-import numpy as np
-
 # Confidence needed to accept a notation-panel game-over message.
 GAME_OVER_MESSAGE_MATCH_THRESHOLD = 0.75
+
+# Right-hand status/notation panel geometry relative to the board and play
+# clocks. The vertical trim (0.24..0.82 of the gap between top and bottom play
+# clocks) excludes the top player row, the move-navigation toolbar, and the
+# bottom player row so player usernames can never trigger a false match, while
+# capturing the full move/status area and post-game buttons ("Black didn't
+# move", "Game aborted", "NEW OPPONENT", "REMATCH", "BACK TO TOURNAMENT").
+STATUS_PANEL_WIDTH_RATIO = 0.52
+STATUS_PANEL_TOP_TRIM = 0.24
+STATUS_PANEL_BOTTOM_TRIM = 0.82
+
+# Throttling for status-panel OCR inside the hot detect_game_end() loop.
+# Aborts and "didn't move" endings only happen on 0- or 1-ply (start-like)
+# boards where clocks are not yet ticking, so polling once per second has zero
+# impact on active play. Once the game moves past ply 1, OCR is suppressed
+# completely unless the position has been completely static for several seconds
+# (catching any unrecognised ending, e.g. a draw on a profile without a draw
+# template, without adding jitter to time scrambles).
+GAME_OVER_OCR_START_INTERVAL = 1.0
+GAME_OVER_OCR_STALL_DELAY = 5.0
+GAME_OVER_OCR_STALL_INTERVAL = 3.0
+
+_GAME_OVER_PANEL_PATTERNS = (
+    ('didnt_move', re.compile(r"didn['’`]?t\s+move", re.IGNORECASE)),
+    ('aborted', re.compile(r"\baborted\b", re.IGNORECASE)),
+    ('new_opponent', re.compile(r"\bnew\s+opponent\b", re.IGNORECASE)),
+    ('back_to_tournament', re.compile(r"\bback\s+to\s+tournament\b", re.IGNORECASE)),
+    ('rematch', re.compile(r"\brematch\b", re.IGNORECASE)),
+)
+
+
+def _parse_game_over_panel_text(text):
+    """Return a logical message name if OCR text from the status panel shows a game-over state."""
+    if not text:
+        return None
+    for name, pattern in _GAME_OVER_PANEL_PATTERNS:
+        if pattern.search(text):
+            return name
+    return None
 
 # Profile-extracted result templates are matched strictly; the legacy
 # chessimage/ references may come from a different screen layout, so they keep
@@ -71,6 +120,15 @@ class LichessSite(Site):
     def __init__(self):
         self._result_refs = None
         self._message_refs = None
+        self._last_panel_ocr_time = None
+        self._last_observed_fen = None
+        self._fen_unchanged_since = None
+        self._screen_size = None
+
+    def _reset_ocr_throttle(self):
+        self._last_panel_ocr_time = None
+        self._last_observed_fen = None
+        self._fen_unchanged_since = None
 
     # ------------------------------------------------------------------
     # templates
@@ -154,6 +212,13 @@ class LichessSite(Site):
                             continue  # Not a start-like board in either orientation
                 except Exception:
                     continue
+
+                # An aborted / "didn't move" game leaves a start-like board
+                # (0 or 1 ply) and a full clock at the start1 position because
+                # the compact post-abort panel does not push the clock down to
+                # end1. Reject any screen showing a game-over message or result.
+                if self.game_over_screen_visible():
+                    return None
 
                 return res
 
@@ -263,43 +328,120 @@ class LichessSite(Site):
                 return True
         return False
 
-    def find_game_over_message(self):
+    def _status_panel_bbox(self):
+        """
+        Compute the (x, y, width, height) of the inner right-hand status and
+        notation panel, between the top and bottom play clocks and trimmed to
+        exclude both player-name rows and the move-navigation toolbar.
+        """
+        try:
+            top_x, top_y, _, top_h = get_clock_info('top_clock', 'play')
+            bot_x, bot_y, _, _ = get_clock_info('bottom_clock', 'play')
+        except Exception:
+            top_x, top_y, top_h = TOP_CLOCK_X, TOP_CLOCK_Y, CLOCK_HEIGHT
+            bot_x, bot_y = BOTTOM_CLOCK_X, BOTTOM_CLOCK_Y
+
+        gap_top = top_y + top_h
+        gap_h = bot_y - gap_top
+        panel_w = int(8 * STEP * STATUS_PANEL_WIDTH_RATIO)
+        if gap_h <= 20 or panel_w <= 20:
+            return None
+
+        inner_y = int(gap_top + STATUS_PANEL_TOP_TRIM * gap_h)
+        inner_h = int((STATUS_PANEL_BOTTOM_TRIM - STATUS_PANEL_TOP_TRIM) * gap_h)
+        if inner_h <= 10:
+            return None
+        return (int(min(top_x, bot_x)), inner_y, panel_w, inner_h)
+
+    def _capture_status_panel(self):
+        """Capture the trimmed inner status/notation panel as a BGR array."""
+        bbox = self._status_panel_bbox()
+        if bbox is None:
+            return None
+        x, y, w, h = max(0, bbox[0]), max(0, bbox[1]), bbox[2], bbox[3]
+        if self._screen_size is None:
+            try:
+                full = SCREEN_CAPTURE.capture()
+                if full is not None and full.ndim >= 2 and full.shape[0] > 0 and full.shape[1] > 0:
+                    self._screen_size = (int(full.shape[1]), int(full.shape[0]))
+            except Exception:
+                pass
+        if self._screen_size is not None:
+            sw, sh = self._screen_size
+            if x >= sw or y >= sh:
+                return None
+            w = min(w, sw - x)
+            h = min(h, sh - y)
+        if w <= 0 or h <= 0:
+            return None
+        im = SCREEN_CAPTURE.capture((x, y, w, h))
+        if im is None or im.size == 0:
+            return None
+        return im[:, :, :3].copy()
+
+    def _ocr_status_panel(self):
+        """
+        OCR the trimmed right-hand status panel to recognise aborted /
+        didn't-move endings (and other game-over banners) without requiring
+        pre-captured per-profile message templates.
+        """
+        try:
+            region = self._capture_status_panel()
+            if region is None or region.size == 0:
+                return None
+            gray = cv2.cvtColor(np.ascontiguousarray(region), cv2.COLOR_BGR2GRAY)
+            # Support dark themes: tesseract expects dark text on a light background.
+            if float(np.mean(gray)) < 127.0:
+                gray = 255 - gray
+            txt = pytesseract.image_to_string(gray, config="--psm 6")
+            return _parse_game_over_panel_text(txt)
+        except Exception:
+            return None
+
+    def find_game_over_message(self, allow_ocr=True):
         """
         Detect a game that ended without a result box, via its notation-panel
-        message: "White/Black aborted the game" or "White/Black didn't move".
+        message: "White/Black aborted the game", "White/Black didn't move",
+        or post-game buttons ("NEW OPPONENT", "BACK TO TOURNAMENT", "REMATCH").
 
         These endings leave none of the usual game-end signals: the board is
-        still start-like (so no board outcome, and the clock fallback is
-        guarded off) and there is no result box for the result templates to
-        match - only an italic message. The panel is more compact than after
-        a normal game (zero or one move in the list) and shifts with layout,
-        so the message is template-searched anywhere within the notation
-        region rather than compared at a fixed spot.
+        still start-like (0 or 1 ply, so no board outcome), there is no result
+        box for the result templates to match, and the compact post-abort
+        panel leaves the bottom clock sitting at the live play/start1 position
+        so the clock-position fallback never fires either.
+
+        Tries fast template matching first when profile message templates are
+        present (searching the full status panel rather than only the narrow
+        white-notation column, which clips centred messages), then falls back
+        to OCR over the trimmed status panel when ``allow_ocr`` is True.
 
         Returns the matched message name (truthy) or None.
         """
         refs = self._message_references()
-        if not refs:
-            return None
-        try:
-            region = capture_white_notation()
-            if region is None or region.size == 0:
-                return None
-            region_gray = cv2.cvtColor(np.ascontiguousarray(region), cv2.COLOR_BGR2GRAY)
-            for name, ref in refs:
-                ref_gray = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY)
-                if (region_gray.shape[0] < ref_gray.shape[0]
-                        or region_gray.shape[1] < ref_gray.shape[1]):
-                    continue
-                score = cv2.matchTemplate(region_gray, ref_gray, cv2.TM_CCOEFF_NORMED).max()
-                if score > GAME_OVER_MESSAGE_MATCH_THRESHOLD:
-                    return name
-            return None
-        except Exception:
-            return None
+        if refs:
+            try:
+                region = self._capture_status_panel()
+                if region is None or region.size == 0:
+                    region = capture_white_notation()
+                if region is not None and region.size > 0:
+                    region_gray = cv2.cvtColor(np.ascontiguousarray(region), cv2.COLOR_BGR2GRAY)
+                    for name, ref in refs:
+                        ref_gray = cv2.cvtColor(ref, cv2.COLOR_BGR2GRAY)
+                        if (region_gray.shape[0] < ref_gray.shape[0]
+                                or region_gray.shape[1] < ref_gray.shape[1]):
+                            continue
+                        score = cv2.matchTemplate(region_gray, ref_gray, cv2.TM_CCOEFF_NORMED).max()
+                        if score > GAME_OVER_MESSAGE_MATCH_THRESHOLD:
+                            return name
+            except Exception:
+                pass
+
+        if allow_ocr:
+            return self._ocr_status_panel()
+        return None
 
     def game_over_screen_visible(self):
-        if self.find_game_over_message() is not None:
+        if self.find_game_over_message(allow_ocr=True) is not None:
             return True
         try:
             result_img = capture_result(arena=False)
@@ -319,6 +461,7 @@ class LichessSite(Site):
             board = chess.Board(fens[-1])
             outcome = board.outcome()
             if outcome is not None:
+                self._reset_ocr_throttle()
                 return GameEndSignal(
                     method="board_outcome",
                     detail={'termination': outcome.termination, 'fen': fens[-1]},
@@ -331,6 +474,7 @@ class LichessSite(Site):
                 for name, ref, threshold in self._result_references():
                     score = compare_result_images(result_img, ref)
                     if score > threshold:
+                        self._reset_ocr_throttle()
                         return GameEndSignal(
                             method="result_template",
                             result=name,
@@ -340,10 +484,11 @@ class LichessSite(Site):
             # Don't fail the game check if result image comparison fails
             pass
 
-        # Method 2b: aborted / didn't-move endings show no result box at all -
-        # match their message in the notation panel instead
-        message = self.find_game_over_message()
+        # Method 2b (fast): template-matched game-over message if the profile
+        # supplies aborted/didnt_move templates
+        message = self.find_game_over_message(allow_ocr=False)
         if message:
+            self._reset_ocr_throttle()
             return GameEndSignal(method="message", detail={'message': message})
 
         # Method 3: fallback - clock readable at end positions but NOT at play
@@ -357,8 +502,42 @@ class LichessSite(Site):
             if not board_start_like:
                 play_clock = read_clock(capture_bottom_clock(state="play"))
                 if play_clock is None and self.clock_readable_at_end_positions():
+                    self._reset_ocr_throttle()
                     return GameEndSignal(method="clock_fallback")
         except Exception:
             pass
+
+        # Method 2b (OCR fallback): catches aborted / "didn't move" endings
+        # without requiring per-profile message templates, and acts as a
+        # stalled-board safety net for any ending missing a result template.
+        now = time.monotonic()
+        last_placement = fens[-1].split()[0] if fens else None
+        if last_placement != self._last_observed_fen or self._fen_unchanged_since is None:
+            self._last_observed_fen = last_placement
+            self._fen_unchanged_since = now
+
+        is_start_like = (
+            last_placement is None
+            or last_placement in self.start_like_board_fens()
+        )
+        since_last_ocr = (
+            float('inf')
+            if self._last_panel_ocr_time is None
+            else (now - self._last_panel_ocr_time)
+        )
+        should_ocr = (
+            (is_start_like and since_last_ocr >= GAME_OVER_OCR_START_INTERVAL)
+            or (
+                not is_start_like
+                and (now - self._fen_unchanged_since) >= GAME_OVER_OCR_STALL_DELAY
+                and since_last_ocr >= GAME_OVER_OCR_STALL_INTERVAL
+            )
+        )
+        if should_ocr:
+            self._last_panel_ocr_time = now
+            message = self._ocr_status_panel()
+            if message:
+                self._reset_ocr_throttle()
+                return GameEndSignal(method="message", detail={'message': message})
 
         return None
