@@ -459,16 +459,17 @@ REPETITION_TWOFOLD_PENALTY = 100
 REPETITION_WINNING_EVAL = 150
 
 # --- Flag-insurance / opponent-piece liquidation (engine_components/liquidation.py)
-# In a time scramble where we are significantly behind on the clock but
-# decisively winning on the board and the opponent only has a handful of
-# pieces/pawns left, real bullet players switch from pure checkmate/conversion
-# to stripping the opponent's remaining mating material (even via material
-# sacrifices that preserve our big lead, or trading down to a bare enemy king
-# at critical clocks) so running out of time guarantees at least a draw.
+# In a time scramble where we are decisively ahead in both eval and material
+# and the opponent only has a handful of pieces/pawns left, real bullet players
+# switch from routine conversion to stripping the opponent's remaining mating
+# material (even via unfavourable material trades that preserve our big lead,
+# or trading down to a bare enemy king at critical clocks) so running out of
+# time guarantees at least a draw. Only skipped on clock if we are majorly up
+# on time (more than LIQUIDATE_AHEAD_TIME_RATIO times the opponent's clock).
 LIQUIDATE_MAX_OWN_TIME = 12.0
-LIQUIDATE_MIN_TIME_DEFICIT = 4.0
-LIQUIDATE_MAX_TIME_RATIO = 0.60
+LIQUIDATE_AHEAD_TIME_RATIO = 2.0
 LIQUIDATE_MIN_BEST_EVAL = 400
+LIQUIDATE_MIN_MATERIAL_LEAD = 3.0
 # Do not override immediate forced M1 / M2.
 LIQUIDATE_MATE_BYPASS_MOVES = 2
 LIQUIDATE_MAX_OPP_PIECES = 4

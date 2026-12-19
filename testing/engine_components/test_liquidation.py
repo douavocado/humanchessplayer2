@@ -22,6 +22,7 @@ from engine_components.liquidation import (
     is_liquidation_active,
     liquidation_eval_floors,
     liquidation_urgency,
+    material_lead,
     opp_non_king_count,
     probe_missing_captures,
     score_liquidation_moves,
@@ -30,20 +31,27 @@ from engine_components.liquidation import (
 
 class TestLiquidationGatesAndFloors(unittest.TestCase):
 
-    def test_urgency_off_when_not_behind_or_not_low(self):
-        # Not low enough
+    def test_urgency_off_when_not_in_scramble_or_majorly_ahead_on_time(self):
+        # Not in time scramble (> 12s)
         self.assertEqual(liquidation_urgency(15, 40), 0.0)
-        # Equal or ahead on clock
-        self.assertEqual(liquidation_urgency(6, 6), 0.0)
+        # Majorly up on time (> 2x opponent's clock)
         self.assertEqual(liquidation_urgency(8, 3), 0.0)
-        # Deficit too small (< 4s)
-        self.assertEqual(liquidation_urgency(4, 7), 0.0)
-        # Ratio not clearly behind (> 0.60)
-        self.assertEqual(liquidation_urgency(10, 15), 0.0)
+        self.assertEqual(liquidation_urgency(5, 2), 0.0)
+        self.assertEqual(liquidation_urgency(3, 0), 0.0)
+
+    def test_urgency_on_for_mutual_and_behind_scrambles(self):
+        # Equal / mutual low-clock scrambles still trigger
+        self.assertGreater(liquidation_urgency(6, 6), 0.0)
+        self.assertGreater(liquidation_urgency(4, 3), 0.0)
+        # Sub-2s mutual flag race (e.g. 1s vs 0s) triggers strongly
+        self.assertGreater(liquidation_urgency(1, 0), 0.8)
+        # Behind on clock triggers more strongly than equal/slightly ahead
+        self.assertGreater(liquidation_urgency(4, 15), liquidation_urgency(4, 4))
+        self.assertGreater(liquidation_urgency(4, 4), liquidation_urgency(4, 2))
 
     def test_urgency_monotonic_with_clock_pressure(self):
-        mild = liquidation_urgency(11, 20)
-        medium = liquidation_urgency(6, 18)
+        mild = liquidation_urgency(11, 10)
+        medium = liquidation_urgency(6, 10)
         critical = liquidation_urgency(2, 20)
         self.assertGreater(mild, 0.0)
         self.assertGreater(medium, mild)
@@ -51,7 +59,7 @@ class TestLiquidationGatesAndFloors(unittest.TestCase):
         self.assertAlmostEqual(critical, 1.0)
 
     def test_eval_floors_scale_with_urgency(self):
-        mild = liquidation_urgency(11, 20)
+        mild = liquidation_urgency(11, 10)
         critical = liquidation_urgency(2, 20)
         last_mild, multi_mild = liquidation_eval_floors(mild)
         last_crit, multi_crit = liquidation_eval_floors(critical)
@@ -66,13 +74,20 @@ class TestLiquidationGatesAndFloors(unittest.TestCase):
         self.assertGreater(multi_mild, multi_crit + 50)
 
     def test_position_gates(self):
-        # White Q+R vs Black K+P (1 opponent non-king piece)
+        # White Q+R vs Black K+P (1 opponent non-king piece, +13 material lead)
         board_1p = chess.Board("8/1kp5/8/8/8/8/1R4K1/3Q4 w - - 0 50")
         self.assertEqual(opp_non_king_count(board_1p, chess.WHITE), 1)
+        self.assertGreaterEqual(material_lead(board_1p, chess.WHITE), 3.0)
         self.assertGreater(is_liquidation_active(board_1p, 4, 20, 800), 0.0)
+        self.assertGreater(is_liquidation_active(board_1p, 1, 0, 800), 0.0)
 
         # Eval not decisively winning -> off
         self.assertEqual(is_liquidation_active(board_1p, 4, 20, 200), 0.0)
+
+        # Winning eval (+500) but NOT ahead enough in material (equal K+P vs K+P) -> off
+        equal_mat = chess.Board("8/1kp5/8/8/8/P7/6K1/8 w - - 0 50")
+        self.assertEqual(material_lead(equal_mat, chess.WHITE), 0.0)
+        self.assertEqual(is_liquidation_active(equal_mat, 4, 20, 500), 0.0)
 
         # Immediate M1 / M2 -> bypassed so we just checkmate; M3+ stays active
         self.assertEqual(is_liquidation_active(board_1p, 4, 20, 3899, mate_in=1), 0.0)
@@ -161,7 +176,7 @@ class TestLiquidationScoring(unittest.TestCase):
         self.assertTrue(after.is_stalemate())
 
         # Moderate urgency (< 0.85): stalemate capture gets 0 bonus.
-        mod_u = liquidation_urgency(8, 20)
+        mod_u = liquidation_urgency(8, 10)
         self.assertLess(mod_u, 0.85)
         self.assertNotIn("d4b6", score_liquidation_moves(board, {"d4b6": 0}, mod_u, mode="cp"))
 

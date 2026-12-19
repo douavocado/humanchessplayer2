@@ -56,9 +56,10 @@ class _Recorder:
 class _StubbedSite(ChessComSite):
     """ChessComSite with the screen replaced by a scripted panel answer."""
 
-    def __init__(self, recorder):
+    def __init__(self, recorder, play_online_cards=None):
         super().__init__()
         self._recorder = recorder
+        self._play_online_cards = list(play_online_cards) if play_online_cards is not None else [None]
         self.panel_probes = 0
 
     def _find_start_game_button(self):
@@ -67,6 +68,14 @@ class _StubbedSite(ChessComSite):
 
     def _find_start_game_box(self):
         return None
+
+    def _find_play_nav_button(self):
+        return None
+
+    def _find_play_online_card(self):
+        if len(self._play_online_cards) > 1:
+            return self._play_online_cards.pop(0)
+        return self._play_online_cards[0]
 
     def _panel_ocr_words(self, top_y_offset=-0.2, height_steps=5.5):
         return [], None
@@ -149,6 +158,16 @@ class SeekSequenceTest(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(rec.clicks, [])
         self.assertTrue(any("not on the default grid" in m for m in rec.logs))
+
+    def test_recovers_when_play_online_card_appears_after_slow_page_load(self):
+        """If /play finishes loading after the initial click, clicking Play Online
+        once it appears inside _wait_for_new_game_panel recovers the seek."""
+        rec = _Recorder([None, None, (100, 200)])
+        site = _StubbedSite(rec, play_online_cards=[None, (1400, 220), None])
+        ok = site.start_new_game(rec, "1+0")
+        self.assertTrue(ok)
+        self.assertIn((1400, 220), rec.clicks)
+        self.assertTrue(any("slow /play load" in m for m in rec.logs))
 
 
 if __name__ == "__main__":

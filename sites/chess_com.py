@@ -465,7 +465,8 @@ class ChessComSite(Site):
         fraction = float((gray >= background + GAME_CONTROLS_CONTRAST).mean())
         return fraction >= GAME_CONTROLS_MIN_FRACTION
 
-    def _wait_for_new_game_panel(self, actions, timeout=NEW_GAME_PANEL_TIMEOUT):
+    def _wait_for_new_game_panel(self, actions, timeout=NEW_GAME_PANEL_TIMEOUT,
+                                 retry_click=None):
         """
         Wait for the New Game panel, returning the Start Game button position.
 
@@ -474,12 +475,25 @@ class ChessComSite(Site):
         Everything clicked after this point is at a fixed board-relative
         position, so getting this wrong does not merely miss - it clicks
         whatever else the page happens to be showing there.
+
+        If ``retry_click`` is given and the 'Play Online' card shows up while
+        waiting (meaning our earlier click landed while /play was still
+        loading), click it once so the seek recovers instead of timing out.
         """
         deadline = time.time() + timeout
+        retried_play_online = False
         while True:
             found = self._find_start_game_button()
             if found is not None:
                 return found
+            if retry_click is not None and not retried_play_online:
+                card = self._find_play_online_card()
+                if card is not None:
+                    retried_play_online = True
+                    actions.log(
+                        "chess.com: Play Online card appeared after slow /play load; "
+                        "clicking {} to open New Game panel. \n".format(card))
+                    retry_click(card)
             if time.time() >= deadline:
                 return None
             actions.sleep(NEW_GAME_PANEL_POLL)
@@ -522,6 +536,37 @@ class ChessComSite(Site):
                 int(data["height"][i]),
             ))
         return words, (cx0, cy0, panel.shape[1], panel.shape[0])
+
+    def _find_play_nav_button(self):
+        """Locate the left-nav 'Play' button via OCR, or None.
+
+        The left sidebar is window-anchored rather than board-anchored, so
+        PLAY_MENU_OFFSET can drift near the top edge of 'Play' across
+        resolutions/toolbars. Starts below the browser tab/address bar
+        (START_Y - 0.4 * STEP) so tab titles containing 'Play' are ignored.
+        """
+        y0 = max(int(START_Y - 0.4 * STEP), 80)
+        w = max(int(START_X - 0.3 * STEP), 120)
+        h = int(2.5 * STEP)
+        captured = self._capture_clamped(0, y0, w, h)
+        if captured is None:
+            return None
+        nav, (cx0, cy0) = captured
+        try:
+            import pytesseract
+            gray = cv2.cvtColor(nav, cv2.COLOR_BGR2GRAY)
+            if float(np.mean(gray)) < 127.0:
+                gray = 255 - gray
+            data = pytesseract.image_to_data(
+                gray, config="--psm 6", output_type=pytesseract.Output.DICT)
+        except Exception:
+            return None
+        for i, raw in enumerate(data.get("text", [])):
+            if raw.strip().lower() == "play":
+                cx = cx0 + int(data["left"][i]) + int(data["width"][i]) // 2
+                cy = cy0 + int(data["top"][i]) + int(data["height"][i]) // 2
+                return (cx, cy)
+        return None
 
     def _find_play_online_card(self):
         """Locate the 'Play Online' card centre on /play via OCR, or None."""
@@ -605,8 +650,9 @@ class ChessComSite(Site):
                           duration=np.random.uniform(0.3, 0.7))
 
         # 1. left nav "Play" -> the /play page and its right-hand panel
-        click(self._at(PLAY_MENU_OFFSET))
-        actions.sleep(0.8)
+        play_nav = self._find_play_nav_button() or self._at(PLAY_MENU_OFFSET)
+        click(play_nav)
+        actions.sleep(1.0)
 
         # 2. "Play Online" on that panel opens the New Game panel. Skipped if
         #    that panel is already up, which is the normal case when a
@@ -615,7 +661,7 @@ class ChessComSite(Site):
         if self._find_start_game_button() is None:
             play_online = self._find_play_online_card() or self._at(PLAY_ONLINE_OFFSET)
             click(play_online)
-            if self._wait_for_new_game_panel(actions) is None:
+            if self._wait_for_new_game_panel(actions, retry_click=click) is None:
                 actions.log(
                     "chess.com: New Game panel never appeared after Play -> Play Online; "
                     "not seeking rather than clicking blind. \n")

@@ -14,11 +14,12 @@ Shared by both move-selection paths:
 import chess
 import chess.engine
 
+from common.board_information import PIECE_VALS
 from common.constants import (
     LIQUIDATE_MAX_OWN_TIME,
-    LIQUIDATE_MIN_TIME_DEFICIT,
-    LIQUIDATE_MAX_TIME_RATIO,
+    LIQUIDATE_AHEAD_TIME_RATIO,
     LIQUIDATE_MIN_BEST_EVAL,
+    LIQUIDATE_MIN_MATERIAL_LEAD,
     LIQUIDATE_MATE_BYPASS_MOVES,
     LIQUIDATE_MAX_OPP_PIECES,
     LIQUIDATE_HUNT_MAX_OPP_PIECES,
@@ -46,30 +47,40 @@ def opp_non_king_count(board: chess.Board, side: bool) -> int:
     return chess.popcount(opp_mask)
 
 
+def material_lead(board: chess.Board, side: bool) -> float:
+    """Return our non-king material advantage over the opponent in pawn units."""
+    ours = 0.0
+    theirs = 0.0
+    for pt in (chess.PAWN, chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN):
+        val = PIECE_VALS[pt]
+        ours += val * len(board.pieces(pt, side))
+        theirs += val * len(board.pieces(pt, not side))
+    return ours - theirs
+
+
 def liquidation_urgency(own_time: float, opp_time: float) -> float:
     """Return flag-insurance urgency in [0.0, 1.0].
 
-    Returns 0.0 when we are not in a one-sided time scramble (own clock too
-    high, deficit too small, or ratio not clearly behind). Otherwise returns a
-    value in [0.25, 1.0] that increases as own_time drops and the clock ratio
-    worsens.
+    Active whenever our clock is in a scramble (<= LIQUIDATE_MAX_OWN_TIME)
+    unless we are majorly up on time (own_time > LIQUIDATE_AHEAD_TIME_RATIO *
+    max(opp_time, 1.0)). Scales smoothly in [0.20, 1.0] as own_time drops and
+    as our clock ratio relative to the opponent worsens.
     """
-    if own_time > LIQUIDATE_MAX_OWN_TIME or opp_time <= 0:
+    if own_time > LIQUIDATE_MAX_OWN_TIME:
         return 0.0
-    if opp_time - own_time < LIQUIDATE_MIN_TIME_DEFICIT:
-        return 0.0
-    ratio = own_time / opp_time
-    if ratio > LIQUIDATE_MAX_TIME_RATIO:
+    eff_opp = max(float(opp_time), 1.0)
+    ratio = own_time / eff_opp
+    if ratio > LIQUIDATE_AHEAD_TIME_RATIO:
         return 0.0
 
     time_span = max(LIQUIDATE_MAX_OWN_TIME - 2.0, 1.0)
     time_factor = min(1.0, max(0.0, (LIQUIDATE_MAX_OWN_TIME - own_time) / time_span))
 
-    ratio_span = max(LIQUIDATE_MAX_TIME_RATIO - 0.15, 0.05)
-    gap_factor = min(1.0, max(0.0, (LIQUIDATE_MAX_TIME_RATIO - ratio) / ratio_span))
+    ratio_span = max(LIQUIDATE_AHEAD_TIME_RATIO - 0.20, 0.1)
+    rel_factor = min(1.0, max(0.0, (LIQUIDATE_AHEAD_TIME_RATIO - ratio) / ratio_span))
 
-    urgency = 0.25 + 0.75 * (0.6 * time_factor + 0.4 * gap_factor)
-    return float(min(1.0, max(0.25, urgency)))
+    urgency = 0.20 + 0.80 * (0.65 * time_factor + 0.35 * rel_factor)
+    return float(min(1.0, max(0.20, urgency)))
 
 
 def is_liquidation_active(board: chess.Board, own_time: float, opp_time: float,
@@ -79,6 +90,8 @@ def is_liquidation_active(board: chess.Board, own_time: float, opp_time: float,
     if urgency <= 0.0:
         return 0.0
     if best_eval < LIQUIDATE_MIN_BEST_EVAL:
+        return 0.0
+    if material_lead(board, board.turn) < LIQUIDATE_MIN_MATERIAL_LEAD:
         return 0.0
     if mate_in is not None and 0 < mate_in <= LIQUIDATE_MATE_BYPASS_MOVES:
         return 0.0
