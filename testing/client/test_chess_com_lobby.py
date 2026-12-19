@@ -65,6 +65,12 @@ class _StubbedSite(ChessComSite):
         self.panel_probes += 1
         return self._recorder.next_panel_result()
 
+    def _find_start_game_box(self):
+        return None
+
+    def _panel_ocr_words(self, top_y_offset=-0.2, height_steps=5.5):
+        return [], None
+
 
 class PlayOnlineOffsetTest(unittest.TestCase):
 

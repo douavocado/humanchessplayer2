@@ -619,10 +619,20 @@ def _digits_from_binary(binary):
         region_img = binary[:, r_start:r_end]
 
         # Check if this region matches a digit
-        # Ignore colon/dots which are very narrow or very short
+        # Ignore colon/dots which are very narrow or very short (a colon's two
+        # vertically stacked dots can span ~35-55% of box height, with a clear
+        # empty middle gap separating them — requiring >=18% empty rows avoids
+        # misclassifying a thin digit '1' with a 1px binarization break)
         h_proj = np.max(region_img, axis=1) > 0
         h_sum = np.sum(h_proj)
-        if h_sum < binary.shape[0] * 0.3 or (r_end - r_start) < 2:
+        r_w = r_end - r_start
+        is_colon = False
+        if h_sum >= binary.shape[0] * 0.3 and r_w <= max(5, int(binary.shape[0] * 0.20)):
+            ys = np.where(h_proj)[0]
+            if ys.size >= 2:
+                span_h = int(ys.max() - ys.min() + 1)
+                is_colon = h_sum <= span_h * 0.82
+        if h_sum < binary.shape[0] * 0.3 or r_w < 2 or is_colon:
             separators.append((r_start + r_end) / 2)
             continue
 

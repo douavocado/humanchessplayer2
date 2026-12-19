@@ -161,6 +161,41 @@ class ChessComSite(Site):
 
     def __init__(self):
         self._title_refs = None
+        self._screen_size = None
+
+    def _get_screen_size(self):
+        """Lazily query (width, height) of the active screen, or None if unavailable."""
+        if self._screen_size is None:
+            try:
+                full = SCREEN_CAPTURE.capture()
+                if full is not None and full.ndim >= 2 and full.shape[0] > 0 and full.shape[1] > 0:
+                    self._screen_size = (int(full.shape[1]), int(full.shape[0]))
+            except Exception:
+                return None
+        return self._screen_size
+
+    def _capture_clamped(self, x0, y0, w, h):
+        """Capture a region clamped to screen bounds (avoids X11 BadMatch on 4K/narrow displays)."""
+        x0 = max(0, int(x0))
+        y0 = max(0, int(y0))
+        w = int(w)
+        h = int(h)
+        screen = self._get_screen_size()
+        if screen is not None:
+            sw, sh = screen
+            if x0 >= sw or y0 >= sh:
+                return None
+            w = min(w, sw - x0)
+            h = min(h, sh - y0)
+        if w <= 0 or h <= 0:
+            return None
+        try:
+            shot = SCREEN_CAPTURE.capture((x0, y0, w, h))
+            if shot is None or shot.size == 0:
+                return None
+            return shot.copy()[:, :, :3], (x0, y0)
+        except Exception:
+            return None
 
     # ------------------------------------------------------------------
     # templates
@@ -347,9 +382,10 @@ class ChessComSite(Site):
         dx, dy = offset
         return START_X + dx * STEP, START_Y + dy * STEP
 
-    def _find_start_game_button(self):
+    def _find_start_game_box(self):
         """
-        Locate the green "Start Game" button by colour.
+        Locate the green "Start Game" button by colour, returning
+        ``(x, y, width, height)`` in full-screen coordinates, or ``None``.
 
         Its position is not fixed: opening the time-control dropdown pushes it
         down the panel (measured at y=308 collapsed vs y=788 expanded), and
@@ -360,12 +396,15 @@ class ChessComSite(Site):
         """
         x0 = int(START_X + START_GAME_SEARCH_BOX[0] * STEP)
         y0 = int(START_Y + START_GAME_SEARCH_BOX[1] * STEP)
-        w = int(START_GAME_SEARCH_BOX[2] * STEP)
-        h = int(START_GAME_SEARCH_BOX[3] * STEP)
-        try:
-            panel = SCREEN_CAPTURE.capture((x0, y0, w, h)).copy()[:, :, :3]
-        except Exception:
+        # Span the full right-hand panel (4K panel is ~1.9 steps wide; 1080p
+        # panel is a fixed ~480px CSS width, ~4.7 steps) and tall enough to
+        # catch Start Game when the time-control dropdown pushes it down.
+        w = int(max(START_GAME_SEARCH_BOX[2], 5.5) * STEP)
+        h = int(max(START_GAME_SEARCH_BOX[3], 6.5) * STEP)
+        captured = self._capture_clamped(x0, y0, w, h)
+        if captured is None:
             return None
+        panel, (cx0, cy0) = captured
         b = panel[:, :, 0].astype(int)
         g = panel[:, :, 1].astype(int)
         r = panel[:, :, 2].astype(int)
@@ -373,17 +412,29 @@ class ChessComSite(Site):
         mask = ((g > 110) & (g < 200) & (g - b > 40) & (g - r > 25)).astype(np.uint8) * 255
         n_labels, _labels, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
         min_area = 0.03 * STEP * STEP
+        min_w = int(1.2 * STEP)
         best = None
         for i in range(1, n_labels):
             area = stats[i, cv2.CC_STAT_AREA]
-            if area >= min_area and (best is None or area > best[0]):
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if (area >= min_area and bw >= min_w and bh > 0 and (bw / bh) >= 2.2
+                    and (best is None or area > best[0])):
                 best = (area, i)
         if best is None:
             return None
         _area, i = best
         bx, by, bw, bh = (int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP]),
                           int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT]))
-        return x0 + bx + bw // 2, y0 + by + bh // 2
+        return cx0 + bx, cy0 + by, bw, bh
+
+    def _find_start_game_button(self):
+        """Return the (cx, cy) centre of the green 'Start Game' button, or None."""
+        box = self._find_start_game_box()
+        if box is None:
+            return None
+        bx, by, bw, bh = box
+        return bx + bw // 2, by + bh // 2
 
     def _game_controls_visible(self):
         """
@@ -433,6 +484,98 @@ class ChessComSite(Site):
                 return None
             actions.sleep(NEW_GAME_PANEL_POLL)
 
+    def _panel_ocr_words(self, top_y_offset=-0.2, height_steps=5.5):
+        """OCR the right-hand lobby panel and return (words, panel_bbox).
+
+        Each word is (text_lower, x, y, w, h) in full-screen coordinates.
+        Returns ([], None) if capture or OCR is unavailable.
+        """
+        x0 = int(START_X + START_GAME_SEARCH_BOX[0] * STEP)
+        y0 = int(START_Y + top_y_offset * STEP)
+        w = int(5.2 * STEP)
+        h = int(height_steps * STEP)
+        captured = self._capture_clamped(x0, y0, w, h)
+        if captured is None:
+            return [], None
+        panel, (cx0, cy0) = captured
+        try:
+            import pytesseract
+            gray = cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY)
+            # Invert dark-theme panels so Tesseract sees dark text on light bg.
+            if float(np.mean(gray)) < 127.0:
+                gray = 255 - gray
+            data = pytesseract.image_to_data(
+                gray, config="--psm 6", output_type=pytesseract.Output.DICT)
+        except Exception:
+            return [], None
+
+        words = []
+        for i, raw in enumerate(data.get("text", [])):
+            t = raw.strip().lower()
+            if not t:
+                continue
+            words.append((
+                t,
+                cx0 + int(data["left"][i]),
+                cy0 + int(data["top"][i]),
+                int(data["width"][i]),
+                int(data["height"][i]),
+            ))
+        return words, (cx0, cy0, panel.shape[1], panel.shape[0])
+
+    def _find_play_online_card(self):
+        """Locate the 'Play Online' card centre on /play via OCR, or None."""
+        words, _ = self._panel_ocr_words(top_y_offset=0.0, height_steps=3.0)
+        for i in range(len(words) - 1):
+            t1, x1, y1, _w1, h1 = words[i]
+            t2, x2, y2, w2, h2 = words[i + 1]
+            if t1 == "play" and t2 == "online" and abs(y1 - y2) < max(h1, h2):
+                cx = (x1 + x2 + w2) // 2
+                cy = (y1 + max(y1 + h1, y2 + h2)) // 2
+                return (cx, cy)
+        return None
+
+    def _find_tc_dropdown(self):
+        """Locate the time-control dropdown button (e.g. '1 min (Bullet)')."""
+        words, _ = self._panel_ocr_words(top_y_offset=0.0, height_steps=2.0)
+        for t, x, y, w, h in words:
+            if any(cat in t for cat in ("bullet", "blitz", "rapid")):
+                return (x + w // 2, y + h // 2)
+        return None
+
+    def _find_tc_cell(self, column, row, panel_x_bounds=None):
+        """Locate a cell in the expanded 3x3 time-control grid by row header.
+
+        Uses ``panel_x_bounds = (left, right)`` (from the green Start Game
+        button, which shares the exact container width of the 3-column grid at
+        every resolution from 1080p to 4K) when available.
+        """
+        words, bbox = self._panel_ocr_words(top_y_offset=1.0, height_steps=4.5)
+        if not words or bbox is None:
+            return None
+        px0, _py0, pw, _ph = bbox
+        # Find row headers ('bullet', 'blitz', 'rapid') in the grid region
+        header = None
+        for t, x, y, w, h in words:
+            if t == row:
+                header = (x, y, w, h)
+                break
+        if header is None:
+            return None
+        hx, hy, _hw, hh = header
+        if panel_x_bounds is not None:
+            grid_x0, grid_x1 = panel_x_bounds
+        else:
+            # Fallback if Start Game bounds weren't measured
+            grid_x0 = max(px0, hx - int(0.2 * STEP))
+            grid_x1 = min(px0 + pw - int(0.35 * STEP), px0 + int(4.65 * STEP))
+        cell_w = (grid_x1 - grid_x0) / 3.0
+        if cell_w < 30:
+            return None
+        cx = int(grid_x0 + (column + 0.5) * cell_w)
+        cy = int(hy + hh + 0.28 * STEP)
+        return (cx, cy)
+
     def start_new_game(self, actions, time_control="1+0"):
         """
         Seek a game: Play -> Play Online -> time-control dropdown -> the
@@ -470,21 +613,32 @@ class ChessComSite(Site):
         #    previous seek left us there - clicking Play Online again from
         #    the New Game panel would land on the time-control selector.
         if self._find_start_game_button() is None:
-            click(self._at(PLAY_ONLINE_OFFSET))
+            play_online = self._find_play_online_card() or self._at(PLAY_ONLINE_OFFSET)
+            click(play_online)
             if self._wait_for_new_game_panel(actions) is None:
                 actions.log(
                     "chess.com: New Game panel never appeared after Play -> Play Online; "
                     "not seeking rather than clicking blind. \n")
                 return False
 
-        # 3. open the time-control dropdown
-        click(self._at(TIME_CONTROL_DROPDOWN_OFFSET))
+        # 3. open the time-control dropdown (grab Start Game's horizontal span
+        #    while we know the New Game panel is up, since it matches the exact
+        #    width of the 3-column time-control grid at any resolution)
+        start_box = self._find_start_game_box()
+        panel_x_bounds = (
+            (start_box[0], start_box[0] + start_box[2]) if start_box is not None else None
+        )
+        dropdown = self._find_tc_dropdown() or self._at(TIME_CONTROL_DROPDOWN_OFFSET)
+        click(dropdown)
         actions.sleep(0.8)
 
         # 4. the time control itself
         column, row = cell
-        click((START_X + _TC_COLUMN_OFFSETS[column] * STEP,
-               START_Y + _TC_ROW_OFFSETS[row] * STEP), tolerance=15)
+        tc_pos = self._find_tc_cell(column, row, panel_x_bounds=panel_x_bounds) or (
+            START_X + _TC_COLUMN_OFFSETS[column] * STEP,
+            START_Y + _TC_ROW_OFFSETS[row] * STEP,
+        )
+        click(tc_pos, tolerance=15)
         actions.sleep(0.5)
 
         # 5. Start Game, located by colour because step 3 moves it
