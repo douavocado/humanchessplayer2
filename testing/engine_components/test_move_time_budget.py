@@ -25,7 +25,7 @@ from common.constants import (
     CLOCK_BUDGET_TOTAL_MOVES,
 )
 from engine_components.decision_logic import (
-    get_time_taken, move_time_budget, move_time_cap,
+    get_time_taken, move_time_budget, move_time_budget_multiple, move_time_cap,
 )
 
 # A quiet middlegame position: the phase matters, because the opening
@@ -106,6 +106,21 @@ class TestMoveTimeBudget(unittest.TestCase):
     def test_cap_still_shrinks_to_almost_nothing_in_a_scramble(self):
         engine = _engine(own_time=2, fullmove_number=40)
         self.assertLess(move_time_cap(engine), 1.0)
+
+    def test_bullet_cap_permits_human_deep_thinks_while_3plus0_stays_at_4x(self):
+        # 180+0 and longer controls stay pinned at CLOCK_BUDGET_MAX_MULTIPLE.
+        for tc in (180, 300, 600):
+            eng = _engine(own_time=tc, fullmove_number=10, initial_time=tc)
+            self.assertAlmostEqual(move_time_budget_multiple(eng),
+                                   CLOCK_BUDGET_MAX_MULTIPLE)
+        # 60+0 scales up sublinearly so a healthy midgame clock allows a
+        # ~12-13s human tank (2500-2800 p95 max-emt is 11s) rather than 5s,
+        # while still sitting below the absolute own_time*0.7 + 1 backstop.
+        bullet = _engine(own_time=45, fullmove_number=15, initial_time=60)
+        self.assertGreater(move_time_cap(bullet), 11.0)
+        for own_time in (2, 10, 45, 58):
+            b = _engine(own_time=own_time, fullmove_number=40, initial_time=60)
+            self.assertLessEqual(move_time_cap(b), own_time * 0.7 + 1)
 
 
 class TestCapAppliedToDecidedTime(unittest.TestCase):

@@ -134,7 +134,18 @@ GAME_PACE_CLIP = (0.5, 2.0)
 # faster. The realised trim is smaller than x0.90 because the engine
 # compute floor bounds short think times; also nudges near-boundary moves
 # under the 1s instant cutoff and lifts movetime_cv toward the human mean.
-GAME_PACE_MEAN = 0.90
+GAME_PACE_MEAN = 0.83
+# Correlation between this game's snappiness latent z_snap and its log-pace
+# draw (engine_components/game_character.py). Uncoupled draws let a
+# fast-think-time game draw low ponder/premove propensity (and vice versa),
+# negatively correlating engine <1s moves with ponder hits across games and
+# compressing per-game instant_move_rate variance. Coupling
+# z_pace = -CORR*z_snap + sqrt(1-CORR^2)*eps preserves the exact lognormal
+# marginal while aligning fast pace, premoving and ponder coverage on one axis.
+# (game_snap_gate stays independent on purpose: coupling slow pace to low
+# intuition-snapping piled long thinks onto sharp positions and inflated
+# corr_time_sharpness.)
+GAME_PACE_SNAP_CORR = 0.65
 # Same idea for premove appetite: one multiplier per game scaling every
 # premove-search probability in make_move (full and takeback-only alike).
 # Some games the bot premoves everything, some games barely at all --
@@ -169,8 +180,8 @@ GAME_PREMOVE_MEAN = 1.25
 # from GAME_PACE_SIGMA deliberately: general think-time spread
 # (movetime_mean std ratio) is already at innocent-account levels, and
 # widening pace itself would push it past them. 0 disables.
-GAME_PONDER_SNAP_SIGMA = 0.7
-GAME_PONDER_SNAP_CLIP = (0.3, 2.6)
+GAME_PONDER_SNAP_SIGMA = 1.0
+GAME_PONDER_SNAP_CLIP = (0.05, 3.2)
 # Per-game scale on the <10s stale-ponder fire probability (the
 # "(30-t)/50" scramble branch in both clients), driven by the same
 # snappiness latent as the premove/ponder draws: humans differ hugely in
@@ -193,7 +204,7 @@ SCRAMBLE_FIRE_SF_CLIP = (0.5, 1.8)
 # instant rate; measured spread stayed at ~0.72x the human baseline's
 # until the two channels were coupled. Marginals keep the sigmas/means
 # above; only the correlation changes.
-GAME_PONDER_SNAP_MEAN = 0.75
+GAME_PONDER_SNAP_MEAN = 0.55
 # (Tried 0.65 plus a per-game ponder-width cap draw for the 2500-2800
 # band's higher instant rate: neither moved the realised instant rate --
 # in bullet the ponder width is bound by the time budget in Engine.ponder,
@@ -224,7 +235,7 @@ HUMAN_EVAL_NOISE_SCALE = 0.75
 # rate, but a ~5% no-ponder game fraction can -- that low tail is what
 # the one remaining persistent variance flag (instant_move_rate) needs.
 # BASE up 2.8 -> 3.0 compensates the mean for the width-0 games.
-GAME_PONDER_WIDTH_BASE = 3.0
+GAME_PONDER_WIDTH_BASE = 2.0
 # Opening-book fast path: consult the book BEFORE calculate_analytics rather
 # than after, so a memorised move stops paying for a full-width multipv scan
 # plus an uncapped depth-12 sharpness scan.
@@ -243,9 +254,9 @@ GAME_PONDER_WIDTH_BASE = 3.0
 # the game OUT of book -- measured over 1,176 opening positions, 69.9% were
 # book hits and 0 of those 822 hits had a hanging queen or rook.
 OPENING_BOOK_FAST_PATH = False
-GAME_PONDER_WIDTH_SPREAD = 1.4
+GAME_PONDER_WIDTH_SPREAD = 2.2
 GAME_PONDER_WIDTH_PRIVATE = 0.4
-GAME_PONDER_WIDTH_CLIP = (0, 5)
+GAME_PONDER_WIDTH_CLIP = (0, 6)
 # Per-game intuition gate: the probability of snapping (not deep-thinking) a
 # sharp position, drawn uniformly from this range at each game boundary
 # (mean 0.75). Trust-the-gut games snap ~95% of critical moves; grinding
@@ -335,6 +346,16 @@ OPP_BLUNDER_STARTLE_LOW_TIME_THRESHOLD = 10
 CLOCK_BUDGET_TOTAL_MOVES = 50
 CLOCK_BUDGET_MIN_MOVES_LEFT = 15
 CLOCK_BUDGET_MAX_MULTIPLE = 4.0
+# CLOCK_BUDGET_MAX_MULTIPLE = 4.0 was fitted at 180+0 (~15-19s cap on a healthy
+# 3+0 clock). Human single-move deep thinks scale sublinearly with the initial
+# clock: 2500-2800 1+0 games have p90/p95/p99 max single-move thinks of
+# 9s/11s/21s (~8-12x the 60+0 per-move share), so applying the flat 4x multiple
+# at 60+0 sheared every game off at 5-6s and collapsed movetime_std /
+# movetime_cv game-to-game spread from 0.79x / 0.70x to 0.33x / 0.38x human.
+# Below REFERENCE_TIME the multiple scales as (REFERENCE_TIME / T)**EXPONENT
+# (~10.2x -> ~12-15s cap at 60+0), leaving >=180s controls untouched at 4.0x.
+CLOCK_BUDGET_REFERENCE_TIME = 180.0
+CLOCK_BUDGET_SHORT_TC_EXPONENT = 0.78
 # Flag-race autopilot (engine.py:get_stockfish_move): in a deep scramble a
 # human does not distinguish "+mate" from "+800" -- both read as "winning" --
 # and plays on instinct: shuffling, missing mates, occasionally stalemating

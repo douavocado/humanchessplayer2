@@ -5,13 +5,13 @@
   ],
   "decide_human_filters": true,
   "decide_resign": false,
-  "lucas_win_prob": 43.743653374960715,
+  "lucas_win_prob": 42.2025159120988,
   "mood": "confident",
   "move_made": "e2e1",
   "ponder_line_count": 3,
   "premove": null,
-  "sharpness": 0.3826512446263816,
+  "sharpness": 0.37758200239679923,
   "stockfish_move": "e2e1",
   "stockfish_ponder_line_count": 2,
-  "time_take": 0.40336337438744135
+  "time_take": 0.17799302971873446
 }

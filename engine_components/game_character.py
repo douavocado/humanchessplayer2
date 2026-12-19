@@ -15,15 +15,17 @@ the kind of cross-cutting per-game state that made a naive component
 split awkward last time (one latent feeding multiple components with
 correlated signs). Verbatim move (self -> engine), no interface redesign.
 """
+import math
+
 import numpy as np
 
 from common.constants import (
-    GAME_PACE_SIGMA, GAME_PACE_CLIP, GAME_PACE_MEAN,
+    GAME_PACE_SIGMA, GAME_PACE_CLIP, GAME_PACE_MEAN, GAME_PACE_SNAP_CORR,
     GAME_PREMOVE_SIGMA, GAME_PREMOVE_CLIP, GAME_SNAP_GATE_RANGE,
     GAME_PREMOVE_MEAN, GAME_PONDER_SNAP_MEAN,
     GAME_PONDER_SNAP_SIGMA, GAME_PONDER_SNAP_CLIP,
     SCRAMBLE_FIRE_SF_SIGMA, SCRAMBLE_FIRE_SF_CLIP,
-    GAME_PONDER_WIDTH_BASE, GAME_PONDER_WIDTH_SPREAD,
+    GAME_PONDER_WIDTH_SPREAD,
     GAME_PONDER_WIDTH_PRIVATE, GAME_PONDER_WIDTH_CLIP,
     SCRAMBLE_VETO_P_BASE, SCRAMBLE_VETO_P_RANGE,
 )
@@ -57,14 +59,19 @@ def sample_game_character(engine):
           get_stockfish_move; one game scrambles cleanly, another throws
           a won ending.
     """
-    engine.game_pace_sf = lognormal_sf(GAME_PACE_SIGMA, GAME_PACE_CLIP,
-                                           mean=GAME_PACE_MEAN)
-    # One latent snappiness draw drives both fast-path channels with
-    # opposite signs (premove propensity up <=> ponder wait down):
-    # independent draws half-cancel in the realised per-game instant
-    # rate, coupling them makes the spreads add. Marginals are the same
-    # lognormals as before (mean * exp(sigma*z - sigma^2/2)).
+    # One latent snappiness draw drives fast-path propensity and general pace
+    # together (premove propensity / ponder coverage up <=> think pace / ponder
+    # wait down): independent draws cancelled across channels and compressed
+    # per-game instant_move_rate variance. Bivariate normal coupling preserves
+    # every marginal distribution identically. game_snap_gate stays independent
+    # so slow-pace games do not selectively concentrate long thinks on sharp
+    # positions (which would inflate corr_time_sharpness).
     z_snap = float(np.random.randn())
+    priv_scale = math.sqrt(max(0.0, 1.0 - GAME_PACE_SNAP_CORR ** 2))
+    z_pace = -GAME_PACE_SNAP_CORR * z_snap + priv_scale * float(np.random.randn())
+    engine.game_pace_sf = float(np.clip(
+        GAME_PACE_MEAN * np.exp(GAME_PACE_SIGMA * z_pace - GAME_PACE_SIGMA**2 / 2),
+        *GAME_PACE_CLIP))
     engine.game_premove_sf = float(np.clip(
         GAME_PREMOVE_MEAN * np.exp(GAME_PREMOVE_SIGMA * z_snap - GAME_PREMOVE_SIGMA**2 / 2),
         *GAME_PREMOVE_CLIP))

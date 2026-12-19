@@ -258,6 +258,20 @@ MAX_CALC_DEPTH_COEFF = 2.5
 # evals for the pondered replies.
 PONDER_TIME_PER_POSITION = 0.05
 
+# Lightweight fallback ponder when a brisk move leaves too little spare think
+# budget (time_take - time_spent) for the full human-filtered Engine.ponder
+# pass (engine.py:make_move). Without this, fast-paced / snappy games shrink
+# time_take below time_spent and starve their own ponder_dic (measured
+# Corr(engine_instants, ponder_hit_instants) = -0.34), capping the top tail of
+# per-game instant_move_rate at ~0.40 vs human p95 0.52. Gated on
+# game_ponder_width > OFFSET so unfocused games (width <= 2) still skip
+# pondering on quick moves while alert games (width 3..5) pre-compute 1..3
+# obvious replies on the dedicated ponder Stockfish instance in 30ms.
+FAST_PONDER_TIME_ALLOWED = 0.03
+FAST_PONDER_WIDTH_OFFSET = 1
+FAST_PONDER_MAX_WIDTH = 4
+FAST_PONDER_MIN_CLOCK = 10.0
+
 # ---------------------------------------------------------------------------
 # 7. Opening book candidate width (engine_components/opening_book.py)
 # ---------------------------------------------------------------------------

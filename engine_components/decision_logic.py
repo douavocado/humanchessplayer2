@@ -34,7 +34,8 @@ from common.constants import (
     OPP_BLUNDER_STARTLE_MULTIPLIER, OPP_BLUNDER_STARTLE_MULTIPLIER_LOW_TIME,
     OPP_BLUNDER_STARTLE_LOW_TIME_THRESHOLD,
     CLOCK_BUDGET_TOTAL_MOVES, CLOCK_BUDGET_MIN_MOVES_LEFT,
-    CLOCK_BUDGET_MAX_MULTIPLE,
+    CLOCK_BUDGET_MAX_MULTIPLE, CLOCK_BUDGET_REFERENCE_TIME,
+    CLOCK_BUDGET_SHORT_TC_EXPONENT,
 )
 
 
@@ -144,6 +145,20 @@ def move_time_budget(engine):
     return own_time / moves_left
 
 
+def move_time_budget_multiple(engine):
+    """ How many times its even share of the remaining clock one move may
+        spend.
+
+        Equals CLOCK_BUDGET_MAX_MULTIPLE (4.0) at >= CLOCK_BUDGET_REFERENCE_TIME
+        (180s, where it was fitted), and scales up sublinearly at shorter
+        clocks (~10.2x at 60+0) so 1+0 bullet keeps its human 8-14s single-move
+        deep-think tail instead of shearing off at ~5s.
+    """
+    initial_time = max(float(engine.input_info["self_initial_time"]), 1.0)
+    scale = max(1.0, (CLOCK_BUDGET_REFERENCE_TIME / initial_time) ** CLOCK_BUDGET_SHORT_TC_EXPONENT)
+    return CLOCK_BUDGET_MAX_MULTIPLE * scale
+
+
 def move_time_cap(engine):
     """ The most time a single move may take, in seconds.
 
@@ -152,7 +167,7 @@ def move_time_cap(engine):
         own it is far too loose at anything longer than bullet, since with a
         full 3+0 clock it permits a 127-second move and so never binds until
         the game is already lost on time. The second is the per-move budget,
-        overspendable by CLOCK_BUDGET_MAX_MULTIPLE: a long think stays a long
+        overspendable by move_time_budget_multiple: a long think stays a long
         think, but one move cannot eat a whole phase of the game.
 
         Every path that decides a think time goes through here, including the
@@ -160,7 +175,7 @@ def move_time_cap(engine):
     """
     own_time = max(engine.input_info["self_clock_times"][-1], 1)
     absolute = own_time * 0.7 + 1
-    return min(absolute, move_time_budget(engine) * CLOCK_BUDGET_MAX_MULTIPLE)
+    return min(absolute, move_time_budget(engine) * move_time_budget_multiple(engine))
 
 
 def set_target_time(engine, total_time):
@@ -452,8 +467,8 @@ def get_time_taken(engine, obvious=False, human_filters=True):
     cap = move_time_cap(engine)
     if time_taken > cap:
         time_taken = cap
-        engine.log += "Move time exceeds its share of the clock ({:.2f}s budget x{}). Reducing time taken to {} \n".format(
-            move_time_budget(engine), CLOCK_BUDGET_MAX_MULTIPLE, time_taken)
+        engine.log += "Move time exceeds its share of the clock ({:.2f}s budget x{:.2f}). Reducing time taken to {} \n".format(
+            move_time_budget(engine), move_time_budget_multiple(engine), time_taken)
     time_taken = max(time_taken, 0.1)
     engine.log += "Decided time taken for move: {} \n".format(time_taken)
     # Targeted console output

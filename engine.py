@@ -41,6 +41,8 @@ from common.search_constants import (
     STOCKFISH_THREADS, STOCKFISH_HASH_MB, MIDGAME_PREMOVE_VETO_P,
     OPENING_BREADTH_STRENGTH_BONUS, MIDGAME_BREADTH_STRENGTH_BONUS,
     REEVAL_ORDER, REEVAL_ORDERS,
+    FAST_PONDER_TIME_ALLOWED, FAST_PONDER_WIDTH_OFFSET,
+    FAST_PONDER_MAX_WIDTH, FAST_PONDER_MIN_CLOCK,
 )
 from common.utils import (extend_mate_score)
 from common import strength_profiles
@@ -896,7 +898,13 @@ class Engine:
             if self.mood == "hurry" and own_time < 20:
                 full_premove_prob = 0.3*self_initial_time/(own_time + 0.3*self_initial_time)
             elif self_initial_time <= 60 and phase_of_game(self.current_board) == "opening":
-                full_premove_prob = 0.9
+                # 0.55 rather than 0.9: at 0.9, 0.9*premove_sf saturated at
+                # 0.98 across the entire top half of games (premove_sf >= 1.1),
+                # compressing between-game opening instant-rate spread to half
+                # of human (0.108 vs 0.195). 0.55 lets reluctant games rarely
+                # premove the opening while snappy games (premove_sf >= 1.8)
+                # still reach 0.98, without adding <20s hurry premoves.
+                full_premove_prob = 0.55
             else:
                 full_premove_prob = 0.0
             if np.random.random() < min(full_premove_prob * premove_sf, 0.98):
@@ -931,6 +939,15 @@ class Engine:
             ponder_dic = self.ponder(after_board, time_left/1.15, search_width, time_per_position=time_per_position, prev_board=self.current_board.copy())
             ponder_end = time.time()
             self.log += "Took {} seconds for pondering. \n".format(ponder_end - ponder_start)
+        elif own_time > FAST_PONDER_MIN_CLOCK and (self.game_ponder_width or 0) > FAST_PONDER_WIDTH_OFFSET:
+            fast_width = min((self.game_ponder_width or 0) - FAST_PONDER_WIDTH_OFFSET,
+                             FAST_PONDER_MAX_WIDTH)
+            ponder_start = time.time()
+            ponder_dic = self.stockfish_ponder(after_board, FAST_PONDER_TIME_ALLOWED,
+                                               fast_width, use_ponder=True)
+            ponder_end = time.time()
+            self.log += "Quick-pondered (width {}) in {:.3f}s after brisk move. \n".format(
+                fast_width, ponder_end - ponder_start)
         else:
             self.log += "Do not have enough time to ponder for he next position. Time taken so far: {} \n".format(time_spent)
             ponder_dic = None
