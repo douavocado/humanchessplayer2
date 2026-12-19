@@ -18,7 +18,8 @@ def extract_colour_scheme(
     step: Optional[int] = None, 
     fen: Optional[str] = None, 
     bottom: str = 'w',
-    highlighted_squares: Optional[List[int]] = None
+    highlighted_squares: Optional[List[int]] = None,
+    site: str = "lichess",
 ) -> Dict:
     """
     Extract the colour scheme from a chess board image.
@@ -193,9 +194,9 @@ def extract_colour_scheme(
         if highlight_dark is None:
             highlight_dark = find_best_highlight(dark_samples, dark_square)
 
-    # Estimate premove colours (greyish tint)
-    premove_light = _estimate_premove_colour(light_square)
-    premove_dark = _estimate_premove_colour(dark_square)
+    # Estimate premove colours (site-specific overlay blend)
+    premove_light = _estimate_premove_colour(light_square, site=site)
+    premove_dark = _estimate_premove_colour(dark_square, site=site)
     
     res = {
         'light_square': light_square,
@@ -235,14 +236,24 @@ def _estimate_highlight_colour(base_colour: List[int], is_light: bool) -> List[i
     return [h_b, h_g, h_r]
 
 
-def _estimate_premove_colour(base_colour: List[int]) -> List[int]:
+def _estimate_premove_colour(base_colour: List[int], site: str = "lichess") -> List[int]:
     """
-    Estimate the Lichess premove colour based on the base square colour.
+    Estimate the queued-premove square colour based on the base square colour.
 
-    Lichess blends ``rgba(20, 30, 85, 0.5)`` (BGR ``[85, 30, 20]`` at alpha 0.5)
-    over the underlying square.
+    - Lichess blends ``rgba(20, 30, 85, 0.5)`` (BGR ``[85, 30, 20]`` at alpha 0.5)
+      producing a dark blue-grey tint.
+    - chess.com blends a salmon/red premove overlay (BGR ``[66, 70, 240]`` at
+      alpha 0.65, fitted from live 1080p green-board frames: light
+      ``[129, 139, 239]``, dark ``[66, 95, 179]``).
     """
     b, g, r = base_colour
+    if site == "chess_com":
+        # Linear blend calibrated against real chess.com green-board premoves
+        # (matches [129, 139, 239] on [208, 236, 235] and [66, 95, 179] on [82, 149, 115])
+        p_b = max(0, min(255, round(b * 0.50 + 25)))
+        p_g = max(0, min(255, round(g * 0.50 + 21)))
+        p_r = max(0, min(255, round(r * 0.50 + 122)))
+        return [p_b, p_g, p_r]
     p_b = round(b * 0.5 + 85 * 0.5)
     p_g = round(g * 0.5 + 30 * 0.5)
     p_r = round(r * 0.5 + 20 * 0.5)

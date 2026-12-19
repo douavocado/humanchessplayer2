@@ -427,24 +427,42 @@ class CoordinateCalculator:
         Returns:
             Complete clock positions with estimates.
         """
-        # Known Y offsets between states (relative to 'play') at reference size
-        # These are approximate and may need tuning
-        ref_bottom_offsets = {
-            'play': 0,
-            'start1': 14,
-            'start2': 28,
-            'end1': 69,
-            'end2': 5,
-            'end3': 34
-        }
-        
-        ref_top_offsets = {
-            'play': 0,
-            'start1': -28,
-            'start2': -14,
-            'end1': -69,
-            'end2': 23
-        }
+        # Known Y offsets between states (relative to 'play') at reference size.
+        # On chess.com the clock never moves between game states, so every state
+        # shares the 'play' coordinates (0 offset).
+        if self.site == "chess_com":
+            ref_bottom_offsets = {
+                'play': 0,
+                'start1': 0,
+                'start2': 0,
+                'end1': 0,
+                'end2': 0,
+                'end3': 0,
+            }
+            ref_top_offsets = {
+                'play': 0,
+                'start1': 0,
+                'start2': 0,
+                'end1': 0,
+                'end2': 0,
+            }
+        else:
+            ref_bottom_offsets = {
+                'play': 0,
+                'start1': 14,
+                'start2': 28,
+                'end1': 69,
+                'end2': 5,
+                'end3': 34
+            }
+
+            ref_top_offsets = {
+                'play': 0,
+                'start1': -28,
+                'start2': -14,
+                'end1': -69,
+                'end2': 23
+            }
         
         # Scale offsets
         bottom_offsets = {k: int(v * self.scale) for k, v in ref_bottom_offsets.items()}

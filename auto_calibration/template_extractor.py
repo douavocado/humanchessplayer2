@@ -228,54 +228,110 @@ class TemplateExtractor:
         
         h, w = processed.shape[:2]
         
-        # Use a generous width to ensure we capture full digits even if 
-        # calibration was slightly off or narrow.
-        extraction_width = 0.16
-        
-        # Extract digit regions using uniform width centred on calibrated positions
-        def get_digit_region(start_key: str, end_key: str) -> np.ndarray:
+        def _trim_and_resize(region: np.ndarray) -> Optional[np.ndarray]:
+            if region is None or region.size == 0:
+                return None
+            non_zero = np.where(region > 50)
+            if non_zero[0].size > 0 and non_zero[1].size > 0:
+                y_min, y_max = int(np.min(non_zero[0])), int(np.max(non_zero[0]))
+                x_min, x_max = int(np.min(non_zero[1])), int(np.max(non_zero[1]))
+                y_min = max(0, y_min - 1)
+                y_max = min(region.shape[0] - 1, y_max + 1)
+                x_min = max(0, x_min - 1)
+                x_max = min(region.shape[1] - 1, x_max + 1)
+                if y_max > y_min and x_max > x_min:
+                    region = region[y_min:y_max + 1, x_min:x_max + 1]
+            return cv2.resize(region, DIGIT_TEMPLATE_SIZE, interpolation=cv2.INTER_AREA)
+
+        # Prefer exact column-run segmentation anchored on the colon when
+        # known_time is supplied: proportional fonts (chess.com) shift digit
+        # positions depending on which digits are shown ("1" vs "0"), so fixed
+        # fractional boxes clip or bleed into neighbours and the colon.
+        if known_time is not None:
+            col_sums = (processed > 0).sum(axis=0)
+            content = col_sums > 0
+            padded = np.concatenate(([False], content, [False]))
+            starts = np.where(padded[1:] & ~padded[:-1])[0]
+            ends = np.where(~padded[1:] & padded[:-1])[0]
+            runs = []
+            for s, e in zip(starts, ends):
+                r_w = int(e - s)
+                if r_w < 2:
+                    continue
+                h_proj = np.max(processed[:, s:e], axis=1) > 0
+                ys = np.where(h_proj)[0]
+                if ys.size == 0:
+                    continue
+                h_sum = int(h_proj.sum())
+                is_colon = False
+                if r_w <= max(5, int(h * 0.20)):
+                    if h_sum < h * 0.3:
+                        is_colon = True
+                    elif ys.size >= 2:
+                        span_h = int(ys.max() - ys.min() + 1)
+                        is_colon = h_sum <= span_h * 0.82
+                runs.append((int(s), int(e), r_w, is_colon))
+
+            colon_runs = [r for r in runs if r[3]]
+            digit_runs = [r for r in runs if not r[3] and r[2] >= 3]
+            for c_run in colon_runs:
+                left = [d for d in digit_runs if d[1] <= c_run[0]]
+                right = [d for d in digit_runs if d[0] >= c_run[1]]
+                if len(left) >= 1 and len(right) >= 2:
+                    minutes = known_time // 60
+                    seconds = known_time % 60
+                    d2_val = minutes % 10
+                    d3_val = seconds // 10
+                    d4_val = seconds % 10
+                    extracted = {}
+                    # Keep only adjacent minutes digits (skip far-left stopwatch icon)
+                    d2_run = left[-1]
+                    extracted[d2_val] = _trim_and_resize(processed[:, d2_run[0]:d2_run[1]])
+                    if len(left) >= 2:
+                        d1_run = left[-2]
+                        gap = d2_run[0] - d1_run[1]
+                        typ_w = max(d2_run[2], right[0][2], right[1][2])
+                        if gap <= typ_w * 0.65 and d1_run[2] <= typ_w * 1.4:
+                            extracted[minutes // 10] = _trim_and_resize(processed[:, d1_run[0]:d1_run[1]])
+                    extracted[d3_val] = _trim_and_resize(processed[:, right[0][0]:right[0][1]])
+                    extracted[d4_val] = _trim_and_resize(processed[:, right[1][0]:right[1][1]])
+                    return {k: v for k, v in extracted.items() if v is not None}
+
+        # Fallback: use calibrated digit bounds directly, with a small pad only
+        # if a box is unusually narrow.
+        def get_digit_region(start_key: str, end_key: str,
+                             prev_end_key: Optional[str] = None,
+                             next_start_key: Optional[str] = None) -> np.ndarray:
             if start_key not in digit_positions or end_key not in digit_positions:
                 return None
                 
             start_frac = digit_positions[start_key]
             end_frac = digit_positions[end_key]
-            
-            # Calculate centre and use uniform width
-            centre = (start_frac + end_frac) / 2
-            half_width = extraction_width / 2
-            
-            start = int(max(0, centre - half_width) * w)
-            end = int(min(1.0, centre + half_width) * w)
-            
-            region = processed[:, start:end]
-            if region is None or region.size == 0:
-                return None
-            
-            # Trim horizontal and vertical whitespace to isolate the digit.
-            # Use a threshold to ignore noise.
-            
-            # Find non-zero pixel boundaries
-            non_zero = np.where(region > 50)
-            if non_zero[0].size > 0 and non_zero[1].size > 0:
-                y_min, y_max = np.min(non_zero[0]), np.max(non_zero[0])
-                x_min, x_max = np.min(non_zero[1]), np.max(non_zero[1])
-                
-                # Add 1 pixel of breathing room if possible
-                y_min = max(0, y_min - 1)
-                y_max = min(region.shape[0] - 1, y_max + 1)
-                x_min = max(0, x_min - 1)
-                x_max = min(region.shape[1] - 1, x_max + 1)
-                
-                if y_max > y_min and x_max > x_min:
-                    region = region[y_min:y_max+1, x_min:x_max+1]
+            span = end_frac - start_frac
+            if span < 0.08:
+                centre = (start_frac + end_frac) / 2
+                start_frac = max(0.0, centre - 0.04)
+                end_frac = min(1.0, centre + 0.04)
 
-            # Resize to standard template size
-            return cv2.resize(region, DIGIT_TEMPLATE_SIZE, interpolation=cv2.INTER_AREA)
+            # Avoid crossing midpoints into neighbouring digit boxes when they
+            # are tightly packed or slightly overlapping.
+            if prev_end_key and prev_end_key in digit_positions:
+                prev_end = digit_positions[prev_end_key]
+                if start_frac < prev_end:
+                    start_frac = max(start_frac, prev_end - (prev_end - start_frac) / 2)
+            if next_start_key and next_start_key in digit_positions:
+                next_start = digit_positions[next_start_key]
+                if end_frac > next_start:
+                    end_frac = min(end_frac, next_start + (end_frac - next_start) / 2)
+            
+            start = int(max(0.0, start_frac) * w)
+            end = int(min(1.0, end_frac) * w)
+            return _trim_and_resize(processed[:, start:end])
         
-        d1 = get_digit_region('d1_start', 'd1_end')
-        d2 = get_digit_region('d2_start', 'd2_end')
-        d3 = get_digit_region('d3_start', 'd3_end')
-        d4 = get_digit_region('d4_start', 'd4_end')
+        d1 = get_digit_region('d1_start', 'd1_end', next_start_key='d2_start')
+        d2 = get_digit_region('d2_start', 'd2_end', prev_end_key='d1_end', next_start_key='d3_start')
+        d3 = get_digit_region('d3_start', 'd3_end', prev_end_key='d2_end', next_start_key='d4_start')
+        d4 = get_digit_region('d4_start', 'd4_end', prev_end_key='d3_end')
         
         extracted = {}
         

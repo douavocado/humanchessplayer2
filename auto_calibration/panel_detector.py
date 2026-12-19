@@ -106,8 +106,8 @@ class ClockTextDetector:
         # both without shrinking the original rightward (Lichess) reach.
         search_x_start = board_x + int(board_size * 0.75)
         search_x_end = min(img_w, board_x + board_size + int(board_size * 0.4))
-        search_y_start = max(0, board_y - int(board_size * 0.1))
-        search_y_end = min(img_h, board_y + board_size + int(board_size * 0.1))
+        search_y_start = max(0, board_y - int(board_size * 0.12))
+        search_y_end = min(img_h, board_y + board_size + int(board_size * 0.12))
         
         # Extract search region
         search_region = image[search_y_start:search_y_end, 
@@ -137,10 +137,24 @@ class ClockTextDetector:
         if not text_blocks:
             return None
 
-        # Adjust coordinates to full image space
+        # Adjust coordinates to full image space and drop any candidate inside
+        # the 8x8 board interior (pieces, modals, ads over the board). Clocks
+        # always sit either to the right of the board (Lichess) or above/below
+        # it (chess.com).
+        board_right = board_x + board_size
+        board_bottom = board_y + board_size
+        filtered_blocks = []
         for block in text_blocks:
             block['x'] += search_x_start
             block['y'] += search_y_start
+            mid_y = block['y'] + block['height'] // 2
+            if block['x'] < board_right and board_y <= mid_y <= board_bottom:
+                continue
+            filtered_blocks.append(block)
+        text_blocks = filtered_blocks
+
+        if not text_blocks:
+            return None
 
         # Identify top and bottom clocks
         top_clock, bottom_clock = self._identify_clocks(
@@ -149,13 +163,29 @@ class ClockTextDetector:
 
         # A whole-region 'light' pass (for the "inactive" white-on-dark
         # clock) is unsafe here: chess.com's header/footer bars are packed
-        # with other white UI text (nav tabs, ads) only ~30px from the
-        # clock, well within the dilation kernel's reach, so it merges into
-        # one wide non-clock-shaped blob and the real digits get lost in it.
-        # Once one clock is found by the 'dark' pass, though, we know
-        # clock_x precisely - re-run 'light' mode restricted to a narrow
-        # column around that x, which excludes the unrelated UI text.
-        if top_clock and not bottom_clock:
+        # with other white UI text (nav tabs, ads, "Draw / Resign") only ~30px
+        # from the clock, well within the dilation kernel's reach. Once one
+        # clock is found by the 'dark' or 'chip' pass, though, we know clock_x
+        # precisely - re-run 'light' mode restricted to a narrow column around
+        # that x. Also run this repair when top and bottom clocks fail to
+        # horizontally overlap (e.g. a stray side-panel label beat a dark-mode
+        # clock).
+        def _x_overlaps(a: Dict, b: Dict) -> bool:
+            return min(a['x'] + a['width'], b['x'] + b['width']) > max(a['x'], b['x'])
+
+        if top_clock and bottom_clock and not _x_overlaps(top_clock, bottom_clock):
+            aligned_bot = self._find_missing_clock_light(
+                image, top_clock, board_y, board_size, half='bottom'
+            )
+            if aligned_bot is not None:
+                bottom_clock = aligned_bot
+            else:
+                aligned_top = self._find_missing_clock_light(
+                    image, bottom_clock, board_y, board_size, half='top'
+                )
+                if aligned_top is not None:
+                    top_clock = aligned_top
+        elif top_clock and not bottom_clock:
             bottom_clock = self._find_missing_clock_light(
                 image, top_clock, board_y, board_size, half='bottom'
             )
@@ -236,21 +266,34 @@ class ClockTextDetector:
         best = max(clock_like, key=lambda b: b['area'])
         best['x'] += x_start
         best['y'] += y_start
+        # If the found partner is a full clock chip that horizontally encloses
+        # these light digits (e.g. chess.com's 140px clock chip), match its x
+        # and width so top_clock and bottom_clock share identical geometry and
+        # digit_positions fractions apply consistently to both clocks.
+        if (
+            found_clock['width'] >= best['width']
+            and best['x'] >= found_clock['x'] - 25
+            and best['x'] + best['width'] <= found_clock['x'] + found_clock['width'] + 45
+        ):
+            best['x'] = max(0, found_clock['x'])
+            best['width'] = found_clock['width']
         return best
 
-    # Mid-grey band for the chess.com-style "active" clock chip: bright
-    # enough to stand out from the near-black page (~40-46), but capped
-    # below pure-white nav/ad text (~210+) so a full-region scan doesn't
-    # merge the chip with unrelated bright UI text.
-    CHIP_LOWER = 90
-    CHIP_UPPER = 210
+    # Brightness floor for chess.com-style filled clock chips (both the
+    # mid-grey ~151 inactive White chip and the pure-white ~255 active White
+    # chip) against the near-black page (~40-46). Because mode='chip' does NOT
+    # dilate horizontally, ordinary bright UI/nav text stays as tiny individual
+    # letter contours below min_width and only solid chips survive.
+    CHIP_LOWER = 110
+    CHIP_UPPER = 255
 
-    # Brightness floor for plain white-on-dark clock digits (chess.com's
-    # "inactive" clock, which has no chip - the digits themselves are the
-    # light thing here). Only safe to scan for over a narrow column already
-    # anchored to a known clock_x (see _find_missing_clock_light) - over a
-    # full region this also matches every other white UI label.
-    LIGHT_TEXT_THRESHOLD = 180
+    # Brightness floor for light-on-dark clock digits (chess.com's black
+    # active clock renders white digits ~255 on ~36 bg, while its black
+    # inactive clock renders dim grey digits ~129 on ~40 bg). Only safe to
+    # scan for over a narrow column already anchored to a known clock_x (see
+    # _find_missing_clock_light) - over a full region this also matches other
+    # UI labels.
+    LIGHT_TEXT_THRESHOLD = 95
 
     def _find_text_blocks(self, region: np.ndarray,
                           board_size: int, mode: str = 'dark') -> List[Dict]:
@@ -262,8 +305,8 @@ class ClockTextDetector:
         mode='chip': detect a mid-grey blob (chess.com's "active" clock: a
         light-grey chip that stands out against a near-black surround,
         without also catching pure-white text elsewhere in the region).
-        mode='light': detect bright (near-white) pixels (chess.com's
-        "inactive" clock: plain white digits directly on the dark page).
+        mode='light': detect bright (near-white or dim-grey) pixels on dark
+        background (chess.com's black active/inactive clocks).
 
         Args:
             region: BGR image region to search.
@@ -280,21 +323,29 @@ class ClockTextDetector:
 
         if mode == 'chip':
             dark_mask = cv2.inRange(gray, self.CHIP_LOWER, self.CHIP_UPPER)
-        elif mode == 'light':
-            _, dark_mask = cv2.threshold(gray, self.LIGHT_TEXT_THRESHOLD, 255,
-                                          cv2.THRESH_BINARY)
+            # A clock chip is already a solid filled rectangle: only apply a
+            # tiny close so embedded digit strokes don't split it, without
+            # dilating 40px outward into adjacent icons or merging sparse text
+            # like "Draw / Resign" into a fake chip.
+            dilated = cv2.morphologyEx(
+                dark_mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8)
+            )
         else:
-            # Threshold to find dark text
-            _, dark_mask = cv2.threshold(gray, self.TEXT_THRESHOLD, 255,
-                                          cv2.THRESH_BINARY_INV)
+            if mode == 'light':
+                _, dark_mask = cv2.threshold(gray, self.LIGHT_TEXT_THRESHOLD, 255,
+                                              cv2.THRESH_BINARY)
+            else:
+                # Threshold to find dark text
+                _, dark_mask = cv2.threshold(gray, self.TEXT_THRESHOLD, 255,
+                                              cv2.THRESH_BINARY_INV)
 
-        # Dilate horizontally to connect characters in same text block
-        kernel_h = np.ones((1, 20), np.uint8)
-        dilated = cv2.dilate(dark_mask, kernel_h, iterations=2)
-        
-        # Also dilate slightly vertically to connect multi-line elements
-        kernel_v = np.ones((3, 1), np.uint8)
-        dilated = cv2.dilate(dilated, kernel_v, iterations=1)
+            # Dilate horizontally to connect characters in same text block
+            kernel_h = np.ones((1, 20), np.uint8)
+            dilated = cv2.dilate(dark_mask, kernel_h, iterations=2)
+
+            # Also dilate slightly vertically to connect multi-line elements
+            kernel_v = np.ones((3, 1), np.uint8)
+            dilated = cv2.dilate(dilated, kernel_v, iterations=1)
         
         # Find contours
         contours, _ = cv2.findContours(dilated, cv2.RETR_EXTERNAL,
@@ -316,10 +367,13 @@ class ClockTextDetector:
             
             # Add vertical padding to text blocks to ensure full digit coverage.
             # Tight bounding boxes often chop the very top or bottom of digits.
-            # We add 15% of the height as padding top and bottom.
-            v_padding = int(bh * 0.15)
-            y = max(0, y - v_padding)
-            bh = bh + v_padding * 2
+            # Filled clock chips (mode='chip') already carry their full box
+            # height and internal padding, so inflating them degrades aspect
+            # ratio and pulls in dark page border pixels.
+            if mode != 'chip':
+                v_padding = int(bh * 0.15)
+                y = max(0, y - v_padding)
+                bh = bh + v_padding * 2
             
             aspect = bw / bh if bh > 0 else 0
             area = bw * bh
@@ -382,6 +436,15 @@ class ClockTextDetector:
             else:
                 bottom_candidates.append(block)
         
+        # Prefer a horizontally-aligned (top, bottom) pair when multiple
+        # candidates exist (both Lichess and chess.com stack the two clocks in
+        # the same vertical column).
+        if top_candidates and bottom_candidates:
+            for t in top_candidates:
+                for b in bottom_candidates:
+                    if min(t['x'] + t['width'], b['x'] + b['width']) > max(t['x'], b['x']):
+                        return t, b
+
         # Get the best (largest) from each region
         top_clock = top_candidates[0] if top_candidates else None
         bottom_clock = bottom_candidates[0] if bottom_candidates else None

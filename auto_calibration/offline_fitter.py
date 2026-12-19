@@ -32,19 +32,144 @@ from .template_extractor import TemplateExtractor
 from .colour_extractor import extract_colour_scheme
 
 
+def _detect_digit_positions_otsu(clock_image: np.ndarray) -> Optional[Dict[str, float]]:
+    """
+    Theme-agnostic (light-on-dark and dark-on-light) digit position detector
+    supporting both 4-digit (``MM:SS``) and 3-digit (``M:SS``) clocks such as
+    chess.com's dark/active clocks.
+
+    Anchors on the colon when present so any leading status icon (e.g.
+    chess.com's active-clock stopwatch glyph) is excluded by position.
+    Returns fractional ``d1..d4`` (for 4-digit clocks) or ``d2..d4`` (for
+    3-digit clocks), or ``None`` if no valid clock layout is found.
+    """
+    gray = (
+        cv2.cvtColor(clock_image, cv2.COLOR_BGR2GRAY)
+        if clock_image.ndim == 3
+        else clock_image.copy()
+    )
+    if gray.size == 0 or gray.ndim != 2:
+        return None
+
+    img_height, img_width = gray.shape
+    blur = cv2.GaussianBlur(gray, (3, 3), 0)
+    _, binary = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    # Ensure foreground glyphs are white (255) on black (0) regardless of theme
+    if float(np.mean(binary)) > 127.0:
+        binary = 255 - binary
+
+    col_sums = (binary > 0).sum(axis=0)
+    content = col_sums > 1
+    padded = np.concatenate(([False], content, [False]))
+    starts = np.where(padded[1:] & ~padded[:-1])[0]
+    ends = np.where(~padded[1:] & padded[:-1])[0]
+
+    runs = []
+    for s, e in zip(starts, ends):
+        w = int(e - s)
+        if w < 2:
+            continue
+        ys = np.where(binary[:, s:e] > 0)[0]
+        if ys.size == 0:
+            continue
+        span_h = int(ys.max() - ys.min() + 1)
+        max_col = int(col_sums[s:e].max())
+        runs.append((int(s), int(e), w, span_h, max_col))
+
+    if len(runs) < 3:
+        return None
+
+    # Digit-sized runs: tall enough to be a numeral and not a merged blob
+    min_digit_h = max(6, int(img_height * 0.35))
+    max_digit_w = max(12, int(img_height * 0.95))
+    digit_runs = [r for r in runs if r[3] >= min_digit_h and 3 <= r[2] <= max_digit_w]
+
+    # Colon candidates: narrow, low-ink runs with >=1 digit left and >=2 digits right
+    max_colon_w = max(6, int(img_height * 0.28))
+    colon = None
+    for r in runs:
+        s, e, w, _span_h, max_col = r
+        if w > max_colon_w or max_col > int(img_height * 0.45):
+            continue
+        left_digits = [d for d in digit_runs if d[1] <= s]
+        right_digits = [d for d in digit_runs if d[0] >= e]
+        if len(left_digits) >= 1 and len(right_digits) >= 2:
+            colon = r
+            break
+
+    padding_left = 1
+    padding_right = 1
+
+    def to_fraction(start: int, end: int):
+        s = max(0, start - padding_left)
+        e = min(img_width, end + padding_right)
+        return s / img_width, e / img_width
+
+    if colon is not None:
+        left_digits = [d for d in digit_runs if d[1] <= colon[0]]
+        right_digits = [d for d in digit_runs if d[0] >= colon[1]]
+        d2 = left_digits[-1]
+        d3, d4 = right_digits[0], right_digits[1]
+        result = {}
+        if len(left_digits) >= 2:
+            cand_d1 = left_digits[-2]
+            gap = d2[0] - cand_d1[1]
+            # Only treat the run before d2 as d1 if it sits at digit spacing
+            # (not a separated stopwatch icon further left in the chip)
+            typical_w = max(d2[2], d3[2], d4[2])
+            if gap <= typical_w * 0.65 and cand_d1[2] <= typical_w * 1.4:
+                f1 = to_fraction(cand_d1[0], cand_d1[1])
+                result['d1_start'], result['d1_end'] = f1[0], f1[1]
+        f2 = to_fraction(d2[0], d2[1])
+        f3 = to_fraction(d3[0], d3[1])
+        f4 = to_fraction(d4[0], d4[1])
+        result.update({
+            'd2_start': f2[0], 'd2_end': f2[1],
+            'd3_start': f3[0], 'd3_end': f3[1],
+            'd4_start': f4[0], 'd4_end': f4[1],
+        })
+        return result
+
+    if len(digit_runs) == 3:
+        f2 = to_fraction(digit_runs[0][0], digit_runs[0][1])
+        f3 = to_fraction(digit_runs[1][0], digit_runs[1][1])
+        f4 = to_fraction(digit_runs[2][0], digit_runs[2][1])
+        return {
+            'd2_start': f2[0], 'd2_end': f2[1],
+            'd3_start': f3[0], 'd3_end': f3[1],
+            'd4_start': f4[0], 'd4_end': f4[1],
+        }
+    if len(digit_runs) >= 4:
+        # Take the rightmost 4 digit runs so any leading icon is skipped
+        sel = digit_runs[-4:]
+        f1 = to_fraction(sel[0][0], sel[0][1])
+        f2 = to_fraction(sel[1][0], sel[1][1])
+        f3 = to_fraction(sel[2][0], sel[2][1])
+        f4 = to_fraction(sel[3][0], sel[3][1])
+        return {
+            'd1_start': f1[0], 'd1_end': f1[1],
+            'd2_start': f2[0], 'd2_end': f2[1],
+            'd3_start': f3[0], 'd3_end': f3[1],
+            'd4_start': f4[0], 'd4_end': f4[1],
+        }
+    return None
+
+
 def detect_digit_positions(clock_image: np.ndarray) -> Optional[Dict[str, float]]:
     """
     Detect digit positions within a clock image.
     
-    Analyses the clock to find where the 4 time digits (MM:SS) are located,
-    returning positions as fractions of clock width for resolution independence.
+    Analyses the clock to find where the time digits (MM:SS or M:SS) are
+    located, returning positions as fractions of clock width for resolution
+    independence.
     
     Args:
         clock_image: BGR or grayscale clock image
         
     Returns:
-        Dictionary with d1_start, d1_end, d2_start, d2_end, d3_start, d3_end, d4_start, d4_end
-        as fractions of width (0.0 to 1.0), or None if detection failed.
+        Dictionary with d1_start..d4_end (or d2_start..d4_end for 3-digit
+        M:SS clocks) as fractions of width (0.0 to 1.0), or None if detection
+        failed.
     """
     if clock_image is None:
         return None
@@ -70,7 +195,7 @@ def detect_digit_positions(clock_image: np.ndarray) -> Optional[Dict[str, float]
     transitions = np.where(np.diff(content.astype(int)) != 0)[0]
     
     if len(transitions) < 6:
-        return None
+        return _detect_digit_positions_otsu(clock_image)
     
     # Extract and split regions (handle "1:" being detected as single region)
     raw_regions = []
@@ -113,11 +238,23 @@ def detect_digit_positions(clock_image: np.ndarray) -> Optional[Dict[str, float]
             digit_regions.append((start, end))
     
     if len(digit_regions) < 4:
-        return None
+        return _detect_digit_positions_otsu(clock_image)
+
+    # Guard against a leading status icon (e.g. chess.com's active-clock
+    # stopwatch glyph) being mistaken for d1: real MM digits sit tightly
+    # adjacent, whereas an icon sits further left with a wide gap before d2.
+    d1_d2_gap = digit_regions[1][0] - digit_regions[0][1]
+    typical_digit_w = max(
+        digit_regions[1][1] - digit_regions[1][0],
+        digit_regions[2][1] - digit_regions[2][0],
+        digit_regions[3][1] - digit_regions[3][0],
+    )
+    if d1_d2_gap > typical_digit_w * 0.65:
+        return _detect_digit_positions_otsu(clock_image)
     
     # Add small padding and convert to fractions
-    padding_left = 3
-    padding_right = 2
+    padding_left = 1
+    padding_right = 1
     
     def to_fraction(start, end):
         s = max(0, start - padding_left)
@@ -213,6 +350,24 @@ class OfflineFitter:
         
         print(f"Found {len(screenshot_paths)} screenshots")
         
+        # Process clean live-board states (start*, play*) before end* states
+        # when locking the board geometry: on chess.com, end* frames carry a
+        # dark result modal (and sometimes ads) over the board that can distort
+        # BoardDetector's size estimate if processed first alphabetically.
+        def _board_priority(p: str) -> tuple:
+            hint = self._extract_state_from_filename(Path(p).name) or ""
+            if hint.startswith("start"):
+                rank = 0
+            elif hint.startswith("play"):
+                rank = 1
+            elif hint.startswith("end"):
+                rank = 3
+            else:
+                rank = 2
+            return (rank, p)
+
+        screenshot_paths = sorted(screenshot_paths, key=_board_priority)
+
         # Process each screenshot
         all_detections = []
         board_detection = None
@@ -590,6 +745,8 @@ class OfflineFitter:
         # and right-aligned ratings on 1080p viewports.
         if self.site == "lichess":
             self._refine_lichess_panel_regions(detections, coordinates, clock_x)
+        elif self.site == "chess_com":
+            self._refine_chess_com_resign_button(detections, coordinates, board_detection)
 
         # Estimate missing states to fill gaps
         estimated_clocks = self.calculator.estimate_missing_clock_states(combined_clocks)
@@ -640,6 +797,68 @@ class OfflineFitter:
         }
 
         return config
+
+    def _refine_chess_com_resign_button(
+        self,
+        detections: List[Dict],
+        coordinates: Dict,
+        board_detection: Dict,
+    ) -> None:
+        """Locate chess.com's bottom-right Resign/Abort button via OCR across play frames."""
+        try:
+            import pytesseract
+        except ImportError:
+            return
+
+        bx = int(board_detection['x'])
+        by = int(board_detection['y'])
+        bsize = int(board_detection['size'])
+        boxes = []
+        for det in detections:
+            if (det.get('state_hint') or '') != 'play':
+                continue
+            img = det.get('image')
+            if img is None:
+                continue
+            x0 = max(0, bx + bsize)
+            x1 = min(img.shape[1], bx + bsize + int(bsize * 0.6))
+            y0 = max(0, by + int(bsize * 0.92))
+            y1 = min(img.shape[0], by + int(bsize * 1.15))
+            strip = img[y0:y1, x0:x1]
+            if strip.size == 0:
+                continue
+            try:
+                gray = cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY)
+                if float(np.mean(gray)) < 127.0:
+                    gray = 255 - gray
+                data = pytesseract.image_to_data(
+                    gray, config="--psm 6", output_type=pytesseract.Output.DICT)
+            except Exception:
+                continue
+            for i, raw in enumerate(data.get('text', [])):
+                tok = raw.strip().lower()
+                if tok in ('resign', 'abort'):
+                    rx = x0 + int(data['left'][i])
+                    ry = y0 + int(data['top'][i])
+                    rw = int(data['width'][i])
+                    rh = int(data['height'][i])
+                    boxes.append((rx, ry, rw, rh))
+        if boxes:
+            # Pad left slightly to include the flag icon beside the text label
+            rx = int(np.median([b[0] for b in boxes])) - 20
+            ry = int(np.median([b[1] for b in boxes])) - 10
+            rw = int(np.median([b[2] for b in boxes])) + 26
+            rh = int(np.median([b[3] for b in boxes])) + 20
+            coordinates['resign_button'] = {
+                'x': max(0, rx),
+                'y': max(0, ry),
+                'width': rw,
+                'height': rh,
+            }
+            print(
+                f"✓ Refined chess.com resign_button from {len(boxes)} play frame(s): "
+                f"({rx}, {ry}, {rw}x{rh})"
+            )
 
     def _refine_lichess_panel_regions(
         self,
@@ -943,7 +1162,11 @@ class OfflineFitter:
                     except:
                         pass
             
-            if result_type and 'result_region' in config['coordinates']:
+            # On chess.com, result_region is a Lichess side-panel estimate, NOT
+            # the centre result modal, and ChessComSite detects endings by modal
+            # presence without needing result templates - skip extracting wrong
+            # side-panel crops into templates/<profile>/results/.
+            if self.site != "chess_com" and result_type and 'result_region' in config['coordinates']:
                 r = config['coordinates']['result_region']
                 res_img = image[r['y']:r['y']+r['height'], r['x']:r['x']+r['width']]
                 if res_img.size > 0:
@@ -962,7 +1185,8 @@ class OfflineFitter:
             
             current_scheme = extract_colour_scheme(
                 board_img, step=step, fen=fen, bottom=bottom, 
-                highlighted_squares=highlighted_squares
+                highlighted_squares=highlighted_squares,
+                site=self.site,
             )
             if current_scheme:
                 colour_schemes.append(current_scheme)
@@ -1326,12 +1550,23 @@ def fit_from_screenshots(
     )
     
     if config and extract_all:
-        # Re-process to get detections for template extraction
-        # This is a bit redundant but keeps the API clean
+        # Re-process to get detections for template extraction, reusing the
+        # board geometry already locked by fitter.fit_from_screenshots() so
+        # alphabetically-early end* frames (with modals/ads) cannot re-lock a
+        # distorted board size during template/colour extraction.
         screenshot_paths = fitter._find_screenshots()
         
         detections = []
-        board_detection = None
+        locked_board = config.get('coordinates', {}).get('board')
+        if locked_board:
+            board_detection = {
+                'x': locked_board['x'],
+                'y': locked_board['y'],
+                'size': locked_board['width'],
+                'confidence': config.get('calibration_info', {}).get('board_confidence', 0),
+            }
+        else:
+            board_detection = None
         
         for path in screenshot_paths:
             image = load_image(path)

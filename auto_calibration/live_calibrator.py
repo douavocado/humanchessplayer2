@@ -343,11 +343,96 @@ def ocr_result_panel(
     return parse_result_text(txt)
 
 
-def digits_in_time(seconds: int) -> set[str]:
-    """Return the set of 4-digit MM:SS digit characters shown for ``seconds``."""
+# chess.com centre result-modal geometry and dark-pixel test, matching
+# sites/chess_com.py so the calibrator recognises chess.com endings (and avoids
+# saving modal-obscured boards as start1/play frames).
+CHESS_COM_MODAL_HALF_W = 0.107
+CHESS_COM_MODAL_HALF_H = 0.15
+CHESS_COM_MODAL_DARK_MAX_CH = 70
+CHESS_COM_MODAL_DARK_FRACTION = 0.20
+
+
+def parse_chess_com_modal_text(raw_text: str, bottom_side: str | None = None) -> str | None:
+    """Parse OCR'd text from the chess.com centre result modal into a result label."""
+    if not raw_text:
+        return None
+    t = raw_text.lower()
+    if "aborted" in t:
+        return "aborted"
+    if "draw" in t or "stalemate" in t or "repetition" in t or "agreement" in t:
+        return "draw"
+    if "white won" in t:
+        return "white_win"
+    if "black won" in t:
+        return "black_win"
+    if "you won" in t:
+        if bottom_side == "w":
+            return "white_win"
+        if bottom_side == "b":
+            return "black_win"
+    return None
+
+
+def detect_chess_com_modal(
+    frame: np.ndarray,
+    board: dict[str, int],
+    bottom_side: str | None = None,
+) -> tuple[bool, str | None]:
+    """Detect whether chess.com's dark game-over modal is covering the board centre.
+
+    Returns ``(modal_visible, result_label)``. When no modal is present,
+    returns ``(False, None)`` without running OCR.
+    """
+    bx, by, bsize = board["x"], board["y"], board["size"]
+    cx = bx + bsize // 2
+    cy = by + bsize // 2
+    half_w = int(bsize * CHESS_COM_MODAL_HALF_W)
+    half_h = int(bsize * CHESS_COM_MODAL_HALF_H)
+    x0 = max(0, cx - half_w)
+    x1 = min(frame.shape[1], cx + half_w)
+    y0 = max(0, cy - half_h)
+    y1 = min(frame.shape[0], cy + half_h)
+    if x1 <= x0 or y1 <= y0:
+        return False, None
+
+    band = frame[y0:y1, x0:x1]
+    dark_frac = float((band.max(axis=2) < CHESS_COM_MODAL_DARK_MAX_CH).mean())
+    if dark_frac < CHESS_COM_MODAL_DARK_FRACTION:
+        return False, None
+
+    # Modal is visible — OCR its upper half (using a slightly wider crop than
+    # the conservative dark-fraction band so titles like "White Won" / "Game
+    # Aborted" are never clipped at the edges).
+    ocr_half_w = int(bsize * 0.16)
+    ox0 = max(0, cx - ocr_half_w)
+    ox1 = min(frame.shape[1], cx + ocr_half_w)
+    oy1 = max(y0 + 1, cy)
+    title_band = frame[y0:oy1, ox0:ox1]
+    gray = cv2.cvtColor(title_band, cv2.COLOR_BGR2GRAY)
+    up = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
+    _, thresh = cv2.threshold(up, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if float(np.mean(thresh)) < 127.0:
+        thresh = 255 - thresh
+    try:
+        txt = pytesseract.image_to_string(thresh, config="--psm 6")
+    except (pytesseract.TesseractError, OSError, RuntimeError):
+        return True, None
+    return True, parse_chess_com_modal_text(txt, bottom_side=bottom_side)
+
+
+def digits_in_time(seconds: int, leading_zero_minutes: bool = True) -> set[str]:
+    """Return the set of digit characters shown for ``seconds``.
+
+    When ``leading_zero_minutes`` is False (chess.com renders ``1:45`` rather
+    than ``01:45``), the tens-of-minutes zero is only included when minutes
+    >= 10 so ``0`` is not falsely marked as captured from e.g. ``1:45``.
+    """
     mins = seconds // 60
     secs = seconds % 60
-    return {str(mins // 10), str(mins % 10), str(secs // 10), str(secs % 10)}
+    digits = {str(mins % 10), str(secs // 10), str(secs % 10)}
+    if leading_zero_minutes or mins >= 10:
+        digits.add(str(mins // 10))
+    return digits
 
 
 def write_sidecar(
@@ -391,10 +476,11 @@ class CaptureCoverage:
     has_highlight_light: bool = False
     has_highlight_dark: bool = False
 
-    def load_existing(self, output_dir: Path) -> None:
+    def load_existing(self, output_dir: Path, site: str = DEFAULT_SITE) -> None:
         """Scan an existing screenshot folder so sessions can be resumed."""
         if not output_dir.exists():
             return
+        leading_zero = site != "chess_com"
         for png in sorted(output_dir.glob("*.png")):
             stem = png.stem.lower()
             for state in ("start1", "start2", "play", "end1", "end2"):
@@ -413,7 +499,7 @@ class CaptureCoverage:
                     try:
                         secs = int(low.split(":", 1)[1].strip())
                         if "play" in stem:
-                            for d in digits_in_time(secs):
+                            for d in digits_in_time(secs, leading_zero_minutes=leading_zero):
                                 self.digit_counts[d] = self.digit_counts.get(d, 0) + 1
                     except ValueError:
                         pass
@@ -438,21 +524,28 @@ class CaptureCoverage:
     def missing_results(self) -> list[str]:
         return [r for r in ALL_RESULTS if r not in self.results]
 
-    def status_line(self) -> str:
+    def status_line(self, site: str = DEFAULT_SITE) -> str:
+        if site == "chess_com":
+            state_keys = ("start1", "play", "end1")
+        else:
+            state_keys = ("start1", "start2", "play", "end1")
         states_str = ", ".join(
-            f"{s}:{self.states.get(s, 0)}" for s in ("start1", "start2", "play", "end1")
+            f"{s}:{self.states.get(s, 0)}" for s in state_keys
         )
         digits_str = "".join(d if self.digit_counts.get(d, 0) > 0 else "." for d in ALL_DIGITS)
-        res_str = ",".join(sorted(self.results)) if self.results else "none"
         hl_str = (
             ("L" if self.has_highlight_light else ".")
             + ("D" if self.has_highlight_dark else ".")
         )
         fen_str = "OK" if self.has_start_fen else "MISSING"
-        return (
+        base = (
             f"states=[{states_str}] | pieces(start_fen)={fen_str} | "
-            f"digits=[{digits_str}] | hl=[{hl_str}] | results=[{res_str}]"
+            f"digits=[{digits_str}] | hl=[{hl_str}]"
         )
+        if site == "chess_com":
+            return base
+        res_str = ",".join(sorted(self.results)) if self.results else "none"
+        return f"{base} | results=[{res_str}]"
 
 
 def build_missing_report(
@@ -484,22 +577,31 @@ def build_missing_report(
             "Missing `start1` state (game start before move 1) — let the watcher see the initial "
             "board for ~1s before playing move 1."
         )
-    if "end1" not in detected_states:
-        critical.append(
-            "Missing `end1` state (game over screen) — finish a game (mate/resign/flag) and pause "
-            "~2s on the game-over screen before starting a new game."
-        )
+    if site == "chess_com":
+        # On chess.com clocks never move between game states and game end is
+        # detected from the dark centre modal without end-state clock coords.
+        if "end1" not in detected_states:
+            optional.append(
+                "No `end1` game-over modal screenshot captured (optional on chess.com — "
+                "game end is detected from the centre modal without end-state clock coords)."
+            )
+    else:
+        if "end1" not in detected_states:
+            critical.append(
+                "Missing `end1` state (game over screen) — finish a game (mate/resign/flag) and pause "
+                "~2s on the game-over screen before starting a new game."
+            )
 
-    if "start2" not in detected_states:
-        optional.append(
-            "`start2` clock state was estimated rather than directly observed "
-            "(optional; captured right after move 1 before move 2)."
-        )
-    if "end2" not in detected_states:
-        optional.append(
-            "`end2` clock state was estimated rather than directly observed "
-            "(optional; Lichess alternate game-end layout)."
-        )
+        if "start2" not in detected_states:
+            optional.append(
+                "`start2` clock state was estimated rather than directly observed "
+                "(optional; captured right after move 1 before move 2)."
+            )
+        if "end2" not in detected_states:
+            optional.append(
+                "`end2` clock state was estimated rather than directly observed "
+                "(optional; Lichess alternate game-end layout)."
+            )
 
     if not config.get("digit_positions"):
         critical.append(
@@ -708,7 +810,7 @@ class LiveCalibrator:
         self.board_detector = BoardDetector()
         self.clock_detector = ClockDetector()
         self.coverage = CaptureCoverage()
-        self.coverage.load_existing(self.output_dir)
+        self.coverage.load_existing(self.output_dir, site=self.site)
 
         self._stop_requested = False
         self._board: dict | None = None
@@ -781,9 +883,10 @@ class LiveCalibrator:
         if fen:
             self.coverage.has_start_fen = True
         if state == "play":
+            leading_zero = self.site != "chess_com"
             for t_val in (top_time, bottom_time):
                 if t_val is not None:
-                    for d in digits_in_time(t_val):
+                    for d in digits_in_time(t_val, leading_zero_minutes=leading_zero):
                         self.coverage.digit_counts[d] = self.coverage.digit_counts.get(d, 0) + 1
         if result in ALL_RESULTS:
             self.coverage.results.add(result)
@@ -795,7 +898,7 @@ class LiveCalibrator:
         return img_path
 
     def _print_status(self, force: bool = False) -> None:
-        line = self.coverage.status_line()
+        line = self.coverage.status_line(site=self.site)
         if force or line != self._last_status_printed:
             print(f"  Status: {line}")
             self._last_status_printed = line
@@ -877,6 +980,33 @@ class LiveCalibrator:
             self._same_clock_since = now
         self._prev_times = cur_times
 
+        # 1b. chess.com centre result modal check — MUST run before start1/play
+        # so a modal covering the board centre (including an aborted starting
+        # board) is never saved as a start1 or play frame.
+        if self.site == "chess_com":
+            modal_visible, modal_result = detect_chess_com_modal(
+                frame_bgr, board, bottom_side=self._current_side
+            )
+            if modal_visible:
+                bucket = f"end1_{modal_result}" if modal_result else "end1"
+                need_result = (
+                    modal_result in ALL_RESULTS
+                    and modal_result not in self.coverage.results
+                )
+                need_end_state = self.coverage.states.get("end1", 0) < 2
+                if (need_result or need_end_state) and self._can_save(bucket, 6.0, now):
+                    self._save_capture(
+                        state="end1",
+                        frame=frame_bgr,
+                        now=now,
+                        top_time=top_time,
+                        bottom_time=bot_time,
+                        side=self._current_side,
+                        result=modal_result if modal_result in ALL_RESULTS else None,
+                        note=f"game-over modal ({modal_result or 'title unread'})",
+                    )
+                return
+
         # 2. Check for starting position (start1)
         start_side = detect_starting_position(board_img)
         if start_side is not None:
@@ -901,69 +1031,73 @@ class LiveCalibrator:
         if self._base_light is None or self._base_dark is None:
             self._base_light, self._base_dark = estimate_base_square_colours(board_img)
 
-        # 3. Check for 1-ply-from-start (start2) before clocks start ticking.
-        # Only tag as start2 when the clock actually shifted vertically from start1;
-        # otherwise (e.g. Black waiting to reply to 1. e4) it is still the start1 layout.
-        clock_shifted_from_start1 = (
-            self._start1_bottom_y is not None
-            and abs(bot_box["y"] - self._start1_bottom_y) >= 8
-        )
-        if (
-            not clock_ticked
-            and clock_shifted_from_start1
-            and detect_one_ply_from_start(board_img)
-            and top_time == bot_time
-            and self.coverage.states.get("start2", 0) < 2
-            and self._can_save("start2", 4.0, now)
-        ):
-            mv, hl_l, hl_d = detect_highlighted_move(
-                board_img, self._base_light, self._base_dark, bottom=self._current_side
+        # 3 & 4 (Lichess-only): start2 shifted-clock state and side-panel /
+        # shifted-clock game-end detection. On chess.com clocks never shift and
+        # game-over modals were already handled in step 1b above.
+        if self.site != "chess_com":
+            # 3. Check for 1-ply-from-start (start2) before clocks start ticking.
+            # Only tag as start2 when the clock actually shifted vertically from start1;
+            # otherwise (e.g. Black waiting to reply to 1. e4) it is still the start1 layout.
+            clock_shifted_from_start1 = (
+                self._start1_bottom_y is not None
+                and abs(bot_box["y"] - self._start1_bottom_y) >= 8
             )
-            if hl_l:
-                self.coverage.has_highlight_light = True
-            if hl_d:
-                self.coverage.has_highlight_dark = True
-            self._save_capture(
-                state="start2",
-                frame=frame_bgr,
-                now=now,
-                top_time=top_time,
-                bottom_time=bot_time,
-                side=self._current_side,
-                move=mv,
-                note="after move 1",
-            )
-            return
-
-        # 4. Check for game end (shifted clocks or detected result text while clocks frozen)
-        clocks_shifted_end = (
-            self._play_bottom_y is not None
-            and self._play_top_y is not None
-            and (
-                (bot_box["y"] - self._play_bottom_y) >= 20
-                or (self._play_top_y - top_box["y"]) >= 20
-            )
-        )
-        clocks_frozen = (now - self._same_clock_since) >= 2.5
-
-        if clocks_shifted_end or clocks_frozen:
-            result_label = ocr_result_panel(frame_bgr, top_box, bot_box, board)
-            if result_label is not None or clocks_shifted_end:
-                bucket = f"end1_{result_label}" if result_label else "end1"
-                need_result = result_label is not None and result_label not in self.coverage.results
-                need_end_state = self.coverage.states.get("end1", 0) < 2
-                if (need_result or need_end_state) and self._can_save(bucket, 6.0, now):
-                    self._save_capture(
-                        state="end1",
-                        frame=frame_bgr,
-                        now=now,
-                        top_time=top_time,
-                        bottom_time=bot_time,
-                        side=self._current_side,
-                        result=result_label,
-                        note=f"game end ({result_label or 'result text unread'})",
-                    )
+            if (
+                not clock_ticked
+                and clock_shifted_from_start1
+                and detect_one_ply_from_start(board_img)
+                and top_time == bot_time
+                and self.coverage.states.get("start2", 0) < 2
+                and self._can_save("start2", 4.0, now)
+            ):
+                mv, hl_l, hl_d = detect_highlighted_move(
+                    board_img, self._base_light, self._base_dark, bottom=self._current_side
+                )
+                if hl_l:
+                    self.coverage.has_highlight_light = True
+                if hl_d:
+                    self.coverage.has_highlight_dark = True
+                self._save_capture(
+                    state="start2",
+                    frame=frame_bgr,
+                    now=now,
+                    top_time=top_time,
+                    bottom_time=bot_time,
+                    side=self._current_side,
+                    move=mv,
+                    note="after move 1",
+                )
                 return
+
+            # 4. Check for game end (shifted clocks or detected result text while clocks frozen)
+            clocks_shifted_end = (
+                self._play_bottom_y is not None
+                and self._play_top_y is not None
+                and (
+                    (bot_box["y"] - self._play_bottom_y) >= 20
+                    or (self._play_top_y - top_box["y"]) >= 20
+                )
+            )
+            clocks_frozen = (now - self._same_clock_since) >= 2.5
+
+            if clocks_shifted_end or clocks_frozen:
+                result_label = ocr_result_panel(frame_bgr, top_box, bot_box, board)
+                if result_label is not None or clocks_shifted_end:
+                    bucket = f"end1_{result_label}" if result_label else "end1"
+                    need_result = result_label is not None and result_label not in self.coverage.results
+                    need_end_state = self.coverage.states.get("end1", 0) < 2
+                    if (need_result or need_end_state) and self._can_save(bucket, 6.0, now):
+                        self._save_capture(
+                            state="end1",
+                            frame=frame_bgr,
+                            now=now,
+                            top_time=top_time,
+                            bottom_time=bot_time,
+                            side=self._current_side,
+                            result=result_label,
+                            note=f"game end ({result_label or 'result text unread'})",
+                        )
+                    return
 
         # 5. Active play state: record play clock Y and capture useful digits / highlights
         if clock_ticked or (
@@ -983,15 +1117,17 @@ class LiveCalibrator:
                 board_img, self._base_light, self._base_dark, bottom=self._current_side
             )
 
-            # Decide if this play frame adds new coverage (only collect digit
-            # templates from >=10s so non-always-tenths layouts stay consistent)
-            digit_top = top_time if top_time >= 10 else None
-            digit_bot = bot_time if bot_time >= 10 else None
+            # Decide if this play frame adds new coverage (skip tenths-of-a-second
+            # clocks: <10s on Lichess, <20s on chess.com)
+            min_digit_time = 20 if self.site == "chess_com" else 10
+            leading_zero = self.site != "chess_com"
+            digit_top = top_time if top_time >= min_digit_time else None
+            digit_bot = bot_time if bot_time >= min_digit_time else None
             frame_digits: set[str] = set()
             if digit_top is not None:
-                frame_digits |= digits_in_time(digit_top)
+                frame_digits |= digits_in_time(digit_top, leading_zero_minutes=leading_zero)
             if digit_bot is not None:
-                frame_digits |= digits_in_time(digit_bot)
+                frame_digits |= digits_in_time(digit_bot, leading_zero_minutes=leading_zero)
 
             adds_new_digit = any(self.coverage.digit_counts.get(d, 0) == 0 for d in frame_digits)
             adds_sparse_digit = any(self.coverage.digit_counts.get(d, 0) < 3 for d in frame_digits)
@@ -1150,7 +1286,7 @@ class LiveCalibrator:
         print("\n" + "=" * 70)
         print(f"CALIBRATION COVERAGE AUDIT — profile '{self.profile}'")
         print("=" * 70)
-        print(f"Captured summary: {self.coverage.status_line()}")
+        print(f"Captured summary: {self.coverage.status_line(site=self.site)}")
 
         if not critical and not optional:
             print("\nALL GOOD! Every state, piece, digit, highlight, and result was captured.")

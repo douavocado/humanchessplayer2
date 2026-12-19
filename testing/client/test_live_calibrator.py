@@ -4,26 +4,30 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import cv2
 import numpy as np
 
+from auto_calibration.coordinate_calculator import CoordinateCalculator
 from auto_calibration.live_calibrator import (
     START_FEN,
     CaptureCoverage,
     LiveCalibrator,
     PlaythroughRecorder,
     build_missing_report,
+    detect_chess_com_modal,
     detect_highlighted_move,
     detect_one_ply_from_start,
     detect_starting_position,
     digits_in_time,
     estimate_base_square_colours,
     iter_recorded_frames,
+    parse_chess_com_modal_text,
     parse_clock_text,
     parse_result_text,
     resolve_replay_videos,
     write_sidecar,
 )
-from auto_calibration.offline_fitter import OfflineFitter
+from auto_calibration.offline_fitter import OfflineFitter, detect_digit_positions
 
 
 def _make_synthetic_board(
@@ -184,6 +188,119 @@ class TestLiveCalibratorHelpers(unittest.TestCase):
     def test_digits_in_time(self):
         self.assertEqual(digits_in_time(60), {"0", "1"})
         self.assertEqual(digits_in_time(12 * 60 + 39), {"1", "2", "3", "9"})
+        # chess.com omits leading zero on minutes < 10 ("1:45" shows 1, 4, 5 only)
+        self.assertEqual(digits_in_time(105, leading_zero_minutes=False), {"1", "4", "5"})
+        self.assertEqual(digits_in_time(59, leading_zero_minutes=False), {"0", "5", "9"})
+        self.assertEqual(digits_in_time(600, leading_zero_minutes=False), {"0", "1"})
+
+    def test_chess_com_modal_detection_and_text_parsing(self):
+        self.assertEqual(parse_chess_com_modal_text("White Won\nby checkmate"), "white_win")
+        self.assertEqual(parse_chess_com_modal_text("Black Won\non time"), "black_win")
+        self.assertEqual(parse_chess_com_modal_text("You Won!", bottom_side="w"), "white_win")
+        self.assertEqual(parse_chess_com_modal_text("You Won!", bottom_side="b"), "black_win")
+        self.assertIsNone(parse_chess_com_modal_text("You Won!", bottom_side=None))
+        self.assertEqual(parse_chess_com_modal_text("Draw\nby repetition"), "draw")
+        self.assertEqual(parse_chess_com_modal_text("Game Aborted"), "aborted")
+        self.assertIsNone(parse_chess_com_modal_text("1. e4 e5"))
+
+        # Normal bright board has no dark centre modal
+        board_img = _make_synthetic_board(step=80)
+        board_box = {"x": 0, "y": 0, "size": 640}
+        self.assertEqual(detect_chess_com_modal(board_img, board_box), (False, None))
+
+        # Dark modal painted over board centre with white title text
+        modal_frame = board_img.copy()
+        modal_frame[200:440, 210:430] = (34, 36, 38)
+        cv2.putText(
+            modal_frame,
+            "White Won",
+            (250, 280),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.75,
+            (245, 245, 245),
+            2,
+            cv2.LINE_AA,
+        )
+        visible, label = detect_chess_com_modal(modal_frame, board_box)
+        self.assertTrue(visible)
+        self.assertEqual(label, "white_win")
+
+    def test_build_missing_report_chess_com_skips_lichess_clock_states(self):
+        cov = CaptureCoverage()
+        cov.states = {"play": 3, "start1": 1}
+        cov.has_start_fen = True
+        cov.has_highlight_light = True
+        cov.has_highlight_dark = True
+        cov.digit_counts = {str(d): 2 for d in range(10)}
+        fake_config = {
+            "calibration_info": {"clock_states_detected": ["play", "start1"]},
+            "coordinates": {"board": {"x": 0, "y": 0, "width": 800, "height": 800}},
+            "digit_positions": {"d2_start": 0.2, "d2_end": 0.35},
+        }
+        critical, optional = build_missing_report(
+            cov, fake_config, "nonexistent_profile_xyz", "chess_com"
+        )
+        joined_crit = "\n".join(critical)
+        joined_opt = "\n".join(optional)
+        self.assertNotIn("end1", joined_crit)
+        self.assertNotIn("start2", joined_crit)
+        self.assertNotIn("start2", joined_opt)
+        self.assertNotIn("end2", joined_opt)
+        self.assertIn("end1", joined_opt)
+        self.assertNotIn("start2", cov.status_line(site="chess_com"))
+
+    def test_chess_com_clock_estimation_uses_zero_offset(self):
+        calc = CoordinateCalculator(
+            board_detection={"x": 400, "y": 100, "size": 800},
+            site="chess_com",
+        )
+        detected = {
+            "bottom_clock": {"play": {"x": 1050, "y": 910, "width": 140, "height": 40}},
+            "top_clock": {"play": {"x": 1050, "y": 50, "width": 140, "height": 40}},
+        }
+        estimated = calc.estimate_missing_clock_states(detected)
+        for state, box in estimated["bottom_clock"].items():
+            with self.subTest(clock="bottom", state=state):
+                self.assertEqual(box["y"], 910)
+        for state, box in estimated["top_clock"].items():
+            with self.subTest(clock="top", state=state):
+                self.assertEqual(box["y"], 50)
+
+    def test_detect_digit_positions_handles_chess_com_dark_and_three_digit_clocks(self):
+        def make_clock(text, bg, fg, add_icon=False):
+            img = np.full((44, 160, 3), bg, dtype=np.uint8)
+            if add_icon:
+                cv2.circle(img, (18, 22), 9, fg, 2)
+            cv2.putText(
+                img,
+                text,
+                (45 if add_icon else 30, 34),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1.0,
+                fg,
+                2,
+                cv2.LINE_AA,
+            )
+            return img
+
+        # Dark theme 3-digit ("0:59") -> d2..d4 only
+        pos_dark_3 = detect_digit_positions(make_clock("0:59", (40, 38, 36), (210, 210, 210)))
+        self.assertIsNotNone(pos_dark_3)
+        self.assertNotIn("d1_start", pos_dark_3)
+        self.assertTrue({"d2_start", "d3_start", "d4_start"}.issubset(pos_dark_3))
+
+        # Dark theme 4-digit ("10:00") -> d1..d4
+        pos_dark_4 = detect_digit_positions(make_clock("10:00", (40, 38, 36), (210, 210, 210)))
+        self.assertIsNotNone(pos_dark_4)
+        self.assertTrue({"d1_start", "d2_start", "d3_start", "d4_start"}.issubset(pos_dark_4))
+
+        # Active clock with leading stopwatch icon + 3 digits -> excludes icon (d2..d4 only)
+        pos_icon = detect_digit_positions(
+            make_clock("0:59", (245, 245, 245), (35, 35, 35), add_icon=True)
+        )
+        self.assertIsNotNone(pos_icon)
+        self.assertNotIn("d1_start", pos_icon)
+        self.assertTrue({"d2_start", "d3_start", "d4_start"}.issubset(pos_icon))
 
     def test_lossless_record_and_replay_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:
