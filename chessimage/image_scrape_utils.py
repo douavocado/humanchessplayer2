@@ -1822,7 +1822,9 @@ def read_rating_once(gray):
         frames in capture_rating_agreed off the clock at game start.
     """
     for binary in _rating_binarisations(gray):
-        return _ocr_rating(binary)
+        val = _ocr_rating(binary)
+        if val is not None:
+            return val
     return None
 
 

@@ -18,6 +18,7 @@ import numpy as np
 
 from common.custom_cursor import CustomCursor
 from common.platform_compat import is_capslock_on, play_sound
+from common.game_history import record_completed_game
 
 from engine import Engine
 from common.constants import QUICKNESS, MOUSE_QUICKNESS, DIFFICULTY, RESOLUTION_SCALE
@@ -70,7 +71,12 @@ def _site_actions():
         global LOG
         LOG += message
 
-    return SiteActions(click=click_mouse, sleep=time.sleep, log=_log)
+    return SiteActions(
+        click=click_mouse,
+        sleep=time.sleep,
+        log=_log,
+        navigate_url=navigate_browser_url,
+    )
 
 # Button detection and the calibrated resign position are now consulted by
 # the active site (sites/), which also owns the fallbacks for when either is
@@ -198,7 +204,12 @@ GAME_INFO = {"playing_side": None,
                   # Wall-clock time the game was set up, used to sanity-check
                   # clock readings against how long the game has actually been
                   # running (see _detect_berserk).
-                  "game_start_wall": None} # these statistics don't change within a game
+                  "game_start_wall": None,
+                  "caps_lock_used": False,
+                  "bot_moves": 0,
+                  "resigned_by_bot": False} # these statistics don't change within a game
+
+LAST_GAME_END_SIGNAL = None
 
 CASTLING_RIGHTS_FEN = "KQkq"
 
@@ -415,7 +426,20 @@ def click_mouse(x, y, tolerance=0, clicks=1, duration=0.5):
     new_y = y + tolerance * (np.random.random() - 0.5)
     
     CURSOR.move_to([new_x, new_y], duration=duration, steady=True)
-    pyautogui.click(button="left", clicks=clicks)
+    if clicks > 0:
+        pyautogui.click(button="left", clicks=clicks)
+
+
+def navigate_browser_url(url, address_bar_pos=(520, 56)):
+    """Focus the browser address bar with a humanised click, type `url`, and press Enter."""
+    ax, ay = address_bar_pos
+    click_mouse(ax, ay, tolerance=16, clicks=1, duration=np.random.uniform(0.25, 0.5))
+    time.sleep(0.15)
+    pyautogui.hotkey("ctrl", "l")
+    time.sleep(0.15)
+    pyautogui.write(str(url), interval=float(np.random.uniform(0.018, 0.035)))
+    time.sleep(0.12)
+    pyautogui.press("enter")
 
 
 def scrape_move_change(side):
@@ -490,13 +514,17 @@ def await_new_game(timeout=60, expected_time=None):
 
 def set_game(starting_time):
     ''' Once client has found game, sets up game parameters. '''
-    global HOVER_SQUARE, GAME_INFO, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT
+    global HOVER_SQUARE, GAME_INFO, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL
     # POSITION_HISTORY is mutated in place (cleared, not rebound), so no global needed for it
 
     # resetting hover square
     HOVER_SQUARE = None
     AWAITING_FRESH_SCAN = False
     PREMOVE_RENDER_PLACEMENT = None
+    LAST_GAME_END_SIGNAL = None
+    GAME_INFO["caps_lock_used"] = False
+    GAME_INFO["bot_moves"] = 0
+    GAME_INFO["resigned_by_bot"] = False
     # getting game information, including the side the player is playing and the initial time
     board_img = capture_board()
 
@@ -1174,11 +1202,12 @@ def check_game_end(arena=False):
     site found into the log line and debug screenshot the client has always
     written.
     """
-    global LOG
+    global LOG, LAST_GAME_END_SIGNAL
 
     signal = SITE.detect_game_end(fens=DYNAMIC_INFO["fens"], arena=arena)
     if signal is None:
         return False
+    LAST_GAME_END_SIGNAL = signal
 
     last_fen = DYNAMIC_INFO["fens"][-1] if DYNAMIC_INFO["fens"] else None
 
@@ -1219,6 +1248,7 @@ def await_move(arena=False):
             return  False# False
         # Check if manual mode is on
         if is_capslock_on():
+            GAME_INFO["caps_lock_used"] = True
             continue
         # Next try full body scan
         update_dynamic_info_from_fullimage()
@@ -1244,6 +1274,7 @@ def await_move(arena=False):
                 bottom = "b"
             # Check if manual mode is on
             if is_capslock_on():
+                GAME_INFO["caps_lock_used"] = True
                 break
             move_change = scrape_move_change(bottom)
             # if there has been a move change detected,
@@ -1630,6 +1661,46 @@ def back_to_lobby():
     write_log()
     return result
 
+def join_tournament(tournament_name=None, tournament_url=None):
+    """Click the JOIN button on a Lichess Arena tournament page (navigating via browser if needed)."""
+    global LOG
+    if is_capslock_on():
+        LOG += "Tried to join tournament but failed as caps lock is on. \n "
+        write_log()
+        return False
+    if not hasattr(SITE, "join_tournament"):
+        LOG += "Site {} does not support join_tournament. \n".format(SITE.name)
+        write_log()
+        return False
+    result = SITE.join_tournament(
+        _site_actions(),
+        tournament_name=tournament_name,
+        tournament_url=tournament_url,
+    )
+    write_log()
+    return result
+
+def withdraw_tournament():
+    """Click PAUSE / WITHDRAW on a Lichess Arena tournament page."""
+    global LOG
+    if is_capslock_on():
+        LOG += "Tried to withdraw from tournament but failed as caps lock is on. \n "
+        write_log()
+        return False
+    if not hasattr(SITE, "withdraw_tournament"):
+        LOG += "Site {} does not support withdraw_tournament. \n".format(SITE.name)
+        write_log()
+        return False
+    result = SITE.withdraw_tournament(_site_actions())
+    write_log()
+    return result
+
+def is_tournament_finished():
+    """Return True if the visible tournament page shows the arena is finished."""
+    if not hasattr(SITE, "is_tournament_finished"):
+        return False
+    return bool(SITE.is_tournament_finished())
+
 def resign():
     global LOG
     # can only execute if no human interference.
@@ -1760,6 +1831,55 @@ def ponder_position():
             write_log()
         
 
+def _persist_game_history(arena=False):
+    """Write a local JSONL history entry for the just-finished game."""
+    try:
+        from common.logging import get_logger
+        logger = get_logger()
+        session_dir = str(getattr(logger, "session_dir", "") or "")
+    except Exception:
+        session_dir = ""
+
+    init_t = GAME_INFO.get("self_initial_time")
+    tc_str = f"{int(init_t)}s" if init_t is not None else ""
+    final_fen = DYNAMIC_INFO["fens"][-1] if DYNAMIC_INFO.get("fens") else ""
+    signal = LAST_GAME_END_SIGNAL
+
+    # If Lichess ended via clock_fallback (which carries no winner), wait
+    # briefly for the result template / notation message to finish rendering
+    # and re-probe once so we can record win/loss/draw immediately.
+    if (
+        signal is not None
+        and getattr(signal, "method", "") == "clock_fallback"
+        and not GAME_INFO.get("resigned_by_bot", False)
+    ):
+        try:
+            time.sleep(0.4)
+            retry_signal = SITE.detect_game_end(fens=DYNAMIC_INFO.get("fens", []), arena=arena)
+            if retry_signal is not None and getattr(retry_signal, "method", "") != "clock_fallback":
+                signal = retry_signal
+        except Exception:
+            pass
+
+    try:
+        record_completed_game(
+            site=getattr(SITE, "name", "lichess"),
+            playing_side=GAME_INFO.get("playing_side"),
+            started_at=GAME_INFO.get("game_start_wall"),
+            time_control=tc_str,
+            self_rating=GAME_INFO.get("self_rating"),
+            opp_rating=GAME_INFO.get("opp_rating"),
+            signal=signal,
+            final_fen=final_fen,
+            bot_moves=GAME_INFO.get("bot_moves", 0),
+            caps_lock_used=GAME_INFO.get("caps_lock_used", False),
+            resigned_by_bot=GAME_INFO.get("resigned_by_bot", False),
+            session_dir=session_dir,
+        )
+    except Exception:
+        pass
+
+
 def run_game(arena=False):
     """ The main lopp for the client while playing the game. """
     global DYNAMIC_INFO, PONDER_DIC, GAME_INFO, ENGINE, LOG
@@ -1775,18 +1895,12 @@ def run_game(arena=False):
         if result == False:
             # Then game has ended
             write_log()
-            
-            # ponder_proc.kill()
-            # #own_hover_proc.kill()
-            # ponder_proc.join()
-            # #own_hover_proc.join()
-            # print("Ponder process alive:", ponder_proc.is_alive())
-            #print("Hover process alive:", own_hover_proc.is_alive())
-            
+            _persist_game_history(arena=arena)
             return
         
         # check if manual mode on
         if is_capslock_on():
+            GAME_INFO["caps_lock_used"] = True
             continue
         
         # start timing
@@ -2005,6 +2119,7 @@ def run_game(arena=False):
                 time.sleep(resign_pause())
                 successful = resign()
                 if successful == True:
+                    GAME_INFO["resigned_by_bot"] = True
                     # The caller seeks a new game right after this returns.
                     # Right after the resign click, the game-over overlay
                     # hasn't rendered yet but the in-game clock is still
@@ -2015,6 +2130,7 @@ def run_game(arena=False):
                     wait_start = time.time()
                     while time.time() - wait_start < 5 and not SITE.game_over_screen_visible():
                         time.sleep(0.2)
+                    _persist_game_history(arena=arena)
                     return
                 else:
                     # was not able to resign, keep playing I guess
@@ -2022,6 +2138,7 @@ def run_game(arena=False):
 
         # check if manual mode on
         if is_capslock_on():
+            GAME_INFO["caps_lock_used"] = True
             continue
         
         output_dic = ENGINE.make_move()
@@ -2050,12 +2167,28 @@ def run_game(arena=False):
         successful = make_move(move_made_uci, premove=premove)
         if successful == True:
             # We made clicks for the move successfully
+            GAME_INFO["bot_moves"] = GAME_INFO.get("bot_moves", 0) + 1
             LOG += "Made moves and/or premoves successfully. \n"
             time.sleep(0.1)
         else:
             LOG += "Didn't make move successfully, trying one more time. \n"
             time.sleep(0.1)
             successful = make_move(move_made_uci, premove=premove)
+            if successful == True:
+                GAME_INFO["bot_moves"] = GAME_INFO.get("bot_moves", 0) + 1
+
+        # If rating OCR missed at game start (e.g. Lichess layout still shifting
+        # from start1 -> play on move 1), retry once after move 2 in play layout.
+        if GAME_INFO.get("bot_moves") == 2 and (
+            GAME_INFO.get("self_rating") is None or GAME_INFO.get("opp_rating") is None
+        ):
+            try:
+                if GAME_INFO.get("self_rating") is None:
+                    GAME_INFO["self_rating"] = capture_rating_agreed(side="own")
+                if GAME_INFO.get("opp_rating") is None:
+                    GAME_INFO["opp_rating"] = capture_rating_agreed(side="opp")
+            except Exception:
+                pass
         write_log()
             
             

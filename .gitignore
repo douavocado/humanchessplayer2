@@ -6,6 +6,7 @@ Error_files/**
 # New unified logs directory
 logs/sessions/**/*
 logs/latest
+logs/game_history.jsonl
 
 # Debug output
 debug_detection_output/**/*

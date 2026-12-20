@@ -241,17 +241,192 @@ class LichessSite(Site):
         actions.click(x, y, tolerance=10, clicks=2, duration=np.random.uniform(0.3, 0.7))
         return True
 
+    def _right_panel_bbox(self):
+        """Bounding box (x, y, w, h) covering the right-hand game/arena panel."""
+        return (int(START_X + 8 * STEP), max(0, int(START_Y)), int(6 * STEP), int(8.5 * STEP))
+
     def berserk(self, actions):
-        x, y = START_X + 10.5 * STEP, START_Y + 5.7 * STEP
+        pos = None
+        try:
+            from auto_calibration.button_detector import find_berserk_button
+            full_img = SCREEN_CAPTURE.capture()
+            if full_img is not None and full_img.size > 0:
+                pos = find_berserk_button(
+                    image=full_img[:, :, :3],
+                    search_region=self._right_panel_bbox(),
+                )
+        except Exception:
+            pos = None
+
+        if pos is not None:
+            x, y = pos
+            actions.log(f"Found Berserk button dynamically at ({x}, {y})\n")
+        else:
+            x, y = START_X + 10.2 * STEP, START_Y + 6.4 * STEP
+            actions.log(f"Berserk button not found dynamically, using fallback position: ({x:.0f}, {y:.0f})\n")
         actions.click(x, y, tolerance=10, clicks=1, duration=np.random.uniform(0.3, 0.7))
         return True
 
     def back_to_lobby(self, actions):
-        x, y = START_X + 10.5 * STEP, START_Y + 4.1 * STEP
+        pos = None
+        try:
+            from auto_calibration.button_detector import find_back_to_tournament_button
+            full_img = SCREEN_CAPTURE.capture()
+            if full_img is not None and full_img.size > 0:
+                pos = find_back_to_tournament_button(
+                    image=full_img[:, :, :3],
+                    search_region=self._right_panel_bbox(),
+                )
+        except Exception:
+            pos = None
+
+        if pos is not None:
+            x, y = pos
+            actions.log(f"Found BACK TO TOURNAMENT button dynamically at ({x}, {y})\n")
+        else:
+            x, y = START_X + 10.5 * STEP, START_Y + 4.1 * STEP
+            actions.log(f"BACK TO TOURNAMENT button not found dynamically, using fallback position: ({x:.0f}, {y:.0f})\n")
         actions.click(x, y, tolerance=10, clicks=1, duration=np.random.uniform(0.3, 0.7))
         return True
 
-    #: Lobby grid offsets, in board steps from the board origin, used when the
+    def join_tournament(self, actions, tournament_name=None, tournament_url=None):
+        """Locate and click JOIN on a Lichess Arena tournament page.
+
+        If JOIN is not already visible:
+        - When ``tournament_url`` is supplied and ``actions.navigate_url`` is
+          available, clicks the browser address bar, types the URL, and presses
+          Enter before scanning for JOIN.
+        - Otherwise, when ``tournament_name`` is supplied, navigates via
+          PLAY -> Arena tournaments -> tournament name -> JOIN.
+        """
+        from auto_calibration.button_detector import (
+            find_arena_tournaments_menu_item,
+            find_join_tournament_button,
+            find_play_button,
+            find_tournament_entry,
+        )
+
+        def _capture_bgr():
+            full = SCREEN_CAPTURE.capture()
+            if full is None or full.size == 0:
+                return None
+            return full[:, :, :3]
+
+        # 1. If already on the tournament page, click JOIN right away.
+        img = _capture_bgr()
+        if img is None:
+            return False
+        pos = find_join_tournament_button(image=img)
+        if pos is not None:
+            x, y = pos
+            actions.log(f"Found JOIN tournament button at ({x}, {y})\n")
+            actions.click(x, y, tolerance=8, clicks=1, duration=np.random.uniform(0.3, 0.7))
+            return True
+
+        clean_url = str(tournament_url or "").strip()
+        if clean_url and getattr(actions, "navigate_url", None) is not None:
+            actions.log(f"Navigating to tournament URL via address bar: {clean_url}\n")
+            actions.navigate_url(clean_url)
+            actions.sleep(2.5)
+            for _ in range(4):
+                t_img = _capture_bgr()
+                if t_img is not None:
+                    pos = find_join_tournament_button(image=t_img)
+                    if pos is not None:
+                        x, y = pos
+                        actions.log(f"Found JOIN tournament button at ({x}, {y})\n")
+                        actions.click(x, y, tolerance=8, clicks=1, duration=np.random.uniform(0.3, 0.7))
+                        return True
+                actions.sleep(1.0)
+            actions.log(f"Navigated to {clean_url}, but JOIN button was not found on screen.\n")
+            return False
+
+        clean_name = str(tournament_name or "").strip()
+        if not clean_name:
+            actions.log("JOIN tournament button not found on screen.\n")
+            return False
+
+        # 2. Check if we are already on the /tournament schedule page showing this arena.
+        entry_pos = find_tournament_entry(clean_name, image=img)
+        if entry_pos is None:
+            # Navigate manually: hover PLAY -> click "Arena tournaments"
+            play_pos = find_play_button(image=img)
+            if play_pos is None:
+                actions.log("Could not find PLAY navbar button to navigate to Arena tournaments.\n")
+                return False
+            px, py = play_pos
+            actions.log(f"Hovering PLAY at ({px}, {py}) to open Arena tournaments menu...\n")
+            actions.click(px, py, tolerance=4, clicks=0, duration=np.random.uniform(0.25, 0.5))
+            actions.sleep(0.6)
+
+            menu_img = _capture_bgr()
+            menu_pos = find_arena_tournaments_menu_item(image=menu_img) if menu_img is not None else None
+            if menu_pos is None:
+                actions.log("Could not find 'Arena tournaments' in PLAY dropdown.\n")
+                return False
+            mx, my = menu_pos
+            actions.log(f"Clicking 'Arena tournaments' at ({mx}, {my})...\n")
+            actions.click(mx, my, tolerance=6, clicks=1, duration=np.random.uniform(0.25, 0.5))
+            actions.sleep(2.0)
+
+            sched_img = _capture_bgr()
+            if sched_img is None:
+                return False
+            entry_pos = find_tournament_entry(clean_name, image=sched_img)
+            if entry_pos is None:
+                actions.log(f"Could not find tournament '{clean_name}' on Arena schedule page.\n")
+                return False
+
+        ex, ey = entry_pos
+        actions.log(f"Clicking tournament '{clean_name}' at ({ex}, {ey})...\n")
+        actions.click(ex, ey, tolerance=6, clicks=1, duration=np.random.uniform(0.3, 0.6))
+        actions.sleep(2.0)
+
+        # 3. Now find and click JOIN on the opened tournament page.
+        for _ in range(3):
+            t_img = _capture_bgr()
+            if t_img is not None:
+                pos = find_join_tournament_button(image=t_img)
+                if pos is not None:
+                    x, y = pos
+                    actions.log(f"Found JOIN tournament button at ({x}, {y})\n")
+                    actions.click(x, y, tolerance=8, clicks=1, duration=np.random.uniform(0.3, 0.7))
+                    return True
+            actions.sleep(1.0)
+
+        actions.log(f"Opened '{clean_name}', but JOIN button was not found on screen.\n")
+        return False
+
+    def withdraw_tournament(self, actions):
+        """Locate and click PAUSE / WITHDRAW on a Lichess Arena tournament page."""
+        try:
+            from auto_calibration.button_detector import find_withdraw_tournament_button
+            full_img = SCREEN_CAPTURE.capture()
+            if full_img is None or full_img.size == 0:
+                return False
+            pos = find_withdraw_tournament_button(image=full_img[:, :, :3])
+        except Exception:
+            pos = None
+
+        if pos is None:
+            actions.log("PAUSE/WITHDRAW tournament button not found on screen.\n")
+            return False
+
+        x, y = pos
+        actions.log(f"Found PAUSE/WITHDRAW tournament button at ({x}, {y})\n")
+        actions.click(x, y, tolerance=8, clicks=1, duration=np.random.uniform(0.3, 0.7))
+        return True
+
+    def is_tournament_finished(self):
+        """Return True if the visible Lichess tournament page has finished."""
+        try:
+            from auto_calibration.button_detector import is_tournament_finished_screen
+            full_img = SCREEN_CAPTURE.capture()
+            if full_img is None or full_img.size == 0:
+                return False
+            return bool(is_tournament_finished_screen(image=full_img[:, :, :3]))
+        except Exception:
+            return False
     #: time-control button cannot be found by template detection.
     _TIME_CONTROL_OFFSETS = {
         "1+0":   (1.7, 0.7),

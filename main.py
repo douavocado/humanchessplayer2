@@ -34,6 +34,28 @@ parser.add_argument("-a", "--arena", help="Tournament arena mode",
                         action="store_true")
 parser.add_argument("-b", "--berserk", help="Always beserk in tournament arena mode",
                         action="store_true")
+parser.add_argument("--auto-join", action="store_true",
+                    help="In arena mode, automatically click the JOIN button "
+                         "on the open Lichess tournament page before waiting "
+                         "for pairings")
+parser.add_argument("--arena-url", type=str, default=None,
+                    help="In arena mode with --auto-join, tournament URL to "
+                         "navigate to via the browser address bar before "
+                         "clicking JOIN")
+parser.add_argument("--arena-name", type=str, default=None,
+                    help="In arena mode with --auto-join, tournament name to "
+                         "find and click manually via PLAY -> Arena tournaments "
+                         "(e.g. 'Hourly Bullet Arena')")
+parser.add_argument("--join-at", type=str, default=None,
+                    help="In arena mode, wait until this local HH:MM time "
+                         "(24-hour) before joining/starting")
+parser.add_argument("--arena-max-games", type=int, default=0,
+                    help="Maximum games to play in arena mode (0 = play until "
+                         "tournament ends). Clicks PAUSE/WITHDRAW on exit.")
+parser.add_argument("--auto-start", action="store_true",
+                    help="Immediately seek a new game on startup instead of "
+                         "waiting for the initial 60s timeout (casual mode "
+                         "only; skipped if a live game is already on screen)")
 parser.add_argument("-d", "--difficulty", type=int, default=None,
                     help="Engine difficulty level (overrides default from constants)")
 parser.add_argument("-q", "--quickness", type=float, default=None,
@@ -151,7 +173,17 @@ elif getattr(args, "calibration_profile", None):
     os.environ.pop("HCP_CALIBRATION_FILE", None)
 
 # Now import mp_original after constants are set
-from clients.mp_original import run_game, await_new_game, set_game, new_game, back_to_lobby, berserk
+from clients.mp_original import (
+    run_game,
+    await_new_game,
+    set_game,
+    new_game,
+    back_to_lobby,
+    berserk,
+    join_tournament,
+    withdraw_tournament,
+    is_tournament_finished,
+)
 
 
 def _cleanup_engines():
@@ -990,12 +1022,65 @@ def setup_game_with_retries(starting_time, attempts=3):
 
 if args.arena == True:
     # in tournament mode
+    from common.lichess_tournaments import seconds_until_local_hhmm
+    from clients import mp_original as _mp_arena
+
     session_logger.client_info("Starting tournament arena mode")
+
+    if args.join_at:
+        try:
+            wait_s = seconds_until_local_hhmm(args.join_at)
+        except ValueError as _exc:
+            session_logger.client_warn(f"Ignoring invalid --join-at value: {_exc}")
+            wait_s = 0.0
+        if wait_s > 0:
+            session_logger.client_info(
+                f"Waiting {int(wait_s)}s until {args.join_at} before joining arena..."
+            )
+            deadline = time.monotonic() + wait_s
+            while True:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                time.sleep(min(15.0, rem))
+                rem_after = deadline - time.monotonic()
+                if rem_after > 10:
+                    session_logger.client_info(
+                        f"Arena join countdown: {int(rem_after)}s remaining until {args.join_at}"
+                    )
+
+    if args.auto_join:
+        if _mp_arena.SITE.live_game_on_screen() is not None:
+            session_logger.client_info("Auto-join skipped: live game already on screen")
+        else:
+            joined = False
+            for _attempt in range(1, 4):
+                target_note = f" ({args.arena_url or args.arena_name})" if (args.arena_url or args.arena_name) else ""
+                session_logger.client_info(
+                    f"Auto-join: finding/joining tournament{target_note} (attempt {_attempt}/3)..."
+                )
+                if join_tournament(
+                    tournament_name=args.arena_name,
+                    tournament_url=args.arena_url,
+                ):
+                    session_logger.client_info("Auto-join: clicked JOIN button")
+                    joined = True
+                    time.sleep(1.5)
+                    break
+                time.sleep(1.5)
+            if not joined:
+                session_logger.client_warn(
+                    "Auto-join: JOIN button not found (already joined or not on tournament page?)"
+                )
+
     game_num = 0
+    max_arena_games = max(0, int(args.arena_max_games or 0))
+    idle_cycles = 0
     while True:
         time.sleep(0.5)
-        res = await_new_game(timeout=300, expected_time=args.time if args.time > 0 else None)
+        res = await_new_game(timeout=60, expected_time=args.time if args.time > 0 else None)
         if res is not None:
+            idle_cycles = 0
             session_logger.start_game({
                 "Mode": "Arena",
                 "Game": game_num + 1,
@@ -1014,10 +1099,26 @@ if args.arena == True:
             else:
                 session_logger.client_error("Tournament game setup failed")
                 session_logger.end_game()
-            
-            # go back to lobby. This can be done by clicking where the resign button is once
-            time.sleep(random.randint(1,3))
+
+            # Go back to tournament lobby
+            time.sleep(random.randint(1, 3))
             back_to_lobby()
+
+            if max_arena_games > 0 and game_num >= max_arena_games:
+                session_logger.client_info(
+                    f"Reached arena max games ({game_num}/{max_arena_games}); pausing/withdrawing..."
+                )
+                time.sleep(2.0)
+                withdraw_tournament()
+                break
+        else:
+            idle_cycles += 1
+            if is_tournament_finished():
+                session_logger.client_info("Tournament finished — exiting arena mode.")
+                break
+            if idle_cycles >= 5:
+                session_logger.client_info("No arena pairing after 5 minutes; continuing to wait...")
+                idle_cycles = 0
 else:
     # Map time/increment combination to time control string
     time_control_map = {
@@ -1046,6 +1147,15 @@ else:
     games = args.games
     games_played = 0
     consecutive_misses = 0
+    if args.auto_start:
+        from clients import mp_original as _mp_auto
+        if _mp_auto.SITE.live_game_on_screen() is None:
+            session_logger.client_info(f"Auto-start enabled: seeking {tc_str} immediately")
+            print(f"Auto-start enabled: seeking {tc_str} immediately...")
+            new_game(tc_str)
+        else:
+            session_logger.client_info("Auto-start enabled, but a live game is already on screen; skipping initial seek")
+            print("Live game already on screen; skipping initial seek.")
     while games_played < games:
         time.sleep(0.5)
         res = await_new_game(timeout=NEW_GAME_WAIT, expected_time=args.time)

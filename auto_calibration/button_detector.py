@@ -9,6 +9,7 @@ Dynamically detects UI buttons on Lichess for:
 Uses OCR and colour detection to find buttons regardless of screen resolution.
 """
 
+import re
 import cv2
 import numpy as np
 import pytesseract
@@ -283,6 +284,451 @@ class ButtonDetector:
         )
         
         return result
+
+    def _crop_search_region(
+        self,
+        image: np.ndarray,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Tuple[Optional[np.ndarray], int, int]:
+        """Crop `image` to `search_region` (x, y, w, h) or default right-hand panel."""
+        if image is None or image.size == 0:
+            return None, 0, 0
+        img_h, img_w = image.shape[:2]
+        if search_region is not None:
+            rx, ry, rw, rh = search_region
+            x1 = max(0, min(img_w, int(rx)))
+            y1 = max(0, min(img_h, int(ry)))
+            x2 = max(x1, min(img_w, int(rx + rw)))
+            y2 = max(y1, min(img_h, int(ry + rh)))
+        else:
+            x1 = int(img_w * 0.55)
+            y1 = int(img_h * 0.12)
+            x2 = img_w
+            y2 = int(img_h * 0.92)
+        if x2 <= x1 or y2 <= y1:
+            return None, 0, 0
+        return image[y1:y2, x1:x2], x1, y1
+
+    def _find_phrase_in_region(
+        self,
+        region: np.ndarray,
+        patterns: List[re.Pattern],
+        offset_x: int = 0,
+        offset_y: int = 0,
+        upscale: int = 1,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Find a single- or multi-word phrase matching any compiled regex in
+        `patterns` using Tesseract word boxes grouped by visual line.
+
+        Handles both dark-theme and light-theme Lichess UIs by ordering
+        inverted vs normal grayscale preprocessing based on region brightness.
+        """
+        if region is None or region.size == 0:
+            return None
+
+        scale = max(1, int(upscale))
+        work = (
+            cv2.resize(region, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+            if scale > 1
+            else region
+        )
+
+        if work.ndim == 3:
+            gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = work.copy()
+
+        gray_inv = 255 - gray
+        _, thresh = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        thresh_inv = cv2.bitwise_not(thresh)
+
+        is_dark = float(np.mean(gray)) < 127.0
+        variants = (
+            [gray_inv, thresh_inv, gray, thresh]
+            if is_dark
+            else [gray, thresh, gray_inv, thresh_inv]
+        )
+
+        for img in variants:
+            for psm in ("--oem 3 --psm 6", "--oem 3 --psm 11"):
+                try:
+                    data = pytesseract.image_to_data(
+                        img,
+                        output_type=pytesseract.Output.DICT,
+                        config=psm,
+                    )
+                except Exception:
+                    continue
+
+                words = []
+                for i, raw in enumerate(data.get("text", [])):
+                    txt = raw.strip()
+                    if not txt:
+                        continue
+                    w = int(data["width"][i])
+                    h = int(data["height"][i])
+                    if w <= 0 or h <= 0:
+                        continue
+                    words.append(
+                        (
+                            int(data["left"][i]),
+                            int(data["top"][i]),
+                            w,
+                            h,
+                            txt,
+                        )
+                    )
+                if not words:
+                    continue
+
+                # Cluster words into horizontal visual lines by y-centre overlap.
+                words.sort(key=lambda item: (item[1], item[0]))
+                lines: List[List[Tuple[int, int, int, int, str]]] = []
+                for word in words:
+                    _, wy, _, wh, _ = word
+                    w_cy = wy + wh / 2.0
+                    placed = False
+                    for line in lines:
+                        ly_avg = sum(t[1] + t[3] / 2.0 for t in line) / len(line)
+                        lh_avg = sum(t[3] for t in line) / len(line)
+                        if abs(w_cy - ly_avg) <= max(wh, lh_avg) * 0.65:
+                            line.append(word)
+                            placed = True
+                            break
+                    if not placed:
+                        lines.append([word])
+
+                for line in lines:
+                    line.sort(key=lambda item: item[0])
+                    # Build joined line text with character spans for each word.
+                    spans = []
+                    parts = []
+                    cursor = 0
+                    for idx, word in enumerate(line):
+                        if idx > 0:
+                            parts.append(" ")
+                            cursor += 1
+                        start = cursor
+                        parts.append(word[4])
+                        cursor += len(word[4])
+                        spans.append((start, cursor, word))
+                    line_text = "".join(parts)
+
+                    for pat in patterns:
+                        m = pat.search(line_text)
+                        if not m:
+                            continue
+                        matched_words = [
+                            w
+                            for (s, e, w) in spans
+                            if e > m.start() and s < m.end()
+                        ]
+                        if not matched_words:
+                            continue
+                        x1 = min(w[0] for w in matched_words)
+                        y1 = min(w[1] for w in matched_words)
+                        x2 = max(w[0] + w[2] for w in matched_words)
+                        y2 = max(w[1] + w[3] for w in matched_words)
+                        return (
+                            offset_x + (x1 + x2) // (2 * scale),
+                            offset_y + (y1 + y2) // (2 * scale),
+                        )
+
+        return None
+
+    def find_back_to_tournament_button(
+        self,
+        image: np.ndarray = None,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Find the "BACK TO TOURNAMENT" button that appears in the right-hand
+        panel after a Lichess Arena game ends.
+        """
+        if image is None:
+            image = capture_screenshot()
+            if image is None:
+                return None
+
+        region, ox, oy = self._crop_search_region(image, search_region)
+        if region is None:
+            return None
+
+        patterns = [
+            re.compile(r"\bback\s+to\s+tournament\b", re.IGNORECASE),
+            re.compile(r"\bto\s+tournament\b", re.IGNORECASE),
+            re.compile(r"\btournament\b", re.IGNORECASE),
+        ]
+        return self._find_phrase_in_region(
+            region, patterns, offset_x=ox, offset_y=oy, upscale=2
+        )
+
+    def find_berserk_button(
+        self,
+        image: np.ndarray = None,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Find the "BERSERK" / "GO BERSERK" button in the right-hand panel at
+        the start of a Lichess Arena game.
+        """
+        if image is None:
+            image = capture_screenshot()
+            if image is None:
+                return None
+
+        region, ox, oy = self._crop_search_region(image, search_region)
+        if region is None:
+            return None
+
+        # Try colored button contour first (in case themed/highlighted),
+        # then 2x upscaled phrase OCR for standard light/dark grey Lichess buttons.
+        berserk_re = re.compile(r"\b(go\s+)?berser[kx]\b", re.IGNORECASE)
+        pos = self._find_colored_button_in_region(region, berserk_re, offset_x=ox, offset_y=oy)
+        if pos is not None:
+            return pos
+
+        patterns = [
+            re.compile(r"\bgo\s+berser[kx]\b", re.IGNORECASE),
+            re.compile(r"\bberser[kx]\b", re.IGNORECASE),
+        ]
+        return self._find_phrase_in_region(
+            region, patterns, offset_x=ox, offset_y=oy, upscale=2
+        )
+
+    def _find_colored_button_in_region(
+        self,
+        region: np.ndarray,
+        pattern: re.Pattern,
+        offset_x: int = 0,
+        offset_y: int = 0,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Locate solid colored UI buttons (e.g. Lichess green JOIN, red/orange
+        PAUSE/WITHDRAW) by HSV saturation contour detection, then verify the
+        button label via 2x upscaled OCR.
+
+        Much more reliable than full-panel OCR for small white text on a
+        saturated button inside a bright page.
+        """
+        if region is None or region.size == 0 or region.ndim != 3:
+            return None
+
+        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+        sat_mask = cv2.inRange(hsv, (0, 70, 60), (180, 255, 255))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (11, 7))
+        closed = cv2.morphologyEx(sat_mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if not (50 <= w <= 320 and 22 <= h <= 85):
+                continue
+            if cv2.contourArea(cnt) / float(w * h) < 0.70:
+                continue
+            crop = region[y:y + h, x:x + w]
+            up = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            gray = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
+            _, th_inv = cv2.threshold(gray, 195, 255, cv2.THRESH_BINARY_INV)
+            for variant in (th_inv, 255 - gray, gray):
+                try:
+                    txt = pytesseract.image_to_string(variant, config="--oem 3 --psm 7").strip()
+                except Exception:
+                    continue
+                if pattern.search(txt):
+                    return (offset_x + x + w // 2, offset_y + y + h // 2)
+        return None
+
+    def find_join_tournament_button(
+        self,
+        image: np.ndarray = None,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Find the "JOIN" button on a Lichess Arena tournament lobby page.
+        """
+        if image is None:
+            image = capture_screenshot()
+            if image is None:
+                return None
+
+        img_h, img_w = image.shape[:2]
+        if search_region is None:
+            search_region = (
+                int(img_w * 0.40),
+                int(img_h * 0.10),
+                int(img_w * 0.56),
+                int(img_h * 0.48),
+            )
+        region, ox, oy = self._crop_search_region(image, search_region)
+        if region is None:
+            return None
+
+        # Fast & reliable path: Lichess's green solid JOIN button with white text.
+        pos = self._find_colored_button_in_region(
+            region,
+            re.compile(r"\bjoin\b", re.IGNORECASE),
+            offset_x=ox,
+            offset_y=oy,
+        )
+        if pos is not None:
+            return pos
+
+        patterns = [
+            re.compile(r"^\s*join\s*$", re.IGNORECASE),
+            re.compile(r"\bjoin\b", re.IGNORECASE),
+        ]
+        return self._find_phrase_in_region(region, patterns, offset_x=ox, offset_y=oy)
+
+    def find_withdraw_tournament_button(
+        self,
+        image: np.ndarray = None,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Find the "PAUSE" or "WITHDRAW" button on a Lichess Arena tournament page.
+        """
+        if image is None:
+            image = capture_screenshot()
+            if image is None:
+                return None
+
+        img_h, img_w = image.shape[:2]
+        if search_region is None:
+            search_region = (
+                int(img_w * 0.40),
+                int(img_h * 0.10),
+                int(img_w * 0.56),
+                int(img_h * 0.48),
+            )
+        region, ox, oy = self._crop_search_region(image, search_region)
+        if region is None:
+            return None
+
+        withdraw_re = re.compile(r"\b(pause|withdraw)\b", re.IGNORECASE)
+        pos = self._find_colored_button_in_region(
+            region,
+            withdraw_re,
+            offset_x=ox,
+            offset_y=oy,
+        )
+        if pos is not None:
+            return pos
+
+        return self._find_phrase_in_region(region, [withdraw_re], offset_x=ox, offset_y=oy)
+
+    def is_tournament_finished_screen(
+        self,
+        image: np.ndarray = None,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> bool:
+        """
+        Return True if the Lichess tournament page shows a completed arena.
+        """
+        if image is None:
+            image = capture_screenshot()
+            if image is None:
+                return False
+
+        img_h, img_w = image.shape[:2]
+        if search_region is None:
+            search_region = (
+                int(img_w * 0.20),
+                int(img_h * 0.10),
+                int(img_w * 0.75),
+                int(img_h * 0.50),
+            )
+        region, ox, oy = self._crop_search_region(image, search_region)
+        if region is None:
+            return False
+
+        # If JOIN / PAUSE / WITHDRAW is visible, the tournament is still active/upcoming.
+        active_pat = [re.compile(r"\b(join|pause|withdraw)\b", re.IGNORECASE)]
+        if self._find_phrase_in_region(region, active_pat, offset_x=ox, offset_y=oy) is not None:
+            return False
+
+        finished_pats = [
+            re.compile(r"\btournament\s+(complete|finished)\b", re.IGNORECASE),
+            re.compile(r"\bfinal\s+standings\b", re.IGNORECASE),
+            re.compile(r"\bwinners\b", re.IGNORECASE),
+        ]
+        return self._find_phrase_in_region(region, finished_pats, offset_x=ox, offset_y=oy) is not None
+
+    def find_arena_tournaments_menu_item(
+        self,
+        image: np.ndarray = None,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Find the "Arena tournaments" entry in the Lichess PLAY hover dropdown.
+        """
+        if image is None:
+            image = capture_screenshot()
+            if image is None:
+                return None
+
+        img_h, img_w = image.shape[:2]
+        if search_region is None:
+            search_region = (
+                int(img_w * 0.08),
+                int(img_h * 0.08),
+                int(img_w * 0.35),
+                int(img_h * 0.38),
+            )
+        region, ox, oy = self._crop_search_region(image, search_region)
+        if region is None:
+            return None
+
+        patterns = [
+            re.compile(r"\barena\s+tournaments?\b", re.IGNORECASE),
+            re.compile(r"\barena\b", re.IGNORECASE),
+        ]
+        return self._find_phrase_in_region(region, patterns, offset_x=ox, offset_y=oy)
+
+    def find_tournament_entry(
+        self,
+        tournament_name: str,
+        image: np.ndarray = None,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Find a clickable tournament title (e.g. "Hourly Bullet Arena") on the
+        Lichess Arena tournaments schedule page (/tournament).
+        """
+        clean = " ".join(str(tournament_name or "").strip().split())
+        if not clean:
+            return None
+
+        if image is None:
+            image = capture_screenshot()
+            if image is None:
+                return None
+
+        img_h, img_w = image.shape[:2]
+        if search_region is None:
+            search_region = (
+                int(img_w * 0.04),
+                int(img_h * 0.12),
+                int(img_w * 0.92),
+                int(img_h * 0.82),
+            )
+        region, ox, oy = self._crop_search_region(image, search_region)
+        if region is None:
+            return None
+
+        tokens = [re.escape(tok) for tok in clean.split() if tok]
+        if not tokens:
+            return None
+
+        patterns = [re.compile(r"\b" + r"\s+".join(tokens) + r"\b", re.IGNORECASE)]
+        # On narrow timeline blocks Lichess may truncate the trailing "Arena".
+        if len(tokens) >= 3:
+            patterns.append(re.compile(r"\b" + r"\s+".join(tokens[:-1]) + r"\b", re.IGNORECASE))
+        if len(tokens) >= 2:
+            patterns.append(re.compile(r"\b" + r"\s+".join(tokens[:2]) + r"\b", re.IGNORECASE))
+
+        return self._find_phrase_in_region(region, patterns, offset_x=ox, offset_y=oy)
     
     def _find_text_in_region(
         self,
@@ -629,6 +1075,70 @@ def find_new_opponent_button(image: np.ndarray = None) -> Optional[Tuple[int, in
     """Find the NEW OPPONENT button position."""
     detector = ButtonDetector()
     return detector.find_new_opponent_button(image)
+
+
+def find_back_to_tournament_button(
+    image: np.ndarray = None,
+    search_region: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Find the BACK TO TOURNAMENT button position in Lichess Arena mode."""
+    detector = ButtonDetector()
+    return detector.find_back_to_tournament_button(image, search_region=search_region)
+
+
+def find_berserk_button(
+    image: np.ndarray = None,
+    search_region: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Find the BERSERK / GO BERSERK button position in Lichess Arena mode."""
+    detector = ButtonDetector()
+    return detector.find_berserk_button(image, search_region=search_region)
+
+
+def find_join_tournament_button(
+    image: np.ndarray = None,
+    search_region: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Find the JOIN button on a Lichess Arena tournament page."""
+    detector = ButtonDetector()
+    return detector.find_join_tournament_button(image, search_region=search_region)
+
+
+def find_withdraw_tournament_button(
+    image: np.ndarray = None,
+    search_region: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Find the PAUSE or WITHDRAW button on a Lichess Arena tournament page."""
+    detector = ButtonDetector()
+    return detector.find_withdraw_tournament_button(image, search_region=search_region)
+
+
+def is_tournament_finished_screen(
+    image: np.ndarray = None,
+    search_region: Optional[Tuple[int, int, int, int]] = None,
+) -> bool:
+    """Return True if the Lichess tournament page shows a finished tournament."""
+    detector = ButtonDetector()
+    return detector.is_tournament_finished_screen(image, search_region=search_region)
+
+
+def find_arena_tournaments_menu_item(
+    image: np.ndarray = None,
+    search_region: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Find 'Arena tournaments' inside the Lichess PLAY hover dropdown."""
+    detector = ButtonDetector()
+    return detector.find_arena_tournaments_menu_item(image, search_region=search_region)
+
+
+def find_tournament_entry(
+    tournament_name: str,
+    image: np.ndarray = None,
+    search_region: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Find a tournament by name on the Lichess /tournament schedule page."""
+    detector = ButtonDetector()
+    return detector.find_tournament_entry(tournament_name, image=image, search_region=search_region)
 
 
 # Test function

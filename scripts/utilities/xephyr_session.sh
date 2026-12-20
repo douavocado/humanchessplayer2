@@ -9,6 +9,7 @@
 #   scripts/utilities/xephyr_session.sh start [options]
 #   scripts/utilities/xephyr_session.sh stop  [--display :2]
 #   scripts/utilities/xephyr_session.sh status [--display :2]
+#   scripts/utilities/xephyr_session.sh open-url [--display :2] --url URL
 #
 # Options:
 #   --display :N        X11 display number to create (default: :2)
@@ -19,6 +20,7 @@
 #                       (default: ~/.config/hcp-xephyr-<browser>)
 #   --glamor            Force Xephyr -glamor 2D acceleration (off by default on Wayland)
 #   --no-glamor         Disable Xephyr -glamor 2D acceleration (software outer blit)
+#   --mute              Mute browser audio inside Xephyr (--mute-audio for Chrome/Chromium)
 
 set -euo pipefail
 
@@ -28,6 +30,7 @@ BROWSER="auto"
 URL="https://lichess.org"
 PROFILE_DIR=""
 USE_GLAMOR="auto"
+MUTE_AUDIO=false
 ACTION="${1:-help}"
 
 if [[ $# -gt 0 ]]; then
@@ -43,6 +46,7 @@ while [[ $# -gt 0 ]]; do
         --profile-dir) PROFILE_DIR="$2"; shift 2 ;;
         --glamor)      USE_GLAMOR="yes"; shift ;;
         --no-glamor)   USE_GLAMOR="no"; shift ;;
+        --mute)        MUTE_AUDIO=true; shift ;;
         -h|--help)     ACTION="help"; shift ;;
         *)             echo "Unknown option: $1" >&2; exit 2 ;;
     esac
@@ -50,9 +54,10 @@ done
 
 DISPLAY_TAG="${DISPLAY_NUM#:}"
 PID_FILE="/tmp/hcp-xephyr-${DISPLAY_TAG}.pids"
+OPENBOX_RC="/tmp/hcp-openbox-${DISPLAY_TAG}.xml"
 
 usage() {
-    sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 resolve_browser() {
@@ -103,7 +108,7 @@ cmd_stop() {
         fi
     done
     sleep 0.4
-    rm -f "$PID_FILE"
+    rm -f "$PID_FILE" "$OPENBOX_RC"
     echo "Stopped."
 }
 
@@ -200,9 +205,53 @@ cmd_start() {
         fi
     fi
 
-    DISPLAY="$DISPLAY_NUM" openbox >/dev/null 2>&1 &
+    # Generate a temporary Openbox config that maximizes normal windows on map.
+    # Chrome's --start-maximized is often ignored once a profile has saved window
+    # bounds or if Chrome maps before Openbox finishes registering EWMH atoms.
+    local base_rc=""
+    if [[ -f "$HOME/.config/openbox/rc.xml" ]]; then
+        base_rc="$HOME/.config/openbox/rc.xml"
+    elif [[ -f "/etc/xdg/openbox/rc.xml" ]]; then
+        base_rc="/etc/xdg/openbox/rc.xml"
+    fi
+
+    if [[ -n "$base_rc" ]] && grep -q "</applications>" "$base_rc"; then
+        awk '
+            /<\/applications>/ && !inserted {
+                print "  <application type=\"normal\">"
+                print "    <maximized>true</maximized>"
+                print "  </application>"
+                inserted = 1
+            }
+            { print }
+        ' "$base_rc" > "$OPENBOX_RC"
+    else
+        cat > "$OPENBOX_RC" <<'OBEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <applications>
+    <application type="normal">
+      <maximized>true</maximized>
+    </application>
+  </applications>
+</openbox_config>
+OBEOF
+    fi
+
+    DISPLAY="$DISPLAY_NUM" openbox --config-file "$OPENBOX_RC" >/dev/null 2>&1 &
     echo "$!" >> "$PID_FILE"
-    sleep 0.4
+
+    # Wait for Openbox to register EWMH before launching the browser.
+    if command -v xprop >/dev/null 2>&1; then
+        for _ in $(seq 1 20); do
+            if DISPLAY="$DISPLAY_NUM" xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q "window id"; then
+                break
+            fi
+            sleep 0.1
+        done
+    else
+        sleep 0.4
+    fi
 
     if [[ "$chosen_browser" != "none" ]]; then
         local pdir="${PROFILE_DIR:-$HOME/.config/hcp-xephyr-${chosen_browser}}"
@@ -220,6 +269,10 @@ cmd_start() {
                 --ignore-gpu-blocklist
             )
         fi
+        local chrome_audio_args=()
+        if $MUTE_AUDIO; then
+            chrome_audio_args=(--mute-audio)
+        fi
         case "$chosen_browser" in
             chrome)
                 env "${browser_env[@]}" \
@@ -230,6 +283,7 @@ cmd_start() {
                     --window-size="${width},${height}" \
                     --start-maximized \
                     "${chrome_gpu_args[@]}" \
+                    "${chrome_audio_args[@]}" \
                     --disable-background-timer-throttling \
                     --disable-renderer-backgrounding \
                     --disable-backgrounding-occluded-windows \
@@ -247,6 +301,7 @@ cmd_start() {
                     --window-size="${width},${height}" \
                     --start-maximized \
                     "${chrome_gpu_args[@]}" \
+                    "${chrome_audio_args[@]}" \
                     --disable-background-timer-throttling \
                     --disable-renderer-backgrounding \
                     --disable-backgrounding-occluded-windows \
@@ -254,7 +309,11 @@ cmd_start() {
                 echo "$!" >> "$PID_FILE"
                 ;;
             firefox)
-                DISPLAY="$DISPLAY_NUM" MOZ_ENABLE_WAYLAND=0 firefox \
+                local ff_env=(DISPLAY="$DISPLAY_NUM" MOZ_ENABLE_WAYLAND=0)
+                if $MUTE_AUDIO; then
+                    ff_env+=(PULSE_SERVER=none)
+                fi
+                env "${ff_env[@]}" firefox \
                     --no-remote \
                     --profile "$pdir" \
                     --width "$width" \
@@ -268,7 +327,11 @@ cmd_start() {
                 exit 2
                 ;;
         esac
-        echo "Launched ${chosen_browser} inside DISPLAY=${DISPLAY_NUM} (profile: ${pdir})"
+        local mute_note=""
+        if $MUTE_AUDIO; then
+            mute_note=", audio muted"
+        fi
+        echo "Launched ${chosen_browser} inside DISPLAY=${DISPLAY_NUM} (profile: ${pdir}${mute_note})"
     fi
 
     cat <<EOF
@@ -289,10 +352,40 @@ Next steps:
 EOF
 }
 
+cmd_open_url() {
+    if ! is_running; then
+        echo "Xephyr session on DISPLAY=${DISPLAY_NUM} is not running; starting it with ${URL}..."
+        cmd_start
+        return 0
+    fi
+    local chosen_browser
+    chosen_browser="$(resolve_browser)"
+    local pdir="${PROFILE_DIR:-$HOME/.config/hcp-xephyr-${chosen_browser}}"
+    case "$chosen_browser" in
+        chrome)
+            DISPLAY="$DISPLAY_NUM" google-chrome --ozone-platform=x11 --user-data-dir="$pdir" "$URL" >/dev/null 2>&1 &
+            ;;
+        chromium)
+            local bin
+            bin="$(command -v chromium || command -v chromium-browser)"
+            DISPLAY="$DISPLAY_NUM" "$bin" --ozone-platform=x11 --user-data-dir="$pdir" "$URL" >/dev/null 2>&1 &
+            ;;
+        firefox)
+            DISPLAY="$DISPLAY_NUM" MOZ_ENABLE_WAYLAND=0 firefox --profile "$pdir" --new-tab "$URL" >/dev/null 2>&1 &
+            ;;
+        *)
+            echo "Cannot open URL: unsupported browser '${chosen_browser}'" >&2
+            return 2
+            ;;
+    esac
+    echo "Opened ${URL} in ${chosen_browser} on DISPLAY=${DISPLAY_NUM}"
+}
+
 case "$ACTION" in
     start)          cmd_start ;;
     stop)           cmd_stop ;;
     status)         cmd_status ;;
+    open-url)       cmd_open_url ;;
     help|-h|--help) usage ;;
     *)              echo "Unknown action: $ACTION" >&2; usage; exit 2 ;;
 esac

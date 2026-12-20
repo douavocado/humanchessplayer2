@@ -39,6 +39,7 @@ class SiteActions:
     click: Callable[..., None]
     sleep: Callable[[float], None]
     log: Callable[[str], None]
+    navigate_url: Optional[Callable[[str], None]] = None
 
 
 @dataclass
