@@ -1,103 +1,111 @@
 #!/usr/bin/env python3
-"""
-Launcher script for the Chess MoveScorer GUI
-"""
-import os
-import sys
-import subprocess
-import tkinter as tk
-from tkinter import messagebox
+"""Launcher script for the Chess MoveScorer GUI (Model Explorer)."""
+from __future__ import annotations
 
-def check_dependencies():
-    """Check if all required dependencies are installed"""
+import os
+import subprocess
+import sys
+from pathlib import Path
+from typing import Tuple
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def check_dependencies() -> Tuple[bool, str]:
+    """Check if all required dependencies are installed."""
     try:
-        import chess
-        import PIL
-        import cairosvg
-        import torch
+        import PySide6  # noqa: F401
+        import cairosvg  # noqa: F401
+        import chess  # noqa: F401
+        import joblib  # noqa: F401
+        import torch  # noqa: F401
+
         return True, "All dependencies found"
     except ImportError as e:
         return False, str(e)
 
-def install_dependencies():
-    """Attempt to install missing dependencies"""
-    requirements_file = os.path.join(os.path.dirname(__file__), "requirements.txt")
-    
-    if not os.path.exists(requirements_file):
+
+def install_dependencies() -> Tuple[bool, str]:
+    """Attempt to install missing dependencies."""
+    requirements_file = Path(__file__).resolve().parent / "requirements.txt"
+
+    if not requirements_file.is_file():
         return False, "Requirements file not found"
-    
+
     try:
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", requirements_file])
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", str(requirements_file)])
         return True, "Dependencies installed successfully"
     except subprocess.CalledProcessError as e:
-        return False, f"Failed to install dependencies: {str(e)}"
+        return False, f"Failed to install dependencies: {e}"
 
-def check_model_weights():
-    """Check if model weights are available"""
-    weights_paths = [
-        "../models/model_weights/piece_selector_opening_weights.pth",
-        "../models/model_weights/piece_to_opening_weights.pth",
-        "../models/model_weights/piece_selector_midgame_weights.pth",
-        "../models/model_weights/piece_to_midgame_weights.pth",
-        "../models/model_weights/piece_selector_endgame_weights.pth",
-        "../models/model_weights/piece_to_endgame_weights.pth",
-        "../models/model_weights/piece_selector_defensive_tactics_weights.pth",
-        "../models/model_weights/piece_to_defensive_tactics_weights.pth",
+
+def check_model_weights() -> Tuple[bool, str]:
+    """Check if model weights are available."""
+    weights_dir = REPO_ROOT / "models" / "model_weights"
+    weight_files = [
+        "piece_selector_opening_weights.pth",
+        "piece_to_opening_weights.pth",
+        "piece_selector_midgame_weights.pth",
+        "piece_to_midgame_weights.pth",
+        "piece_selector_endgame_weights.pth",
+        "piece_to_endgame_weights.pth",
+        "piece_selector_defensive_tactics_weights.pth",
+        "piece_to_defensive_tactics_weights.pth",
     ]
-    
-    missing = []
-    for path in weights_paths:
-        full_path = os.path.join(os.path.dirname(__file__), path)
-        if not os.path.exists(full_path):
-            missing.append(path)
-    
+
+    missing = [name for name in weight_files if not (weights_dir / name).is_file()]
     if missing:
-        return False, f"Missing model weights: {', '.join(missing)}"
-    
+        return False, f"Missing model weights in {weights_dir}: {', '.join(missing)}"
+
     return True, "Model weights found"
 
-def main():
-    """Main launcher function"""
-    # First check dependencies
+
+def _report_error(title: str, message: str) -> None:
+    print(f"Error ({title}): {message}", file=sys.stderr)
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        return
+    try:
+        from PySide6.QtWidgets import QApplication, QMessageBox
+
+        app = QApplication.instance() or QApplication(sys.argv[:1])
+        QMessageBox.critical(None, title, message)
+    except Exception:
+        pass
+
+
+def main() -> int:
+    """Main launcher function."""
     deps_ok, deps_msg = check_dependencies()
-    
     if not deps_ok:
-        # Try to install dependencies if missing
-        print(f"Missing dependencies: {deps_msg}")
-        print("Attempting to install dependencies...")
-        
+        print(f"Missing dependencies: {deps_msg}", file=sys.stderr)
+        print("Attempting to install dependencies...", file=sys.stderr)
+
         install_ok, install_msg = install_dependencies()
         if not install_ok:
-            print(f"Error: {install_msg}")
-            if tk._default_root is None:
-                tk.Tk().withdraw()  # Create a root window but hide it
-            messagebox.showerror("Error", f"Failed to install dependencies: {install_msg}")
+            _report_error("Missing Dependencies", f"Failed to install dependencies: {install_msg}")
             return 1
-        
         print(install_msg)
-    
-    # Check model weights
+
     weights_ok, weights_msg = check_model_weights()
     if not weights_ok:
-        print(f"Error: {weights_msg}")
-        if tk._default_root is None:
-            tk.Tk().withdraw()
-        messagebox.showerror("Error", f"{weights_msg}\n\nPlease ensure model weights are in the correct location.")
-        return 1
-    
-    print(weights_msg)
-    
-    # Launch the application
-    try:
-        from app import main
-        main(sys.argv[1:])
-        return 0
-    except Exception as e:
-        print(f"Error launching application: {e}")
-        if tk._default_root is None:
-            tk.Tk().withdraw()
-        messagebox.showerror("Error", f"Failed to launch application: {str(e)}")
+        _report_error(
+            "Missing Model Weights",
+            f"{weights_msg}\n\nPlease ensure model weights are in the correct location.",
+        )
         return 1
 
+    print(weights_msg)
+
+    try:
+        from model_gui.app import main as app_main
+
+        return int(app_main(sys.argv[1:]))
+    except Exception as e:
+        _report_error("Launch Error", f"Failed to launch application: {e}")
+        return 1
+
+
 if __name__ == "__main__":
-    sys.exit(main()) 
+    sys.exit(main())

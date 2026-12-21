@@ -1,194 +1,512 @@
-"""100% local Game History tab (KPIs, rating chart, and clickable URL table)."""
+"""100% local Game History tab (KPIs, antialiased rating chart, and clickable URL table)."""
 from __future__ import annotations
 
 import csv
 import time
-import tkinter as tk
 import webbrowser
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
-from common.game_history import DEFAULT_HISTORY_FILE, GameRecord, load_game_history
+from PySide6.QtCore import QPointF, Qt, QTimer
+from PySide6.QtGui import (
+    QBrush,
+    QColor,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+
+from common.game_history import (
+    DEFAULT_HISTORY_FILE,
+    GameRecord,
+    load_game_history,
+    resolve_record_speeds,
+)
+from gui.theme import COLORS, Card
+
+_SPEED_ORDER = ("bullet", "blitz", "rapid", "classical", "unknown")
+_SPEED_LABELS = {
+    "bullet": "Bullet",
+    "blitz": "Blitz",
+    "rapid": "Rapid",
+    "classical": "Classical",
+    "unknown": "Other",
+}
+_SPEED_COLORS = {
+    "bullet": "#f59e0b",
+    "blitz": "#3b82f6",
+    "rapid": "#22c55e",
+    "classical": "#a855f7",
+    "unknown": "#60a5fa",
+}
+_SITE_TITLES = {"lichess": "Lichess", "chess_com": "Chess.com"}
 
 
-class HistoryTab(ttk.Frame):
+def _pool_label(site: str, account: str, speed: str, show_account: bool = False) -> str:
+    site_str = _SITE_TITLES.get(site, site or "Unknown")
+    acct_str = f" ({account or 'default'})" if (account or show_account) else ""
+    speed_str = _SPEED_LABELS.get(speed, speed.capitalize())
+    return f"{site_str}{acct_str} • {speed_str}"
+
+
+class _RatingChartWidget(QWidget):
+    """Antialiased multi-pool (site × account × speed) rating progression chart."""
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._records: List[GameRecord] = []
+        self._speeds: Dict[str, str] = {}
+        self._hit_points: List[Tuple[float, float, GameRecord, str]] = []
+        self.setMinimumHeight(155)
+        self.setMouseTracking(True)
+
+    def set_records(self, records: List[GameRecord], speeds: Dict[str, str]) -> None:
+        self._records = list(records)
+        self._speeds = dict(speeds)
+        pools = self._group_pools()
+        rows = 2 if len(pools) > 2 else 1
+        target_h = 260 if rows > 1 else 155
+        if self.minimumHeight() != target_h:
+            self.setMinimumHeight(target_h)
+        self.update()
+
+    def _group_pools(self) -> List[Tuple[Tuple[str, str, str], List[GameRecord]]]:
+        rated = [r for r in self._records if r.self_rating is not None]
+        grouped: Dict[Tuple[str, str, str], List[GameRecord]] = {}
+        for rec in rated:
+            key = (rec.site or "unknown", rec.account or "", self._speeds.get(rec.game_id, "unknown"))
+            grouped.setdefault(key, []).append(rec)
+
+        def _sort_key(k: Tuple[str, str, str]) -> Tuple[int, str, int]:
+            site, acct, speed = k
+            site_rank = 0 if site == "lichess" else (1 if site == "chess_com" else 2)
+            speed_rank = _SPEED_ORDER.index(speed) if speed in _SPEED_ORDER else 99
+            return (site_rank, acct.lower(), speed_rank)
+
+        return [(k, grouped[k]) for k in sorted(grouped.keys(), key=_sort_key)]
+
+    @staticmethod
+    def _nice_y_bounds(ratings: List[int]) -> Tuple[int, int, List[int]]:
+        r_min = min(ratings)
+        r_max = max(ratings)
+        span = r_max - r_min
+        if span == 0:
+            step = 10
+            mid = int(round(r_min / step)) * step
+            lo, hi = mid - step, mid + step
+            return lo, hi, [lo, mid, hi]
+
+        raw_step = max(span / 2.0, 5.0)
+        step = 100
+        for cand in (5, 10, 20, 25, 50, 100, 200):
+            if cand >= raw_step:
+                step = cand
+                break
+        else:
+            step = int(((raw_step + 99) // 100) * 100)
+
+        lo = (r_min // step) * step
+        hi = ((r_max + step - 1) // step) * step
+        if hi == lo:
+            hi = lo + step
+        if (hi - lo) == step:
+            lo -= step // 2
+            hi += step // 2
+            return lo, hi, [lo, (lo + hi) // 2, hi]
+
+        ticks = list(range(lo, hi + 1, step))
+        if len(ticks) > 5:
+            ticks = [lo, (lo + hi) // 2, hi]
+        return lo, hi, ticks
+
+    def paintEvent(self, _event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        w = float(self.width())
+        h = float(self.height())
+        c = COLORS
+
+        # Rounded dark chart surface
+        bg_path = QPainterPath()
+        bg_path.addRoundedRect(0.5, 0.5, w - 1.0, h - 1.0, 7.0, 7.0)
+        painter.fillPath(bg_path, QColor(c["console_bg"]))
+        painter.setPen(QPen(QColor(c["border"]), 1.0))
+        painter.drawPath(bg_path)
+
+        self._hit_points.clear()
+        pools = self._group_pools()
+        if not pools:
+            painter.setPen(QColor(c["muted"]))
+            painter.drawText(
+                self.rect(),
+                Qt.AlignmentFlag.AlignCenter,
+                "No rated games recorded yet — finished games will appear here automatically.",
+            )
+            return
+
+        distinct_accounts = {k[1] for k, _ in pools}
+        show_account = len(distinct_accounts) > 1 or any(a != "" for a in distinct_accounts)
+
+        n_pools = len(pools)
+        cols = 1 if n_pools == 1 else 2
+        rows = (n_pools + cols - 1) // cols
+        col_gap = 14.0 if cols > 1 else 0.0
+        row_gap = 10.0 if rows > 1 else 0.0
+        panel_w = (w - col_gap * (cols - 1)) / cols
+        panel_h = (h - row_gap * (rows - 1)) / rows
+
+        for idx, ((site, acct, speed), pts) in enumerate(pools):
+            r_idx = idx // cols
+            c_idx = idx % cols
+            x0 = c_idx * (panel_w + col_gap)
+            y0 = r_idx * (panel_h + row_gap)
+            x1 = x0 + panel_w
+            y1 = y0 + panel_h
+
+            if c_idx > 0:
+                sep_x = x0 - col_gap / 2.0
+                painter.setPen(QPen(QColor(c["border"]), 1.0))
+                painter.drawLine(QPointF(sep_x, y0 + 10.0), QPointF(sep_x, y1 - 10.0))
+            if r_idx > 0 and c_idx == 0:
+                sep_y = y0 - row_gap / 2.0
+                painter.setPen(QPen(QColor(c["border"]), 1.0))
+                painter.drawLine(QPointF(10.0, sep_y), QPointF(w - 10.0, sep_y))
+
+            title = _pool_label(site, acct, speed, show_account=show_account)
+            line_hex = _SPEED_COLORS.get(speed, c["accent"])
+            self._draw_subplot(
+                painter,
+                x0=x0,
+                y0=y0,
+                x1=x1,
+                y1=y1,
+                title=title,
+                speed=speed,
+                line_hex=line_hex,
+                points=pts,
+            )
+
+    def _draw_subplot(
+        self,
+        painter: QPainter,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        title: str,
+        speed: str,
+        line_hex: str,
+        points: List[GameRecord],
+    ) -> None:
+        c = COLORS
+        pad_l, pad_r, pad_t, pad_b = 58.0, 18.0, 28.0, 14.0
+        plot_l = x0 + pad_l
+        plot_r = x1 - pad_r
+        plot_t = y0 + pad_t
+        plot_b = y1 - pad_b
+        plot_w = max(10.0, plot_r - plot_l)
+        plot_h = max(10.0, plot_b - plot_t)
+
+        ratings = [int(r.self_rating) for r in points if r.self_rating is not None]
+        lo, hi, ticks = self._nice_y_bounds(ratings)
+        y_span = max(1, hi - lo)
+
+        # Title
+        title_font = QFont(self.font())
+        title_font.setPointSize(9)
+        title_font.setBold(True)
+        painter.setFont(title_font)
+        painter.setPen(QColor(c["fg"]))
+        painter.drawText(
+            QPointF(plot_l, y0 + 17.0),
+            f"{title}   •   latest {ratings[-1]}   (n={len(points)})",
+        )
+
+        # Gridlines & Y labels
+        tick_font = QFont(self.font())
+        tick_font.setPointSize(8)
+        painter.setFont(tick_font)
+        grid_pen = QPen(QColor(c["surface_alt"]), 1.0, Qt.PenStyle.DashLine)
+        for val in ticks:
+            frac = (val - lo) / y_span
+            y = plot_t + plot_h * (1.0 - frac)
+            painter.setPen(grid_pen)
+            painter.drawLine(QPointF(plot_l, y), QPointF(plot_r, y))
+            painter.setPen(QColor(c["muted"]))
+            painter.drawText(
+                int(x0 + 4),
+                int(y - 7),
+                int(pad_l - 12),
+                14,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                str(val),
+            )
+
+        # Coordinates
+        coords: List[Tuple[float, float, GameRecord]] = []
+        n = len(points)
+        for idx, rec in enumerate(points):
+            assert rec.self_rating is not None
+            x = plot_l + (plot_w * 0.5 if n == 1 else plot_w * idx / (n - 1))
+            y = plot_t + plot_h * (1.0 - (rec.self_rating - lo) / y_span)
+            coords.append((x, y, rec))
+            self._hit_points.append((x, y, rec, speed))
+
+        line_color = QColor(line_hex)
+        if len(coords) >= 2:
+            # Subtle gradient fill under line
+            area = QPainterPath()
+            area.moveTo(coords[0][0], plot_b)
+            for x, y, _ in coords:
+                area.lineTo(x, y)
+            area.lineTo(coords[-1][0], plot_b)
+            area.closeSubpath()
+
+            grad = QLinearGradient(0.0, plot_t, 0.0, plot_b)
+            top_col = QColor(line_color)
+            top_col.setAlpha(55)
+            bot_col = QColor(line_color)
+            bot_col.setAlpha(0)
+            grad.setColorAt(0.0, top_col)
+            grad.setColorAt(1.0, bot_col)
+            painter.fillPath(area, QBrush(grad))
+
+            # Line
+            line_path = QPainterPath()
+            line_path.moveTo(coords[0][0], coords[0][1])
+            for x, y, _ in coords[1:]:
+                line_path.lineTo(x, y)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(line_color, 2.0))
+            painter.drawPath(line_path)
+
+        dot_colors = {
+            "win": "#4ade80",
+            "loss": "#f87171",
+            "draw": "#fbbf24",
+        }
+        r_px = 4.0 if n <= 45 else 2.5
+        outline = QPen(QColor(c["console_bg"]), 1.2)
+        for x, y, rec in coords:
+            painter.setPen(outline)
+            painter.setBrush(QColor(dot_colors.get(rec.result, c["muted"])))
+            painter.drawEllipse(QPointF(x, y), r_px, r_px)
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.position()
+        best: Optional[Tuple[float, GameRecord, str]] = None
+        for x, y, rec, speed in self._hit_points:
+            d2 = (x - pos.x()) ** 2 + (y - pos.y()) ** 2
+            if d2 <= 100.0 and (best is None or d2 < best[0]):
+                best = (d2, rec, speed)
+        if best is not None:
+            rec, speed = best[1], best[2]
+            delta = f" ({rec.rating_delta:+d})" if rec.rating_delta is not None else ""
+            opp = f" vs {rec.opp_rating}" if rec.opp_rating is not None else ""
+            acct = f" ({rec.account})" if rec.account else ""
+            speed_lbl = _SPEED_LABELS.get(speed, speed.capitalize())
+            tip = (
+                f"{rec.started_dt.strftime('%Y-%m-%d %H:%M')}  •  {rec.site}{acct} • {speed_lbl}\n"
+                f"{rec.result.capitalize()} ({rec.side.capitalize()}, {rec.time_control or '—'})\n"
+                f"Rating: {rec.self_rating}{delta}{opp}"
+            )
+            QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+        else:
+            QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+
+class HistoryTab(QWidget):
     """Displays locally recorded games, rating progression, and local Chrome URLs."""
 
     def __init__(
         self,
-        parent: tk.Widget,
-        colors: Dict[str, str],
         get_extra_profile_dirs: Callable[[], List[str]],
         history_file: Path = DEFAULT_HISTORY_FILE,
+        parent: Optional[QWidget] = None,
     ) -> None:
-        super().__init__(parent, padding=10)
-        self.colors = colors
+        super().__init__(parent)
         self.get_extra_profile_dirs = get_extra_profile_dirs
         self.history_file = history_file
 
         self._all_records: List[GameRecord] = []
         self._filtered_records: List[GameRecord] = []
-        self._row_to_record: Dict[str, GameRecord] = {}
+        self._row_records: List[GameRecord] = []
+        self._speeds: Dict[str, str] = {}
         self._last_mtime: float = -1.0
 
-        self.var_site_filter = tk.StringVar(value="All Sites")
-        self.var_range_filter = tk.StringVar(value="All Time")
-
-        self._style_treeview()
         self._build_ui()
         self.refresh()
-        self._poll_history_file()
 
-    def _style_treeview(self) -> None:
-        style = ttk.Style(self)
-        c = self.colors
-        style.configure(
-            "History.Treeview",
-            background=c["console_bg"],
-            fieldbackground=c["console_bg"],
-            foreground=c["fg"],
-            bordercolor=c["border"],
-            rowheight=24,
-            font=("DejaVu Sans", 9),
-        )
-        style.configure(
-            "History.Treeview.Heading",
-            background=c["panel_alt"],
-            foreground=c["fg"],
-            bordercolor=c["border"],
-            font=("DejaVu Sans", 9, "bold"),
-            padding=(6, 4),
-        )
-        style.map(
-            "History.Treeview",
-            background=[("selected", c["accent"])],
-            foreground=[("selected", "#ffffff")],
-        )
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll_history_file)
+        self._poll_timer.start(3000)
 
     def _build_ui(self) -> None:
-        c = self.colors
+        root = QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 4)
+        root.setSpacing(10)
 
-        # ---- Top filter & action bar ----
-        bar = ttk.Frame(self)
-        bar.pack(fill=tk.X, pady=(0, 8))
+        # ---- Filter & action bar ----
+        bar = QHBoxLayout()
+        bar.setSpacing(8)
 
-        ttk.Label(bar, text="Site:").pack(side=tk.LEFT)
-        cmb_site = ttk.Combobox(
-            bar,
-            textvariable=self.var_site_filter,
-            values=["All Sites", "lichess", "chess_com"],
-            state="readonly",
-            width=11,
+        lbl_site = QLabel("Site")
+        lbl_site.setObjectName("FieldLabel")
+        bar.addWidget(lbl_site)
+
+        self.cmb_site = QComboBox()
+        self.cmb_site.addItems(["All Sites", "lichess", "chess_com"])
+        self.cmb_site.setFixedWidth(112)
+        self.cmb_site.currentIndexChanged.connect(self._apply_filters)
+        bar.addWidget(self.cmb_site)
+
+        lbl_speed = QLabel("Speed")
+        lbl_speed.setObjectName("FieldLabel")
+        bar.addWidget(lbl_speed)
+
+        self.cmb_speed = QComboBox()
+        self.cmb_speed.addItems(["All Speeds", "Bullet", "Blitz", "Rapid", "Classical"])
+        self.cmb_speed.setFixedWidth(112)
+        self.cmb_speed.currentIndexChanged.connect(self._apply_filters)
+        bar.addWidget(self.cmb_speed)
+
+        self.lbl_account = QLabel("Account")
+        self.lbl_account.setObjectName("FieldLabel")
+        self.lbl_account.setVisible(False)
+        bar.addWidget(self.lbl_account)
+
+        self.cmb_account = QComboBox()
+        self.cmb_account.addItems(["All Accounts"])
+        self.cmb_account.setFixedWidth(124)
+        self.cmb_account.setVisible(False)
+        self.cmb_account.currentIndexChanged.connect(self._apply_filters)
+        bar.addWidget(self.cmb_account)
+
+        lbl_range = QLabel("Range")
+        lbl_range.setObjectName("FieldLabel")
+        bar.addWidget(lbl_range)
+
+        self.cmb_range = QComboBox()
+        self.cmb_range.addItems(["All Time", "Today", "Last 24h", "Last 7d"])
+        self.cmb_range.setFixedWidth(108)
+        self.cmb_range.currentIndexChanged.connect(self._apply_filters)
+        bar.addWidget(self.cmb_range)
+
+        btn_refresh = QPushButton("↻ Refresh")
+        btn_refresh.setObjectName("SmallButton")
+        btn_refresh.clicked.connect(self.refresh)
+        bar.addWidget(btn_refresh)
+
+        bar.addStretch(1)
+
+        btn_open = QPushButton("Open URL")
+        btn_open.setObjectName("SmallButton")
+        btn_open.clicked.connect(self._open_selected_url)
+        bar.addWidget(btn_open)
+
+        btn_copy = QPushButton("Copy URL")
+        btn_copy.setObjectName("SmallButton")
+        btn_copy.clicked.connect(self._copy_selected_url)
+        bar.addWidget(btn_copy)
+
+        btn_export = QPushButton("Export CSV")
+        btn_export.setObjectName("SmallButton")
+        btn_export.clicked.connect(self._export_csv)
+        bar.addWidget(btn_export)
+
+        root.addLayout(bar)
+
+        # ---- KPI summary row ----
+        kpi_row = QHBoxLayout()
+        kpi_row.setSpacing(10)
+        self.lbl_kpi_games = self._make_kpi_card(kpi_row, "Games")
+        self.lbl_kpi_wdl = self._make_kpi_card(kpi_row, "Record (W–D–L)")
+        self.lbl_kpi_delta = self._make_kpi_card(kpi_row, "Net Rating Δ")
+        self.lbl_kpi_rating = self._make_kpi_card(kpi_row, "Latest Rating")
+        root.addLayout(kpi_row)
+
+        # ---- Rating progression card ----
+        chart_card = Card(
+            "Rating Progression",
+            subtitle="Separated by site × account × speed (hover points for details)",
         )
-        cmb_site.pack(side=tk.LEFT, padx=(6, 12))
-        cmb_site.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
+        self.chart = _RatingChartWidget()
+        chart_card.body.addWidget(self.chart)
+        root.addWidget(chart_card)
 
-        ttk.Label(bar, text="Range:").pack(side=tk.LEFT)
-        cmb_range = ttk.Combobox(
-            bar,
-            textvariable=self.var_range_filter,
-            values=["All Time", "Today", "Last 24h", "Last 7d"],
-            state="readonly",
-            width=10,
-        )
-        cmb_range.pack(side=tk.LEFT, padx=(6, 12))
-        cmb_range.bind("<<ComboboxSelected>>", lambda _e: self._apply_filters())
+        # ---- Games table ----
+        self.table = QTableWidget(0, 11)
+        self.table.setHorizontalHeaderLabels([
+            "Date / Time",
+            "Site",
+            "Side",
+            "TC",
+            "Result",
+            "Rating",
+            "Δ",
+            "Opp",
+            "Moves",
+            "Mode",
+            "Game URL (double-click to open)",
+        ])
+        self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(26)
+        self.table.doubleClicked.connect(lambda _idx: self._open_selected_url())
 
-        ttk.Button(bar, text="↻ Refresh", style="Small.TButton", command=self.refresh).pack(side=tk.LEFT, padx=(0, 6))
+        hdr = self.table.horizontalHeader()
+        widths = [148, 78, 66, 68, 70, 66, 54, 66, 58, 94]
+        for col, w in enumerate(widths):
+            hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
+            self.table.setColumnWidth(col, w)
+        hdr.setSectionResizeMode(10, QHeaderView.ResizeMode.Stretch)
 
-        ttk.Button(bar, text="Export CSV", style="Small.TButton", command=self._export_csv).pack(side=tk.RIGHT)
-        ttk.Button(bar, text="Copy URL", style="Small.TButton", command=self._copy_selected_url).pack(
-            side=tk.RIGHT, padx=(0, 6)
-        )
-        ttk.Button(bar, text="Open URL", style="Small.TButton", command=self._open_selected_url).pack(
-            side=tk.RIGHT, padx=(0, 6)
-        )
+        root.addWidget(self.table, 1)
 
-        # ---- KPI Summary Cards ----
-        kpi_row = ttk.Frame(self)
-        kpi_row.pack(fill=tk.X, pady=(0, 8))
-        for i in range(4):
-            kpi_row.columnconfigure(i, weight=1)
+    def _make_kpi_card(self, parent_layout: QHBoxLayout, title: str) -> QLabel:
+        frame = QFrame()
+        frame.setObjectName("KpiCard")
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(12, 9, 12, 9)
+        lay.setSpacing(3)
 
-        self.lbl_kpi_games = self._make_kpi_card(kpi_row, 0, "Games")
-        self.lbl_kpi_wdl = self._make_kpi_card(kpi_row, 1, "Record (W-D-L)")
-        self.lbl_kpi_delta = self._make_kpi_card(kpi_row, 2, "Net Rating Δ")
-        self.lbl_kpi_rating = self._make_kpi_card(kpi_row, 3, "Latest Rating")
+        lbl_t = QLabel(title)
+        lbl_t.setObjectName("KpiTitle")
+        lay.addWidget(lbl_t)
 
-        # ---- Rating Progression Canvas ----
-        chart_frame = ttk.LabelFrame(self, text=" Rating Progression (100% Local) ", padding=6)
-        chart_frame.pack(fill=tk.X, pady=(0, 8))
-        self.canvas = tk.Canvas(
-            chart_frame,
-            height=135,
-            bg=c["console_bg"],
-            highlightthickness=0,
-        )
-        self.canvas.pack(fill=tk.X, expand=True)
-        self.canvas.bind("<Configure>", lambda _e: self._draw_chart())
+        lbl_v = QLabel("—")
+        lbl_v.setObjectName("KpiValue")
+        lay.addWidget(lbl_v)
 
-        # ---- Games Table ----
-        table_frame = ttk.Frame(self)
-        table_frame.pack(fill=tk.BOTH, expand=True)
-
-        columns = ("time", "site", "side", "tc", "result", "rating", "delta", "opp", "moves", "mode", "url")
-        self.tree = ttk.Treeview(
-            table_frame,
-            columns=columns,
-            show="headings",
-            style="History.Treeview",
-            selectmode="browse",
-        )
-
-        headings = {
-            "time": ("Date / Time", 122, tk.W),
-            "site": ("Site", 74, tk.W),
-            "side": ("Side", 54, tk.CENTER),
-            "tc": ("TC", 48, tk.CENTER),
-            "result": ("Result", 66, tk.CENTER),
-            "rating": ("Rating", 60, tk.E),
-            "delta": ("Δ", 46, tk.E),
-            "opp": ("Opp", 60, tk.E),
-            "moves": ("Moves", 52, tk.E),
-            "mode": ("Mode", 82, tk.CENTER),
-            "url": ("Game URL (double-click to open)", 260, tk.W),
-        }
-        for col, (text, width, anchor) in headings.items():
-            self.tree.heading(col, text=text, anchor=anchor)
-            self.tree.column(col, width=width, minwidth=40, anchor=anchor, stretch=(col == "url"))
-
-        self.tree.tag_configure("win", foreground="#4ade80")
-        self.tree.tag_configure("loss", foreground="#f87171")
-        self.tree.tag_configure("draw", foreground="#fbbf24")
-        self.tree.tag_configure("unknown", foreground=c["muted"])
-
-        scroll = ttk.Scrollbar(table_frame, orient=tk.VERTICAL, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=scroll.set)
-        self.tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
-
-        self.tree.bind("<Double-1>", lambda _e: self._open_selected_url())
-
-    def _make_kpi_card(self, parent: ttk.Frame, col: int, title: str) -> tk.Label:
-        c = self.colors
-        frame = tk.Frame(
-            parent,
-            bg=c["panel"],
-            highlightthickness=1,
-            highlightbackground=c["border"],
-            padx=10,
-            pady=6,
-        )
-        frame.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 6, 0))
-        tk.Label(frame, text=title, bg=c["panel"], fg=c["muted"], font=("DejaVu Sans", 8)).pack(anchor=tk.W)
-        val = tk.Label(frame, text="—", bg=c["panel"], fg=c["fg"], font=("DejaVu Sans", 11, "bold"))
-        val.pack(anchor=tk.W, pady=(2, 0))
-        return val
+        parent_layout.addWidget(frame, 1)
+        return lbl_v
 
     # ------------------------------------------------------------------
-    # Data Loading & Rendering
+    # Data loading & rendering
     # ------------------------------------------------------------------
 
     def refresh(self) -> None:
@@ -202,7 +520,30 @@ class HistoryTab(ttk.Frame):
             enrich_urls=True,
             extra_profile_dirs=extra_dirs,
         )
+        self._speeds = resolve_record_speeds(self._all_records)
+        self._sync_account_filter()
         self._apply_filters()
+
+    def _sync_account_filter(self) -> None:
+        accounts = sorted({r.account for r in self._all_records if r.account})
+        has_named = len(accounts) > 0
+        has_default = any(not r.account for r in self._all_records)
+        show = len(accounts) > 1 or (has_named and has_default)
+
+        prev = self.cmb_account.currentText()
+        self.cmb_account.blockSignals(True)
+        self.cmb_account.clear()
+        self.cmb_account.addItem("All Accounts")
+        if has_default and has_named:
+            self.cmb_account.addItem("(default)")
+        for acct in accounts:
+            self.cmb_account.addItem(acct)
+        idx = self.cmb_account.findText(prev)
+        self.cmb_account.setCurrentIndex(idx if idx >= 0 else 0)
+        self.cmb_account.blockSignals(False)
+
+        self.lbl_account.setVisible(show)
+        self.cmb_account.setVisible(show)
 
     def _poll_history_file(self) -> None:
         try:
@@ -211,11 +552,12 @@ class HistoryTab(ttk.Frame):
                 self.refresh()
         except OSError:
             pass
-        self.after(3000, self._poll_history_file)
 
     def _apply_filters(self) -> None:
-        site_f = self.var_site_filter.get()
-        range_f = self.var_range_filter.get()
+        site_f = self.cmb_site.currentText()
+        speed_f = self.cmb_speed.currentText().lower()
+        acct_f = self.cmb_account.currentText()
+        range_f = self.cmb_range.currentText()
         now = time.time()
 
         min_ts = 0.0
@@ -231,6 +573,13 @@ class HistoryTab(ttk.Frame):
         for rec in self._all_records:
             if site_f != "All Sites" and rec.site != site_f:
                 continue
+            if speed_f != "all speeds" and self._speeds.get(rec.game_id, "unknown") != speed_f:
+                continue
+            if acct_f == "(default)":
+                if rec.account:
+                    continue
+            elif acct_f != "All Accounts" and rec.account != acct_f:
+                continue
             if rec.started_at < min_ts:
                 continue
             filtered.append(rec)
@@ -238,10 +587,10 @@ class HistoryTab(ttk.Frame):
         self._filtered_records = filtered
         self._render_kpis()
         self._render_table()
-        self._draw_chart()
+        self.chart.set_records(self._filtered_records, self._speeds)
 
     def _render_kpis(self) -> None:
-        c = self.colors
+        c = COLORS
         recs = self._filtered_records
         total = len(recs)
         caps_cnt = sum(1 for r in recs if r.caps_lock_used)
@@ -252,253 +601,126 @@ class HistoryTab(ttk.Frame):
         decided = wins + draws + losses
 
         games_txt = f"{total}" + (f"  ({caps_cnt} Caps)" if caps_cnt else "")
-        self.lbl_kpi_games.configure(text=games_txt, fg=c["fg"])
+        self.lbl_kpi_games.setText(games_txt)
+        self.lbl_kpi_games.setStyleSheet(f"color: {c['fg']};")
 
         if decided > 0:
             pct = 100.0 * (wins + 0.5 * draws) / decided
-            self.lbl_kpi_wdl.configure(text=f"{wins}-{draws}-{losses} ({pct:.0f}%)", fg=c["fg"])
+            self.lbl_kpi_wdl.setText(f"{wins}–{draws}–{losses}  ({pct:.0f}%)")
+            self.lbl_kpi_wdl.setStyleSheet(f"color: {c['fg']};")
         else:
-            self.lbl_kpi_wdl.configure(text="0-0-0", fg=c["muted"])
+            self.lbl_kpi_wdl.setText("0–0–0")
+            self.lbl_kpi_wdl.setStyleSheet(f"color: {c['muted']};")
 
         rated = [r for r in recs if r.self_rating is not None]
         if rated:
-            latest = rated[-1].self_rating
-            assert latest is not None
-            lo = min(r.self_rating for r in rated if r.self_rating is not None)
-            hi = max(r.self_rating for r in rated if r.self_rating is not None)
-            self.lbl_kpi_rating.configure(text=f"{latest}  ({lo}–{hi})", fg=c["fg"])
+            pools: Dict[Tuple[str, str, str], List[GameRecord]] = {}
+            for r in rated:
+                key = (r.site or "unknown", r.account or "", self._speeds.get(r.game_id, "unknown"))
+                pools.setdefault(key, []).append(r)
 
-            deltas = [r.rating_delta for r in recs if r.rating_delta is not None]
-            if deltas:
-                net = sum(deltas)
-                sign = "+" if net > 0 else ""
-                color = "#4ade80" if net > 0 else ("#f87171" if net < 0 else c["fg"])
-                self.lbl_kpi_delta.configure(text=f"{sign}{net}", fg=color)
-            elif len(rated) >= 2 and rated[0].self_rating is not None:
-                net = latest - rated[0].self_rating
-                sign = "+" if net > 0 else ""
-                color = "#4ade80" if net > 0 else ("#f87171" if net < 0 else c["fg"])
-                self.lbl_kpi_delta.configure(text=f"{sign}{net}", fg=color)
+            if len(pools) == 1:
+                pts = next(iter(pools.values()))
+                latest = pts[-1].self_rating
+                assert latest is not None
+                lo = min(r.self_rating for r in pts if r.self_rating is not None)
+                hi = max(r.self_rating for r in pts if r.self_rating is not None)
+                self.lbl_kpi_rating.setText(f"{latest}  ({lo}–{hi})")
+                self.lbl_kpi_rating.setStyleSheet(f"color: {c['fg']};")
             else:
-                self.lbl_kpi_delta.configure(text="—", fg=c["muted"])
+                parts = []
+                for (_site, _acct, spd), pts in pools.items():
+                    parts.append(f"{_SPEED_LABELS.get(spd, spd)} {pts[-1].self_rating}")
+                summary = "  •  ".join(parts[:2])
+                if len(parts) > 2:
+                    summary += f"  +{len(parts) - 2}"
+                self.lbl_kpi_rating.setText(summary)
+                self.lbl_kpi_rating.setStyleSheet(f"color: {c['fg']}; font-size: 13px; font-weight: 700;")
+
+            # Sum net rating change per pool (never subtracting across different pools)
+            pool_nets: List[int] = []
+            for pts in pools.values():
+                deltas = [r.rating_delta for r in pts if r.rating_delta is not None]
+                if deltas:
+                    pool_nets.append(sum(deltas))
+                elif len(pts) >= 2 and pts[0].self_rating is not None and pts[-1].self_rating is not None:
+                    pool_nets.append(pts[-1].self_rating - pts[0].self_rating)
+
+            if pool_nets:
+                net = sum(pool_nets)
+                sign = "+" if net > 0 else ""
+                color = "#4ade80" if net > 0 else ("#f87171" if net < 0 else c["fg"])
+                self.lbl_kpi_delta.setText(f"{sign}{net}")
+                self.lbl_kpi_delta.setStyleSheet(f"color: {color};")
+            else:
+                self.lbl_kpi_delta.setText("—")
+                self.lbl_kpi_delta.setStyleSheet(f"color: {c['muted']};")
         else:
-            self.lbl_kpi_rating.configure(text="—", fg=c["muted"])
-            self.lbl_kpi_delta.configure(text="—", fg=c["muted"])
+            self.lbl_kpi_rating.setText("—")
+            self.lbl_kpi_rating.setStyleSheet(f"color: {c['muted']};")
+            self.lbl_kpi_delta.setText("—")
+            self.lbl_kpi_delta.setStyleSheet(f"color: {c['muted']};")
 
     def _render_table(self) -> None:
-        for item in self.tree.get_children():
-            self.tree.delete(item)
-        self._row_to_record.clear()
+        self._row_records = list(reversed(self._filtered_records))
+        self.table.setRowCount(len(self._row_records))
 
-        # Most recent games first
-        for rec in reversed(self._filtered_records):
-            ts_str = rec.started_dt.strftime("%Y-%m-%d %H:%M")
-            delta_str = ""
-            if rec.rating_delta is not None:
-                delta_str = f"{rec.rating_delta:+d}"
-            mode_str = "Caps Lock" if rec.caps_lock_used else "Bot"
-            res_str = rec.result.capitalize()
-            tag = rec.result if rec.result in ("win", "loss", "draw") else "unknown"
-
-            iid = self.tree.insert(
-                "",
-                tk.END,
-                values=(
-                    ts_str,
-                    rec.site,
-                    rec.side.capitalize(),
-                    rec.time_control or "—",
-                    res_str,
-                    rec.self_rating if rec.self_rating is not None else "—",
-                    delta_str or "—",
-                    rec.opp_rating if rec.opp_rating is not None else "—",
-                    rec.bot_moves,
-                    mode_str,
-                    rec.url or "—",
-                ),
-                tags=(tag,),
-            )
-            self._row_to_record[iid] = rec
-
-    def _draw_chart(self) -> None:
-        cv = self.canvas
-        cv.delete("all")
-        c = self.colors
-
-        w = cv.winfo_width()
-        h = cv.winfo_height()
-        if w < 50:
-            w = 800
-        if h < 50:
-            h = 135
-
-        rated = [r for r in self._filtered_records if r.self_rating is not None]
-        if not rated:
-            cv.create_text(
-                w // 2,
-                h // 2,
-                text="No rated games recorded yet — finished games will appear here automatically.",
-                fill=c["muted"],
-                font=("DejaVu Sans", 9),
-            )
-            return
-
-        # Group rated games by site so Lichess and Chess.com never mix on one Y-axis.
-        by_site: Dict[str, List[GameRecord]] = {}
-        for rec in rated:
-            by_site.setdefault(rec.site or "unknown", []).append(rec)
-
-        site_order = [s for s in ("lichess", "chess_com") if s in by_site]
-        for s in by_site:
-            if s not in site_order:
-                site_order.append(s)
-
-        num_panels = len(site_order)
-        gap = 12 if num_panels > 1 else 0
-        panel_w = (w - gap * (num_panels - 1)) / num_panels
-
-        site_titles = {"lichess": "Lichess", "chess_com": "Chess.com"}
-        site_line_colors = {"lichess": "#3b82f6", "chess_com": "#22c55e"}
-
-        for idx, site in enumerate(site_order):
-            x0 = idx * (panel_w + gap)
-            x1 = x0 + panel_w
-            if idx > 0:
-                sep_x = x0 - gap / 2
-                cv.create_line(sep_x, 6, sep_x, h - 6, fill=c["border"])
-            self._draw_site_subplot(
-                cv=cv,
-                x0=x0,
-                x1=x1,
-                h=h,
-                title=site_titles.get(site, site),
-                line_color=site_line_colors.get(site, c["accent"]),
-                points=by_site[site],
-            )
-
-    @staticmethod
-    def _nice_y_bounds(ratings: List[int]) -> tuple[int, int, List[int]]:
-        """Compute clean rounded (lo, hi, ticks) for a rating Y-axis."""
-        r_min = min(ratings)
-        r_max = max(ratings)
-        span = r_max - r_min
-        if span == 0:
-            step = 10
-            mid = int(round(r_min / step)) * step
-            lo = mid - step
-            hi = mid + step
-            return lo, hi, [lo, mid, hi]
-
-        # Choose a clean tick step that yields 3-4 ticks
-        raw_step = max(span / 2.0, 5.0)
-        for cand in (5, 10, 20, 25, 50, 100, 200):
-            if cand >= raw_step:
-                step = cand
-                break
-        else:
-            step = int(((raw_step + 99) // 100) * 100)
-
-        lo = (r_min // step) * step
-        hi = ((r_max + step - 1) // step) * step
-        if hi == lo:
-            hi = lo + step
-        if (hi - lo) == step:
-            # Add one tick of breathing room when span fits inside a single step
-            lo -= step // 2
-            hi += step // 2
-            ticks = [lo, (lo + hi) // 2, hi]
-            return lo, hi, ticks
-
-        ticks = list(range(lo, hi + 1, step))
-        if len(ticks) > 5:
-            ticks = [lo, (lo + hi) // 2, hi]
-        return lo, hi, ticks
-
-    def _draw_site_subplot(
-        self,
-        cv: tk.Canvas,
-        x0: float,
-        x1: float,
-        h: float,
-        title: str,
-        line_color: str,
-        points: List[GameRecord],
-    ) -> None:
-        c = self.colors
-        pad_l, pad_r, pad_t, pad_b = 64, 16, 24, 16
-        plot_l = x0 + pad_l
-        plot_r = x1 - pad_r
-        plot_w = max(10.0, plot_r - plot_l)
-        plot_h = max(10.0, h - pad_t - pad_b)
-
-        ratings = [int(r.self_rating) for r in points if r.self_rating is not None]
-        lo, hi, ticks = self._nice_y_bounds(ratings)
-
-        # Subplot title with latest rating
-        latest = ratings[-1]
-        cv.create_text(
-            plot_l,
-            10,
-            text=f"{title}  (latest: {latest}, n={len(points)})",
-            anchor=tk.W,
-            fill=c["fg"],
-            font=("DejaVu Sans", 8, "bold"),
-        )
-
-        # Horizontal gridlines & clean Y-axis labels
-        y_span = max(1, hi - lo)
-        for val in ticks:
-            frac = (val - lo) / y_span
-            y = pad_t + plot_h * (1.0 - frac)
-            cv.create_line(plot_l, y, plot_r, y, fill=c["panel_alt"], dash=(2, 4))
-            cv.create_text(
-                plot_l - 8,
-                y,
-                text=str(val),
-                anchor=tk.E,
-                fill=c["muted"],
-                font=("DejaVu Sans", 8),
-            )
-
-        # Plot polyline & outcome-coloured dots
-        coords = []
-        n = len(points)
-        for idx, rec in enumerate(points):
-            assert rec.self_rating is not None
-            x = plot_l + (plot_w * 0.5 if n == 1 else plot_w * idx / (n - 1))
-            y = pad_t + plot_h * (1.0 - (rec.self_rating - lo) / y_span)
-            coords.append((x, y, rec))
-
-        if len(coords) >= 2:
-            flat = [v for x, y, _ in coords for v in (x, y)]
-            cv.create_line(*flat, fill=line_color, width=2)
-
-        dot_colors = {
-            "win": "#4ade80",
-            "loss": "#f87171",
-            "draw": "#fbbf24",
+        result_colors = {
+            "win": QColor("#4ade80"),
+            "loss": QColor("#f87171"),
+            "draw": QColor("#fbbf24"),
         }
-        for x, y, rec in coords:
-            fill = dot_colors.get(rec.result, c["muted"])
-            r_px = 4.0 if n <= 40 else 2.5
-            cv.create_oval(x - r_px, y - r_px, x + r_px, y + r_px, fill=fill, outline=c["console_bg"], width=1)
+        muted_col = QColor(COLORS["muted"])
+        right_cols = {5, 6, 7, 8}
+        center_cols = {2, 3, 4, 9}
+
+        for row, rec in enumerate(self._row_records):
+            delta_str = f"{rec.rating_delta:+d}" if rec.rating_delta is not None else "—"
+            vals = [
+                rec.started_dt.strftime("%Y-%m-%d %H:%M"),
+                rec.site,
+                rec.side.capitalize(),
+                rec.time_control or "—",
+                rec.result.capitalize(),
+                str(rec.self_rating) if rec.self_rating is not None else "—",
+                delta_str,
+                str(rec.opp_rating) if rec.opp_rating is not None else "—",
+                str(rec.bot_moves),
+                "Caps Lock" if rec.caps_lock_used else "Bot",
+                rec.url or "—",
+            ]
+            row_color = result_colors.get(rec.result, muted_col)
+            for col, text in enumerate(vals):
+                item = QTableWidgetItem(text)
+                if col in right_cols:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                elif col in center_cols:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                else:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+                if col in (4, 6):
+                    item.setForeground(row_color)
+                elif col == 10 and not rec.url:
+                    item.setForeground(muted_col)
+                self.table.setItem(row, col, item)
 
     # ------------------------------------------------------------------
     # Actions
     # ------------------------------------------------------------------
 
     def _selected_record(self) -> Optional[GameRecord]:
-        sel = self.tree.selection()
-        if not sel:
-            return None
-        return self._row_to_record.get(sel[0])
+        row = self.table.currentRow()
+        if 0 <= row < len(self._row_records):
+            return self._row_records[row]
+        return None
 
     def _open_selected_url(self) -> None:
         rec = self._selected_record()
         if rec is None:
             return
         if not rec.url:
-            messagebox.showinfo(
+            QMessageBox.information(
+                self,
                 "No URL Matched",
                 "No local Chrome History URL was matched for this game.\n"
                 "Make sure Chrome has flushed its History (or click Refresh).",
@@ -510,17 +732,17 @@ class HistoryTab(ttk.Frame):
         rec = self._selected_record()
         if rec is None or not rec.url:
             return
-        self.clipboard_clear()
-        self.clipboard_append(rec.url)
+        QApplication.clipboard().setText(rec.url)
 
     def _export_csv(self) -> None:
         if not self._filtered_records:
-            messagebox.showinfo("Export CSV", "No games to export.")
+            QMessageBox.information(self, "Export CSV", "No games to export.")
             return
-        path = filedialog.asksaveasfilename(
-            title="Export Game History to CSV",
-            defaultextension=".csv",
-            filetypes=[("CSV Files", "*.csv"), ("All Files", "*.*")],
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Game History to CSV",
+            "",
+            "CSV Files (*.csv);;All Files (*)",
         )
         if not path:
             return
@@ -528,6 +750,7 @@ class HistoryTab(ttk.Frame):
             "started_at",
             "ended_at",
             "site",
+            "account",
             "side",
             "time_control",
             "result",
@@ -547,4 +770,8 @@ class HistoryTab(ttk.Frame):
                 row["started_at"] = rec.started_dt.isoformat(timespec="seconds")
                 row["ended_at"] = datetime.fromtimestamp(rec.ended_at).isoformat(timespec="seconds")
                 writer.writerow({k: row.get(k, "") for k in fieldnames})
-        messagebox.showinfo("Export CSV", f"Exported {len(self._filtered_records)} games to {path}")
+        QMessageBox.information(
+            self,
+            "Export CSV",
+            f"Exported {len(self._filtered_records)} games to {path}",
+        )

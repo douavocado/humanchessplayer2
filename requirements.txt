@@ -21,3 +21,4 @@ pytesseract>=0.3.13
 fastgrab>=0.0.1; sys_platform == "linux"
 cairosvg>=2.7.0
 humancursor>=0.0.1
+PySide6>=6.8.0
