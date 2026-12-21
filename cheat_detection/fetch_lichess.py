@@ -12,10 +12,15 @@ import argparse
 import os
 import re
 import urllib.request
-from typing import Callable, Optional
+from typing import Callable, Optional, Sequence
 
 _API = "https://lichess.org/api/games/user/{user}"
+_EXPORT_IDS_API = "https://lichess.org/api/games/export/_ids"
 _TC_HEADER_RE = re.compile(r'^\[TimeControl\s+"(\d+)(?:\+(\d+))?"\]', re.M)
+_LICHESS_ID_RE = re.compile(
+    r"(?:https?://lichess\.org/(?:game/)?)?([A-Za-z0-9]{8})(?:[A-Za-z0-9]{4})?(?:/(?:white|black))?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
 
 
 def parse_time_control(tc: str) -> tuple[int, int]:
@@ -52,6 +57,8 @@ def fetch_user_games(
     rated: bool = True,
     clocks: bool = True,
     time_control: Optional[str] = None,
+    since: Optional[float] = None,
+    until: Optional[float] = None,
     on_log: Optional[Callable[[str], None]] = None,
 ) -> int:
     """Stream a user's games to ``out_path`` as PGN. Returns games written.
@@ -61,6 +68,7 @@ def fetch_user_games(
     the API can't filter that server-side, so up to ``max_games`` games of
     ``perf_type`` are downloaded and non-matching ones discarded locally
     (60+0 and 30+0 pacing differ ~2x, so mixing them muddies timing features).
+    ``since`` / ``until`` are optional Unix timestamps in seconds.
     """
     def log(msg: str) -> None:
         if on_log:
@@ -76,6 +84,10 @@ def fetch_user_games(
         ("opening", "false"),
         ("max", str(max_games)),
     ]
+    if since is not None:
+        params.append(("since", str(int(since * 1000))))
+    if until is not None:
+        params.append(("until", str(int(until * 1000))))
     query = "&".join(f"{k}={v}" for k, v in params)
     url = f"{_API.format(user=username)}?{query}"
 
@@ -111,6 +123,99 @@ def fetch_user_games(
     if dropped and written < max_games:
         log(f"Note: only {written}/{max_games} matched {time_control}; "
             f"raise the fetch cap to download more candidates.")
+    return written
+
+
+def extract_lichess_game_id(url_or_id: str) -> Optional[str]:
+    """Extract an 8-character Lichess game ID from a URL or raw ID."""
+    s = (url_or_id or "").strip()
+    if not s:
+        return None
+    m = _LICHESS_ID_RE.match(s)
+    return m.group(1) if m else None
+
+
+def fetch_games_by_ids(
+    game_ids: Sequence[str],
+    out_path: str,
+    clocks: bool = True,
+    time_control: Optional[str] = None,
+    on_log: Optional[Callable[[str], None]] = None,
+    _post_ids: Optional[Callable[[list[str]], str]] = None,
+) -> int:
+    """Export specific Lichess games by ID (or URL) as PGN with clocks.
+
+    Uses ``POST https://lichess.org/api/games/export/_ids`` in batches of up
+    to 300 IDs (Lichess's API limit). Returns the number of games written.
+    """
+    def log(msg: str) -> None:
+        if on_log:
+            on_log(msg)
+
+    tc = parse_time_control(time_control) if time_control else None
+
+    clean_ids: list[str] = []
+    seen: set[str] = set()
+    for raw in game_ids:
+        gid = extract_lichess_game_id(raw)
+        if gid and gid not in seen:
+            seen.add(gid)
+            clean_ids.append(gid)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    if not clean_ids:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write("")
+        log("No Lichess game IDs to export.")
+        return 0
+
+    def _default_post(batch: list[str]) -> str:
+        params = [
+            ("clocks", "true" if clocks else "false"),
+            ("evals", "false"),
+            ("opening", "false"),
+        ]
+        url = f"{_EXPORT_IDS_API}?{'&'.join(f'{k}={v}' for k, v in params)}"
+        req = urllib.request.Request(
+            url,
+            data=",".join(batch).encode("utf-8"),
+            headers={
+                "Accept": "application/x-chess-pgn",
+                "Content-Type": "text/plain",
+                "User-Agent": "humanchessplayer2-cheat_detection",
+            },
+            method="POST",
+        )
+        token = os.environ.get("LICHESS_TOKEN")
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+
+    post_fn = _post_ids or _default_post
+    log(f"Exporting {len(clean_ids)} Lichess games by ID...")
+
+    chunks: list[str] = []
+    batch_size = 300
+    for i in range(0, len(clean_ids), batch_size):
+        batch = clean_ids[i:i + batch_size]
+        text = post_fn(batch)
+        if text.strip():
+            chunks.append(text if text.endswith("\n\n") else text.rstrip() + "\n\n")
+
+    combined = "".join(chunks)
+    if tc is not None:
+        filtered, written, dropped = _filter_pgn_by_tc(combined, tc)
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(filtered)
+        log(f"Wrote {written} Lichess games at {time_control} -> {out_path} "
+            f"(dropped {dropped} other time controls)")
+        return written
+
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write(combined)
+    written = combined.count("[Event ")
+    log(f"Wrote {written} Lichess games -> {out_path}")
     return written
 
 

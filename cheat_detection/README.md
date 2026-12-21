@@ -175,21 +175,47 @@ If `--baseline` exists it's loaded; otherwise it's built from `--corpus` (the
 slow step) and saved. Pass `--pgn <file>` to skip the Lichess fetch and use a
 local PGN. Fetched games and outputs go under `cheat_detection/runs/`.
 
-### Just download a user's games
+### Just download a user's games (Lichess or Chess.com)
 
 ```bash
+# Lichess (default)
 venv/bin/python -m cheat_detection.analyze fetch-games \
     --user JXu2019 --perf bullet --tc 60+0 --max-games 300 --out bot.pgn
+
+# Chess.com (public monthly archives API, no token required)
+venv/bin/python -m cheat_detection.analyze fetch-games \
+    --user <chesscom_user> --site chess_com --perf bullet --tc 60+0 \
+    --max-games 300 --out cc_bot.pgn
 ```
 
-`--tc` keeps only games at that exact clock. The Lichess API can only filter by
-speed category server-side, so up to `--max-games` games of `--perf` are
-downloaded and non-matching clocks discarded locally — if fewer survive than
-you wanted, raise `--max-games`. The same flag exists on `run` (and as the
-"exact clock" field in the GUI, default `60+0` to match the shipped baseline);
-there the fetched file is cached per-clock as `runs/bot_<user>_<tc>.pgn`.
+`--tc` keeps only games at that exact clock (e.g. `60+0` matches both Lichess's
+`60+0` and Chess.com's `60`). `--since` and `--until` accept ISO dates/times
+(e.g. `2026-12-21`) to slice an account to a specific config/commit window. The
+same flags (`--site`, `--tc`, `--since`, `--until`) work on `run`; fetched files
+are cached under `runs/` per site and clock.
 
-(Set `LICHESS_TOKEN` in the environment to raise the API rate limit.)
+(For Lichess, set `LICHESS_TOKEN` in the environment to raise the API rate limit.)
+
+### Real-game session slicing (`session`)
+
+To evaluate real games played by the bot in specific local sessions (instead of
+mixing configs across an entire account), `session` reads `logs/game_history.jsonl`,
+exports the exact recorded Lichess games by ID (`POST /api/games/export/_ids`)
+and/or Chess.com games by ID + archive window (with `--chesscom-user`),
+auto-infers the bot's username(s) from the fetched PGNs + recorded side, and
+runs the full report (plus `outlier_check` if `--dispersion` is given):
+
+```bash
+venv/bin/python -m cheat_detection.analyze session \
+    --last-sessions 3 --tc 60+0 \
+    --baseline cheat_detection/baselines/bullet_1plus0_2500_2800.json \
+    --dispersion cheat_detection/baselines/dispersion_2500_2800.json \
+    --workers 6 --threads 2
+```
+
+Use `--session <id>` (repeatable), `--since` / `--until`, or `--site {all,lichess,chess_com}`
+to narrow the slice. Standalone PGN export is also available via
+`venv/bin/python -m cheat_detection.fetch_session`.
 
 ### Manual steps
 
@@ -306,15 +332,17 @@ per worker and everything already committed is reused on the next run.
 | `config.py` | tunables (`AnalysisConfig`) |
 | `gui.py` | tkinter GUI (run diagnostics, chart + table view) |
 | `orchestrate.py` | one-call pipeline: fetch → ensure baseline → report |
-| `fetch_lichess.py` | download a Lichess user's games via the API |
+| `fetch_lichess.py` | download a Lichess user's games or batch-export game IDs via the API |
+| `fetch_chesscom.py` | download a Chess.com user's standard games (with clocks) from public monthly archives |
+| `fetch_session.py` | slice `logs/game_history.jsonl` by session/date/site and export exact real bot games |
 | `fetch_corpus.py` | filter a Lichess dump to a rating band + time control |
-| `pgn_loader.py` | PGN → per-move records with elapsed move times |
+| `pgn_loader.py` | PGN → per-move records with elapsed move times (Lichess & Chess.com clocks) |
 | `engine_analysis.py` | Stockfish multi-PV with on-disk cache |
 | `features.py` | per-move + aggregate feature extraction |
 | `pipeline.py` | PGN → analysis → features → per-unit vectors |
 | `baseline.py` | build/load the human reference distribution |
 | `report.py` | compare bot vs. baseline, render markdown/JSON |
-| `analyze.py` | CLI (`baseline` and `report` subcommands) |
+| `analyze.py` | CLI (`run`, `fetch-games`, `session`, `baseline`, `report` subcommands) |
 
 ## Notes & limitations
 

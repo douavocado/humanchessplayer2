@@ -18,10 +18,15 @@ import json
 import os
 import sys
 
+from common.game_history import DEFAULT_HISTORY_FILE
+
 from .baseline import Baseline, build_baseline
 from .config import AnalysisConfig
+from .fetch_chesscom import fetch_chesscom_user_games
 from .fetch_lichess import fetch_user_games
+from .fetch_session import export_session_games, parse_iso_timestamp
 from .orchestrate import DiagnosticSpec, run_diagnostic, save_result
+from .outlier_check import evaluate as evaluate_outliers
 from .parallel import collect_units
 from .pgn_loader import parse_tc_seconds  # re-exported for existing importers
 from .report import build_report
@@ -146,8 +151,20 @@ def cmd_report(args) -> int:
 
 
 def cmd_fetch_games(args) -> int:
-    fetch_user_games(args.user, args.out, max_games=args.max_games,
-                     perf_type=args.perf, time_control=args.tc, on_log=print)
+    since = parse_iso_timestamp(args.since) if args.since else None
+    until = parse_iso_timestamp(args.until) if args.until else None
+    if args.site == "chess_com":
+        fetch_chesscom_user_games(
+            args.user, args.out, max_games=args.max_games,
+            perf_type=args.perf, time_control=args.tc,
+            since=since, until=until, on_log=print,
+        )
+    else:
+        fetch_user_games(
+            args.user, args.out, max_games=args.max_games,
+            perf_type=args.perf, time_control=args.tc,
+            since=since, until=until, on_log=print,
+        )
     return 0
 
 
@@ -156,6 +173,7 @@ def cmd_run(args) -> int:
     spec = DiagnosticSpec(
         username=args.user,
         rating_band=(args.rating[0], args.rating[1]),
+        site=args.site,
         perf=args.perf,
         time_control=args.tc,
         bot_pgn=args.pgn,
@@ -164,6 +182,8 @@ def cmd_run(args) -> int:
         bot_max_games=args.max_games,
         baseline_max_games=args.baseline_max_games,
         fetch_max_games=args.fetch_max_games,
+        since=parse_iso_timestamp(args.since) if args.since else None,
+        until=parse_iso_timestamp(args.until) if args.until else None,
         **_filters_from_args(args),
     )
     workdir = args.workdir or os.path.join(os.path.dirname(__file__), "runs")
@@ -188,18 +208,102 @@ def cmd_run(args) -> int:
     return 0
 
 
+def cmd_session(args) -> int:
+    cfg = _config_from_args(args)
+    baseline = Baseline.from_json(args.baseline)
+    workdir = args.workdir or os.path.join(os.path.dirname(__file__), "runs")
+    os.makedirs(workdir, exist_ok=True)
+    pgn_path = args.out_pgn or os.path.join(workdir, "session_games.pgn")
+
+    exp = export_session_games(
+        pgn_path,
+        history_path=args.history,
+        sessions=args.session,
+        last_sessions=args.last_sessions,
+        since=parse_iso_timestamp(args.since) if args.since else None,
+        until=parse_iso_timestamp(args.until) if args.until else None,
+        site=args.site,
+        time_control=args.tc,
+        chesscom_user=args.chesscom_user,
+        include_aborted=args.include_aborted,
+        on_log=print,
+    )
+    if exp.exported_games == 0:
+        print("No games exported from game_history.jsonl for the given filters.",
+              file=sys.stderr)
+        return 1
+
+    players_list = args.player or exp.inferred_players
+    if not players_list:
+        print("Could not infer bot username from fetched PGNs; pass --player.",
+              file=sys.stderr)
+        return 1
+    print(f"Profiling bot player(s): {', '.join(players_list)}")
+
+    bot_units = collect_units(
+        pgn_path, cfg,
+        player_filter={p.lower() for p in players_list},
+        max_games=args.max_games,
+        min_moves=args.min_moves,
+        on_progress=_progress_printer("session"),
+        **_filters_from_args(args),
+    )
+    if not bot_units:
+        print("No qualifying games after parsing/filtering. Check --min-moves, "
+              "--tc, or --player.", file=sys.stderr)
+        return 1
+
+    md, report_dict = build_report(bot_units, baseline, cfg)
+    out_json = args.out_json
+    if args.dispersion and not out_json:
+        out_json = os.path.join(workdir, "session_report.json")
+    if args.out_md:
+        with open(args.out_md, "w", encoding="utf-8") as fh:
+            fh.write(md)
+        print(f"Wrote markdown report -> {args.out_md}")
+    if out_json:
+        with open(out_json, "w", encoding="utf-8") as fh:
+            json.dump(report_dict, fh, indent=2)
+        print(f"Wrote JSON report -> {out_json}")
+    if not args.out_md and not args.out_json:
+        print(md)
+
+    if args.dispersion and out_json:
+        summary, rows = evaluate_outliers(out_json, args.dispersion)
+        print(
+            f"\nOutlier check ({len(bot_units)} units vs {os.path.basename(args.dispersion)}): "
+            f"z-flags={summary['z_flags']}  "
+            f"player-outlier={summary['player_outliers']}  "
+            f"persistent-bf={summary['persistent_bf']}  "
+            f"mean|player_z|={summary['mean_abs_player_z']:.3f}"
+        )
+        for r in sorted(rows, key=lambda r: -abs(r.get("player_z", 0))):
+            if r.get("OUT") or r.get("PBF") or r.get("Z"):
+                marks = ("Z" if r.get("Z") else " ") + \
+                        ("O" if r.get("OUT") else " ") + \
+                        ("V" if r.get("PBF") else " ")
+                pz = r.get("player_z")
+                pz_s = f"{pz:+.2f}" if pz is not None else "  n/a"
+                print(f"  [{marks}] {r['key']:<28} player_z={pz_s}  bot={r['bot']:.4g}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cheat_detection.analyze",
                                      description="Human-likeness diagnostic for the bot")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     prun = sub.add_parser("run", help="one-shot: fetch games -> ensure baseline -> report")
-    prun.add_argument("--user", required=True, help="Lichess account of the bot")
+    prun.add_argument("--user", required=True, help="Lichess or Chess.com account of the bot")
+    prun.add_argument("--site", choices=["lichess", "chess_com"], default="lichess",
+                      help="platform to fetch bot games from (default lichess)")
     prun.add_argument("--rating", type=int, nargs=2, required=True, metavar=("MIN", "MAX"))
     prun.add_argument("--perf", default="bullet", help="bullet/blitz/rapid/classical")
     prun.add_argument("--tc", help="exact time control for the bot fetch, e.g. 60+0 "
                                    "(30+0 and 60+0 pacing differ ~2x; keep one clock). "
                                    "Also sets the analysis initial_time if provided.")
+    prun.add_argument("--since", help="fetch games at/after ISO date/time (e.g. 2026-12-21)")
+    prun.add_argument("--until", help="fetch games at/before ISO date/time")
     prun.add_argument("--baseline", required=True, help="baseline JSON (loaded if present, else built)")
     prun.add_argument("--corpus", help="human corpus PGN to build the baseline if it doesn't exist")
     prun.add_argument("--pgn", help="bot PGN (skip fetch; use this file instead)")
@@ -213,12 +317,16 @@ def build_parser() -> argparse.ArgumentParser:
     _add_filter_args(prun)
     prun.set_defaults(func=cmd_run)
 
-    pf = sub.add_parser("fetch-games", help="download a Lichess user's games as PGN")
+    pf = sub.add_parser("fetch-games", help="download a Lichess or Chess.com user's games as PGN")
     pf.add_argument("--user", required=True)
+    pf.add_argument("--site", choices=["lichess", "chess_com"], default="lichess",
+                    help="platform to fetch from (default lichess)")
     pf.add_argument("--out", required=True)
     pf.add_argument("--max-games", type=int, default=300)
     pf.add_argument("--perf", default="bullet")
     pf.add_argument("--tc", help="exact time control to keep, e.g. 60+0")
+    pf.add_argument("--since", help="fetch games at/after ISO date/time")
+    pf.add_argument("--until", help="fetch games at/before ISO date/time")
     pf.set_defaults(func=cmd_fetch_games)
 
     pb = sub.add_parser("baseline", help="build a human baseline from a Lichess dump")
@@ -249,6 +357,36 @@ def build_parser() -> argparse.ArgumentParser:
                          "60+0). Sets the initial clock that long-think and "
                          "time-pressure thresholds derive from.")
     pr.set_defaults(func=cmd_report)
+
+    ps = sub.add_parser(
+        "session",
+        help="export and report real bot games from logs/game_history.jsonl",
+    )
+    ps.add_argument("--history", default=str(DEFAULT_HISTORY_FILE),
+                    help="path to game_history.jsonl")
+    ps.add_argument("--session", action="append",
+                    help="session ID or directory (repeatable)")
+    ps.add_argument("--last-sessions", type=int,
+                    help="include the N most recent sessions in game_history.jsonl")
+    ps.add_argument("--since", help="include games started at/after ISO date/time")
+    ps.add_argument("--until", help="include games started at/before ISO date/time")
+    ps.add_argument("--site", choices=["all", "lichess", "chess_com"], default="all")
+    ps.add_argument("--chesscom-user",
+                    help="Chess.com username (required when exporting Chess.com session games)")
+    ps.add_argument("--player", nargs="+",
+                    help="override auto-inferred bot username(s) for profiling")
+    ps.add_argument("--baseline", required=True, help="baseline JSON from the 'baseline' step")
+    ps.add_argument("--dispersion", help="optional dispersion JSON to run outlier_check")
+    ps.add_argument("--tc", default="60+0", help="exact time control (default 60+0)")
+    ps.add_argument("--include-aborted", action="store_true")
+    ps.add_argument("--max-games", type=int, help="cap games analysed")
+    ps.add_argument("--workdir", help="directory for exported PGN / default JSON")
+    ps.add_argument("--out-pgn", help="where to save the exported session PGN")
+    ps.add_argument("--out-md", help="write markdown report here")
+    ps.add_argument("--out-json", help="write JSON report here")
+    _add_engine_args(ps)
+    _add_filter_args(ps)
+    ps.set_defaults(func=cmd_session)
 
     return parser
 

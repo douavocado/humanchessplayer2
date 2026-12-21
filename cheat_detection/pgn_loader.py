@@ -14,7 +14,7 @@ from typing import Iterator, Optional
 import chess
 import chess.pgn
 
-_TC_RE = re.compile(r"^(\d+)(?:\+(\d+))?")
+_TC_RE = re.compile(r"^(\d+)(?:\+(\d+))?$")
 _TC_SECONDS_RE = re.compile(r"^(\d+)(?:\+(\d+))?$")
 
 

@@ -15,6 +15,7 @@ from typing import Callable, Optional
 
 from .baseline import Baseline, build_baseline
 from .config import AnalysisConfig
+from .fetch_chesscom import fetch_chesscom_user_games
 from .fetch_lichess import fetch_user_games
 from .parallel import collect_units
 from .pipeline import Unit
@@ -153,14 +154,17 @@ def ensure_baseline(
 class DiagnosticSpec:
     username: str
     rating_band: tuple[int, int]
-    perf: str = "bullet"                     # Lichess speed category
+    site: str = "lichess"                    # "lichess" or "chess_com"
+    perf: str = "bullet"                     # speed category (bullet/blitz/rapid/classical)
     time_control: Optional[str] = None       # exact clock, e.g. "60+0" (fetch filter)
-    bot_pgn: Optional[str] = None            # if None, fetched from Lichess
+    bot_pgn: Optional[str] = None            # if None, fetched from site
     baseline_path: str = ""
     corpus_pgn: Optional[str] = None         # used to build baseline if missing
     bot_max_games: int = 300
     baseline_max_games: Optional[int] = None
     fetch_max_games: int = 300
+    since: Optional[float] = None            # optional Unix start timestamp for fetch
+    until: Optional[float] = None            # optional Unix end timestamp for fetch
     # Optional unit filters, applied to BOTH the baseline humans and the bot's
     # units so the two populations stay comparable (e.g. underdogs vs underdogs).
     opponent_band: Optional[tuple[int, int]] = None
@@ -184,18 +188,31 @@ def run_diagnostic(
     bot_pgn = spec.bot_pgn
     if not bot_pgn:
         phase("fetch")
+        site = (spec.site or "lichess").strip().lower()
         # TC-specific cache name so 60+0 and 30+0 fetches don't shadow each other.
         tc_tag = f"_{spec.time_control.replace('+', 'plus')}" if spec.time_control else ""
-        bot_pgn = os.path.join(workdir, f"bot_{spec.username}{tc_tag}.pgn")
-        if os.path.exists(bot_pgn):
+        site_tag = f"_{site}" if site != "lichess" else ""
+        bot_pgn = os.path.join(workdir, f"bot{site_tag}_{spec.username}{tc_tag}.pgn")
+        if os.path.exists(bot_pgn) and spec.since is None and spec.until is None:
             log(f"Using cached bot games: {bot_pgn}")
-        else:
+        elif site in ("chess_com", "chess.com", "chesscom"):
+            fetch_chesscom_user_games(
+                spec.username, bot_pgn,
+                max_games=spec.fetch_max_games, perf_type=spec.perf,
+                time_control=spec.time_control,
+                since=spec.since, until=spec.until,
+                on_log=on_log,
+            )
+        elif site == "lichess":
             fetch_user_games(
                 spec.username, bot_pgn,
                 max_games=spec.fetch_max_games, perf_type=spec.perf,
                 time_control=spec.time_control,
+                since=spec.since, until=spec.until,
                 on_log=on_log,
             )
+        else:
+            raise ValueError(f"Unsupported site {spec.site!r}; expected 'lichess' or 'chess_com'.")
 
     # 2. Baseline.
     phase("baseline")
