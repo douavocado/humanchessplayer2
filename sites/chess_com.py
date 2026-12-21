@@ -396,18 +396,58 @@ class ChessComSite(Site):
     # ------------------------------------------------------------------
     def resign(self, actions):
         """
-        Click the resign control, whose position comes from the profile.
+        Locate and click the resign control on chess.com.
+
+        Tries dynamic OCR in the lower right-hand panel first so bottom
+        overlays (such as the "<Opponent> is streaming" banner that shifts the
+        Draw / Resign bar ~50px upward) don't cause the click to miss, falling
+        back to the calibrated static coordinate if OCR finds nothing.
 
         A single click resigns outright on chess.com - there is no
         confirmation step to handle.
         """
+        cal_pos = None
         try:
             from auto_calibration.config import get_config
-            x, y = get_config().get_resign_button_position()
+            cal_pos = get_config().get_resign_button_position()
         except Exception:
-            actions.log("chess.com resign: no calibrated resign button position. \n")
+            cal_pos = None
+
+        dyn_pos = None
+        try:
+            from auto_calibration.button_detector import find_chess_com_resign_button
+            full_img = SCREEN_CAPTURE.capture()
+            if full_img is not None and full_img.size > 0:
+                img_h, img_w = full_img.shape[:2]
+                if cal_pos is not None:
+                    cx, cy = cal_pos
+                    search_region = (
+                        max(0, int(cx) - 260),
+                        max(0, int(cy) - 180),
+                        min(img_w, int(cx) + 260),
+                        min(img_h, int(cy) + 80),
+                    )
+                else:
+                    search_region = None
+                dyn_pos = find_chess_com_resign_button(
+                    image=full_img[:, :, :3],
+                    search_region=search_region,
+                )
+        except Exception:
+            dyn_pos = None
+
+        if dyn_pos is not None:
+            x, y = dyn_pos
+            actions.log(f"chess.com resign dynamic click at ({x}, {y}). \n")
+            actions.click(x, y, tolerance=6, clicks=1, duration=np.random.uniform(0.3, 0.7))
+            return True
+
+        if cal_pos is None:
+            actions.log("chess.com resign: no dynamic or calibrated resign button position. \n")
             return False
-        actions.log(f"chess.com resign click at ({x}, {y}). \n")
+
+        x, y = cal_pos
+        actions.log(f"chess.com resign fallback click at ({x}, {y}). \n")
         actions.click(x, y, tolerance=10, clicks=1, duration=np.random.uniform(0.3, 0.7))
         return True
 

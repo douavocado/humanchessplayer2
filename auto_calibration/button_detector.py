@@ -744,6 +744,40 @@ class ButtonDetector:
 
         return self._find_phrase_in_region(region, [withdraw_re], offset_x=ox, offset_y=oy)
 
+    def find_chess_com_resign_button(
+        self,
+        image: np.ndarray = None,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Locate the "Resign" control in Chess.com's lower right-hand panel.
+
+        Dynamic lookup is needed because Chess.com occasionally inserts a
+        bottom banner (e.g. "<Opponent> is streaming. [Watch]") that pushes
+        the Draw / Resign bar ~45-55px upward from its calibrated y-coordinate.
+        """
+        if image is None:
+            image = capture_screenshot()
+            if image is None:
+                return None
+
+        img_h, img_w = image.shape[:2]
+        if search_region is None:
+            search_region = (
+                int(img_w * 0.58),
+                int(img_h * 0.78),
+                int(img_w * 0.88),
+                img_h,
+            )
+        region, ox, oy = self._crop_search_region(image, search_region)
+        if region is None:
+            return None
+
+        resign_re = re.compile(r"\bresign\b", re.IGNORECASE)
+        return self._find_phrase_in_region(
+            region, [resign_re], offset_x=ox, offset_y=oy, upscale=2
+        )
+
     def _find_tournament_closed_banner(
         self,
         region: np.ndarray,
@@ -1337,6 +1371,15 @@ def find_tournament_entry(
     """Find a tournament by name on the Lichess /tournament schedule page."""
     detector = ButtonDetector()
     return detector.find_tournament_entry(tournament_name, image=image, search_region=search_region)
+
+
+def find_chess_com_resign_button(
+    image: np.ndarray = None,
+    search_region: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Find the 'Resign' control in Chess.com's lower right-hand game panel."""
+    detector = ButtonDetector()
+    return detector.find_chess_com_resign_button(image=image, search_region=search_region)
 
 
 # Test function
