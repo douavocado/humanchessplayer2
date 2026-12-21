@@ -1,17 +1,18 @@
-"""Tkinter GUI for the human-likeness diagnostic and the self-play simulator.
+"""Tkinter GUI for the human-likeness diagnostic, simulator, and off-policy tools.
 
 Run:  venv/bin/python -m cheat_detection.gui
 
-Diagnostic tab: enter the bot's Lichess account, rating band and time control,
-point at a baseline (or a human corpus to build one), and hit Run. The heavy
-analysis runs in a worker thread; progress streams to the log, and the result
-renders as a z-score chart plus a feature table. A previously saved
-report.json can be opened directly for instant viewing.
-
-Simulation tab: configure a self-play matchup — each bot's name, rating,
-difficulty, quickness and mouse speed, with fixed or alternating colours —
-and run `simulation.run` as a subprocess; its progress streams into the tab's
-log, and the finished PGN can be handed straight to the Diagnostic tab.
+Tabs:
+- **Diagnostic**: profile a Lichess or Chess.com account (or local PGN) against
+  a human baseline with z-score overview and per-feature distribution drill-down.
+- **Simulation**: configure self-play or human-seeded branch rollouts
+  (`simulation.run --seed-pgn`) and hand finished PGNs straight to Diagnostic.
+- **Sessions**: slice real bot games from `logs/game_history.jsonl` by session,
+  date, site, or git commit (`analyze session`), and load the report into
+  Diagnostic.
+- **Off-Policy & Suite**: run teacher-forcing replay on real human games
+  (`analyze replay`) or the fast position Monte Carlo regression suite
+  (`analyze suite`).
 """
 
 from __future__ import annotations
@@ -31,11 +32,14 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 
 from common.platform_compat import process_group_popen_kwargs, terminate_process_group
+from common.window_icon import apply_window_icon
 
 from .analyze import parse_tc_seconds
 from .config import AnalysisConfig  # noqa: E402
+from .fetch_session import parse_iso_timestamp
 from .orchestrate import DiagnosticSpec, run_diagnostic, save_result  # noqa: E402
 from .pgn_loader import TimeControlMismatchError
+from .position_suite import DEFAULT_SUITE_PATH
 from .report import FEATURE_META  # noqa: E402
 
 _HERE = os.path.dirname(__file__)
@@ -50,19 +54,29 @@ class DiagnosticGUI:
         self.worker: threading.Thread | None = None
         self.last_result = None
         self.sim_proc: subprocess.Popen | None = None
+        self.sess_proc: subprocess.Popen | None = None
+        self.off_proc: subprocess.Popen | None = None
+        self.sess_report_json: str = ""
+        self.off_report_json: str = ""
 
         nb = ttk.Notebook(self.root)
         nb.pack(fill="both", expand=True)
         self.nb = nb
         self.tab_diag = ttk.Frame(nb)
         self.tab_sim = ttk.Frame(nb)
+        self.tab_sess = ttk.Frame(nb)
+        self.tab_off = ttk.Frame(nb)
         nb.add(self.tab_diag, text="Diagnostic")
         nb.add(self.tab_sim, text="Simulation")
+        nb.add(self.tab_sess, text="Sessions (Real Games)")
+        nb.add(self.tab_off, text="Off-Policy & Suite")
 
         self._build_inputs()
         self._build_examples()
         self._build_body()
         self._build_sim_tab()
+        self._build_session_tab()
+        self._build_offpolicy_tab()
         self.root.after(120, self._drain_queue)
 
     # ---------------------------------------------------------------- inputs
@@ -71,6 +85,9 @@ class DiagnosticGUI:
         f.pack(fill="x", padx=8, pady=(8, 4))
 
         self.v_user = tk.StringVar(value="JXu2019")
+        self.v_site = tk.StringVar(value="lichess")
+        self.v_since = tk.StringVar(value="")
+        self.v_until = tk.StringVar(value="")
         self.v_rmin = tk.StringVar(value="2300")
         self.v_rmax = tk.StringVar(value="9999")
         self.v_perf = tk.StringVar(value="bullet")
@@ -104,7 +121,18 @@ class DiagnosticGUI:
                            command=browse).grid(row=r, column=2, sticky="w")
             return e
 
-        row(0, "Lichess account", self.v_user)
+        ttk.Label(f, text="Account / Site").grid(row=0, column=0, sticky="w", padx=4, pady=2)
+        acc = ttk.Frame(f)
+        acc.grid(row=0, column=1, columnspan=2, sticky="w", padx=4, pady=2)
+        ttk.Entry(acc, textvariable=self.v_user, width=20).pack(side="left")
+        ttk.Label(acc, text="  site").pack(side="left")
+        ttk.Combobox(acc, textvariable=self.v_site, width=10, state="readonly",
+                     values=["lichess", "chess_com"]).pack(side="left", padx=(4, 0))
+        ttk.Label(acc, text="  since").pack(side="left")
+        ttk.Entry(acc, textvariable=self.v_since, width=11).pack(side="left", padx=(4, 0))
+        ttk.Label(acc, text="until").pack(side="left", padx=(6, 0))
+        ttk.Entry(acc, textvariable=self.v_until, width=11).pack(side="left", padx=(4, 0))
+        ttk.Label(acc, text="(YYYY-MM-DD, optional)", foreground="#888").pack(side="left", padx=(4, 0))
         ttk.Label(f, text="Rating band").grid(row=1, column=0, sticky="w", padx=4)
         rb = ttk.Frame(f)
         rb.grid(row=1, column=1, sticky="w")
@@ -212,16 +240,20 @@ class DiagnosticGUI:
                  "rating band + time control before it becomes a baseline.",
         ).grid(row=2, column=1, sticky="w", padx=4, pady=(2, 0))
 
-        for v in (self.v_user, self.v_perf, self.v_botmax):
+        for v in (self.v_user, self.v_site, self.v_perf, self.v_botmax):
             v.trace_add("write", lambda *_: self._refresh_links())
         self._refresh_links()
 
     def _refresh_links(self):
         user = self.v_user.get().strip() or "<username>"
-        self.v_apilink.set(
-            f"https://lichess.org/api/games/user/{user}"
-            f"?rated=true&perfType={self.v_perf.get()}&clocks=true"
-            f"&max={self.v_botmax.get()}")
+        if self.v_site.get() == "chess_com":
+            self.v_apilink.set(
+                f"https://api.chess.com/pub/player/{user.lower()}/games/archives")
+        else:
+            self.v_apilink.set(
+                f"https://lichess.org/api/games/user/{user}"
+                f"?rated=true&perfType={self.v_perf.get()}&clocks=true"
+                f"&max={self.v_botmax.get()}")
 
     def _copy(self, text: str):
         self.root.clipboard_clear()
@@ -291,6 +323,12 @@ class DiagnosticGUI:
         self.s_workers = tk.StringVar(value="5")
         self.s_sides = tk.StringVar(value="alternate")
         self.s_out = tk.StringVar(value="")
+        self.s_full = tk.BooleanVar(value=False)
+        self.s_seedpgn = tk.StringVar(value="")
+        self.s_seedrmin = tk.StringVar(value="2500")
+        self.s_seedrmax = tk.StringVar(value="2800")
+        self.s_bplymin = tk.StringVar(value="16")
+        self.s_bplymax = tk.StringVar(value="36")
         row = ttk.Frame(gen)
         row.pack(anchor="w")
         for lbl, var, w in [("Games", self.s_games, 6), ("TC", self.s_tc, 7),
@@ -300,6 +338,8 @@ class DiagnosticGUI:
         ttk.Label(row, text="Sides").pack(side="left", padx=(8, 2))
         ttk.Combobox(row, textvariable=self.s_sides, width=10, state="readonly",
                      values=["fixed", "alternate"]).pack(side="left")
+        ttk.Checkbutton(row, text="Simulate full (no adjudication)",
+                        variable=self.s_full).pack(side="left", padx=(10, 0))
         row2 = ttk.Frame(gen)
         row2.pack(anchor="w", fill="x", pady=(4, 0))
         ttk.Label(row2, text="Output PGN (blank = auto)").pack(side="left", padx=(8, 2))
@@ -307,6 +347,20 @@ class DiagnosticGUI:
         ttk.Label(row2, foreground="#888",
                   text="  workers each own an engine pair — keep ≲ cores/3"
                   ).pack(side="left")
+        row3 = ttk.Frame(gen)
+        row3.pack(anchor="w", fill="x", pady=(4, 0))
+        ttk.Label(row3, text="Human-seed PGN (optional)").pack(side="left", padx=(8, 2))
+        ttk.Entry(row3, textvariable=self.s_seedpgn, width=36).pack(side="left")
+        ttk.Button(row3, text="...", width=3,
+                   command=lambda: self._pick(self.s_seedpgn, [("PGN", "*.pgn")])).pack(side="left", padx=2)
+        ttk.Label(row3, text="Elo").pack(side="left", padx=(6, 2))
+        ttk.Entry(row3, textvariable=self.s_seedrmin, width=5).pack(side="left")
+        ttk.Label(row3, text="-").pack(side="left")
+        ttk.Entry(row3, textvariable=self.s_seedrmax, width=5).pack(side="left")
+        ttk.Label(row3, text="Branch ply").pack(side="left", padx=(6, 2))
+        ttk.Entry(row3, textvariable=self.s_bplymin, width=4).pack(side="left")
+        ttk.Label(row3, text="-").pack(side="left")
+        ttk.Entry(row3, textvariable=self.s_bplymax, width=4).pack(side="left")
 
         # Per-bot personas. Blank fields fall back to common.constants defaults.
         bots = ttk.Frame(t)
@@ -371,6 +425,15 @@ class DiagnosticGUI:
                 "--tc", tc, "--seed", str(seed),
                 "--workers", str(int(self.s_workers.get())),
                 "--sides", self.s_sides.get(), "--out", out]
+        if self.s_full.get():
+            argv.append("--simulate-full")
+        seed_pgn = self.s_seedpgn.get().strip()
+        if seed_pgn:
+            argv += [
+                "--seed-pgn", seed_pgn,
+                "--seed-rating", str(int(self.s_seedrmin.get())), str(int(self.s_seedrmax.get())),
+                "--branch-ply", str(int(self.s_bplymin.get())), str(int(self.s_bplymax.get())),
+            ]
         for tag in ("a", "b"):
             for field, flag in [("name", "name"), ("rating", "rating"),
                                 ("difficulty", "difficulty"),
@@ -423,6 +486,328 @@ class DiagnosticGUI:
         self._log("Loaded simulation PGN into Bot PGN; account set to bot A "
                   "(rerun with bot B's name to profile the other side).")
 
+    # ------------------------------------------------------------ session tab
+    def _build_session_tab(self):
+        t = self.tab_sess
+        f = ttk.LabelFrame(t, text="Real-Game Session Slicing (logs/game_history.jsonl)", padding=8)
+        f.pack(fill="x", padx=8, pady=(8, 4))
+
+        self.se_last = tk.StringVar(value="3")
+        self.se_ids = tk.StringVar(value="")
+        self.se_commit = tk.StringVar(value="")
+        self.se_site = tk.StringVar(value="all")
+        self.se_tc = tk.StringVar(value="60+0")
+        self.se_ccuser = tk.StringVar(value="")
+        self.se_since = tk.StringVar(value="")
+        self.se_until = tk.StringVar(value="")
+        self.se_workers = tk.StringVar(value="4")
+        self.se_baseline = tk.StringVar(
+            value=os.path.join(_HERE, "baselines", "bullet_1plus0_2500_2800.json"))
+        self.se_dispersion = tk.StringVar(
+            value=os.path.join(_HERE, "baselines", "dispersion_2500_2800.json"))
+
+        r0 = ttk.Frame(f)
+        r0.pack(anchor="w", pady=2)
+        ttk.Label(r0, text="Last N sessions").pack(side="left", padx=(4, 2))
+        ttk.Entry(r0, textvariable=self.se_last, width=5).pack(side="left")
+        ttk.Label(r0, text="  Session ID(s)").pack(side="left")
+        ttk.Entry(r0, textvariable=self.se_ids, width=26).pack(side="left", padx=(4, 0))
+        ttk.Label(r0, text="  Commit SHA").pack(side="left")
+        ttk.Entry(r0, textvariable=self.se_commit, width=10).pack(side="left", padx=(4, 0))
+        ttk.Label(r0, text="  Site").pack(side="left")
+        ttk.Combobox(r0, textvariable=self.se_site, width=10, state="readonly",
+                     values=["all", "lichess", "chess_com"]).pack(side="left", padx=(4, 0))
+
+        r1 = ttk.Frame(f)
+        r1.pack(anchor="w", pady=2)
+        ttk.Label(r1, text="TC").pack(side="left", padx=(4, 2))
+        ttk.Entry(r1, textvariable=self.se_tc, width=7).pack(side="left")
+        ttk.Label(r1, text="  Since").pack(side="left")
+        ttk.Entry(r1, textvariable=self.se_since, width=11).pack(side="left", padx=(4, 0))
+        ttk.Label(r1, text="Until").pack(side="left", padx=(6, 0))
+        ttk.Entry(r1, textvariable=self.se_until, width=11).pack(side="left", padx=(4, 0))
+        ttk.Label(r1, text="  Chess.com user").pack(side="left")
+        ttk.Entry(r1, textvariable=self.se_ccuser, width=16).pack(side="left", padx=(4, 0))
+        ttk.Label(r1, text="  Workers").pack(side="left")
+        ttk.Entry(r1, textvariable=self.se_workers, width=4).pack(side="left", padx=(4, 0))
+
+        for lbl, var in (("Baseline JSON", self.se_baseline),
+                         ("Dispersion JSON", self.se_dispersion)):
+            rf = ttk.Frame(f)
+            rf.pack(anchor="w", pady=2)
+            ttk.Label(rf, text=lbl, width=15).pack(side="left", padx=(4, 2))
+            ttk.Entry(rf, textvariable=var, width=56).pack(side="left")
+            ttk.Button(rf, text="...", width=3,
+                       command=lambda v=var: self._pick(v, [("JSON", "*.json")])).pack(side="left", padx=2)
+
+        btns = ttk.Frame(t)
+        btns.pack(anchor="w", padx=8, pady=4)
+        self.sess_run_btn = ttk.Button(btns, text="Run session audit", command=self._on_sess_run)
+        self.sess_run_btn.pack(side="left", padx=4)
+        self.sess_stop_btn = ttk.Button(btns, text="Stop", state="disabled", command=self._on_sess_stop)
+        self.sess_stop_btn.pack(side="left", padx=4)
+        self.sess_open_btn = ttk.Button(
+            btns, text="View in Diagnostic tab →", state="disabled",
+            command=lambda: self._load_report_to_diag(self.sess_report_json))
+        self.sess_open_btn.pack(side="left", padx=12)
+        self.sess_status = ttk.Label(btns, text="idle", foreground="#888")
+        self.sess_status.pack(side="left", padx=8)
+
+        logf = ttk.LabelFrame(t, text="Session audit output", padding=4)
+        logf.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.sess_log = tk.Text(logf, height=22, wrap="word")
+        self.sess_log.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(logf, command=self.sess_log.yview)
+        sb.pack(side="right", fill="y")
+        self.sess_log.configure(yscrollcommand=sb.set)
+
+    def _session_cmd(self) -> tuple[list[str], str]:
+        workdir = os.path.join(_HERE, "runs", "gui_session")
+        out_json = os.path.join(workdir, "session_report.json")
+        out_md = os.path.join(workdir, "session_report.md")
+        argv = [
+            sys.executable, "-u", "-m", "cheat_detection.analyze", "session",
+            "--tc", self.se_tc.get().strip() or "60+0",
+            "--site", self.se_site.get(),
+            "--baseline", self.se_baseline.get().strip(),
+            "--workers", str(int(self.se_workers.get() or 1)),
+            "--workdir", workdir,
+            "--out-json", out_json,
+            "--out-md", out_md,
+        ]
+        disp = self.se_dispersion.get().strip()
+        if disp:
+            argv += ["--dispersion", disp]
+        if self.se_last.get().strip():
+            argv += ["--last-sessions", str(int(self.se_last.get().strip()))]
+        for sid in self.se_ids.get().strip().split():
+            argv += ["--session", sid]
+        if self.se_commit.get().strip():
+            argv += ["--commit", self.se_commit.get().strip()]
+        if self.se_since.get().strip():
+            argv += ["--since", self.se_since.get().strip()]
+        if self.se_until.get().strip():
+            argv += ["--until", self.se_until.get().strip()]
+        if self.se_ccuser.get().strip():
+            argv += ["--chesscom-user", self.se_ccuser.get().strip()]
+        return argv, out_json
+
+    def _on_sess_run(self):
+        if self.sess_proc and self.sess_proc.poll() is None:
+            messagebox.showinfo("Busy", "A session audit is already running.")
+            return
+        try:
+            argv, out_json = self._session_cmd()
+        except ValueError as e:
+            messagebox.showerror("Bad input", str(e))
+            return
+        self.sess_report_json = out_json
+        self.sess_log.delete("1.0", "end")
+        self.q.put(("sesslog", "$ " + " ".join(argv[3:])))
+        self.sess_run_btn.configure(state="disabled")
+        self.sess_stop_btn.configure(state="normal")
+        self.sess_open_btn.configure(state="disabled")
+        self.sess_status.configure(text="running...")
+        self.sess_proc = subprocess.Popen(
+            argv, cwd=os.path.dirname(_HERE),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, **process_group_popen_kwargs())
+
+        def pump(proc):
+            for line in proc.stdout:
+                self.q.put(("sesslog", line.rstrip("\n")))
+            self.q.put(("sessdone", proc.wait()))
+
+        threading.Thread(target=pump, args=(self.sess_proc,), daemon=True).start()
+
+    def _on_sess_stop(self):
+        if self.sess_proc and self.sess_proc.poll() is None:
+            terminate_process_group(self.sess_proc)
+            self.q.put(("sesslog", "[stopped by user]"))
+
+    # ------------------------------------------------- off-policy & suite tab
+    def _build_offpolicy_tab(self):
+        t = self.tab_off
+
+        rf = ttk.LabelFrame(t, text="Off-Policy Replay (Teacher Forcing on Real Human Games)", padding=8)
+        rf.pack(fill="x", padx=8, pady=(8, 4))
+        self.op_pgn = tk.StringVar(
+            value=os.path.join(_HERE, "corpora", "bullet_1plus0_2300_plus.pgn"))
+        self.op_rmin = tk.StringVar(value="2500")
+        self.op_rmax = tk.StringVar(value="2800")
+        self.op_tc = tk.StringVar(value="60+0")
+        self.op_units = tk.StringVar(value="20")
+        self.op_workers = tk.StringVar(value="4")
+        self.op_seed = tk.StringVar(value="1")
+        self.op_from_jsonl = tk.StringVar(value="")
+        self.op_baseline = tk.StringVar(
+            value=os.path.join(_HERE, "baselines", "bullet_1plus0_2500_2800.json"))
+        self.op_dispersion = tk.StringVar(
+            value=os.path.join(_HERE, "baselines", "dispersion_2500_2800.json"))
+
+        r0 = ttk.Frame(rf)
+        r0.pack(anchor="w", pady=2)
+        ttk.Label(r0, text="Corpus PGN", width=13).pack(side="left", padx=(4, 2))
+        ttk.Entry(r0, textvariable=self.op_pgn, width=54).pack(side="left")
+        ttk.Button(r0, text="...", width=3,
+                   command=lambda: self._pick(self.op_pgn, [("PGN", "*.pgn")])).pack(side="left", padx=2)
+
+        r1 = ttk.Frame(rf)
+        r1.pack(anchor="w", pady=2)
+        ttk.Label(r1, text="Elo").pack(side="left", padx=(4, 2))
+        ttk.Entry(r1, textvariable=self.op_rmin, width=5).pack(side="left")
+        ttk.Label(r1, text="-").pack(side="left")
+        ttk.Entry(r1, textvariable=self.op_rmax, width=5).pack(side="left")
+        for lbl, var, w in [("TC", self.op_tc, 6), ("Units", self.op_units, 5),
+                            ("Workers", self.op_workers, 4), ("Seed", self.op_seed, 5)]:
+            ttk.Label(r1, text=f"  {lbl}").pack(side="left")
+            ttk.Entry(r1, textvariable=var, width=w).pack(side="left", padx=(3, 0))
+        ttk.Label(r1, text="  From JSONL (optional)").pack(side="left")
+        ttk.Entry(r1, textvariable=self.op_from_jsonl, width=22).pack(side="left", padx=(3, 0))
+        ttk.Button(r1, text="...", width=3,
+                   command=lambda: self._pick(self.op_from_jsonl, [("JSONL", "*.jsonl")])).pack(side="left", padx=2)
+
+        r2 = ttk.Frame(rf)
+        r2.pack(anchor="w", pady=2)
+        ttk.Label(r2, text="Baseline JSON", width=13).pack(side="left", padx=(4, 2))
+        ttk.Entry(r2, textvariable=self.op_baseline, width=30).pack(side="left")
+        ttk.Label(r2, text="  Dispersion").pack(side="left")
+        ttk.Entry(r2, textvariable=self.op_dispersion, width=30).pack(side="left", padx=(3, 0))
+
+        sf = ttk.LabelFrame(t, text="Curated Position Monte Carlo Regression Suite", padding=8)
+        sf.pack(fill="x", padx=8, pady=4)
+        self.su_path = tk.StringVar(value=DEFAULT_SUITE_PATH)
+        self.su_draws = tk.StringVar(value="10")
+        self.su_tc = tk.StringVar(value="60+0")
+        sr = ttk.Frame(sf)
+        sr.pack(anchor="w")
+        ttk.Label(sr, text="Suite JSON", width=13).pack(side="left", padx=(4, 2))
+        ttk.Entry(sr, textvariable=self.su_path, width=48).pack(side="left")
+        ttk.Button(sr, text="...", width=3,
+                   command=lambda: self._pick(self.su_path, [("JSON", "*.json")])).pack(side="left", padx=2)
+        ttk.Label(sr, text="  Draws").pack(side="left")
+        ttk.Entry(sr, textvariable=self.su_draws, width=4).pack(side="left", padx=(3, 0))
+        ttk.Label(sr, text="  TC").pack(side="left")
+        ttk.Entry(sr, textvariable=self.su_tc, width=6).pack(side="left", padx=(3, 0))
+
+        btns = ttk.Frame(t)
+        btns.pack(anchor="w", padx=8, pady=4)
+        self.op_run_btn = ttk.Button(btns, text="Run off-policy replay", command=self._on_replay_run)
+        self.op_run_btn.pack(side="left", padx=4)
+        self.su_run_btn = ttk.Button(btns, text="Run position suite", command=self._on_suite_run)
+        self.su_run_btn.pack(side="left", padx=4)
+        self.off_stop_btn = ttk.Button(btns, text="Stop", state="disabled", command=self._on_off_stop)
+        self.off_stop_btn.pack(side="left", padx=4)
+        self.off_open_btn = ttk.Button(
+            btns, text="View baseline report in Diagnostic →", state="disabled",
+            command=lambda: self._load_report_to_diag(self.off_report_json))
+        self.off_open_btn.pack(side="left", padx=10)
+        self.off_status = ttk.Label(btns, text="idle", foreground="#888")
+        self.off_status.pack(side="left", padx=8)
+
+        logf = ttk.LabelFrame(t, text="Off-policy / Suite output", padding=4)
+        logf.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        self.off_log = tk.Text(logf, height=18, wrap="word")
+        self.off_log.pack(side="left", fill="both", expand=True)
+        sb = ttk.Scrollbar(logf, command=self.off_log.yview)
+        sb.pack(side="right", fill="y")
+        self.off_log.configure(yscrollcommand=sb.set)
+
+    def _replay_cmd(self) -> tuple[list[str], str]:
+        workdir = os.path.join(_HERE, "runs", "gui_offpolicy")
+        out_json = os.path.join(workdir, "replay_report.json")
+        out_jsonl = os.path.join(workdir, "replays.jsonl")
+        argv = [
+            sys.executable, "-u", "-m", "cheat_detection.analyze", "replay",
+            "--tc", self.op_tc.get().strip() or "60+0",
+            "--max-units", str(int(self.op_units.get())),
+            "--workers", str(int(self.op_workers.get() or 1)),
+            "--seed", str(int(self.op_seed.get() or 1)),
+            "--out-json", out_json,
+        ]
+        from_jsonl = self.op_from_jsonl.get().strip()
+        if from_jsonl:
+            argv += ["--from-jsonl", from_jsonl]
+        else:
+            argv += [
+                "--pgn", self.op_pgn.get().strip(),
+                "--rating", str(int(self.op_rmin.get())), str(int(self.op_rmax.get())),
+                "--out-jsonl", out_jsonl,
+            ]
+        if self.op_baseline.get().strip():
+            argv += ["--baseline", self.op_baseline.get().strip()]
+        if self.op_dispersion.get().strip():
+            argv += ["--dispersion", self.op_dispersion.get().strip()]
+        return argv, out_json
+
+    def _suite_cmd(self) -> list[str]:
+        return [
+            sys.executable, "-u", "-m", "cheat_detection.analyze", "suite",
+            "--suite", self.su_path.get().strip() or DEFAULT_SUITE_PATH,
+            "--draws", str(int(self.su_draws.get() or 10)),
+            "--tc", self.su_tc.get().strip() or "60+0",
+        ]
+
+    def _start_off_proc(self, argv: list[str], report_json: str = ""):
+        if self.off_proc and self.off_proc.poll() is None:
+            messagebox.showinfo("Busy", "An off-policy or suite job is already running.")
+            return
+        self.off_report_json = report_json
+        self.off_log.delete("1.0", "end")
+        self.q.put(("offlog", "$ " + " ".join(argv[3:])))
+        self.op_run_btn.configure(state="disabled")
+        self.su_run_btn.configure(state="disabled")
+        self.off_stop_btn.configure(state="normal")
+        self.off_open_btn.configure(state="disabled")
+        self.off_status.configure(text="running...")
+        self.off_proc = subprocess.Popen(
+            argv, cwd=os.path.dirname(_HERE),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, **process_group_popen_kwargs())
+
+        def pump(proc):
+            for line in proc.stdout:
+                self.q.put(("offlog", line.rstrip("\n")))
+            self.q.put(("offdone", proc.wait()))
+
+        threading.Thread(target=pump, args=(self.off_proc,), daemon=True).start()
+
+    def _on_replay_run(self):
+        try:
+            argv, out_json = self._replay_cmd()
+        except ValueError as e:
+            messagebox.showerror("Bad input", str(e))
+            return
+        self._start_off_proc(argv, report_json=out_json)
+
+    def _on_suite_run(self):
+        try:
+            argv = self._suite_cmd()
+        except ValueError as e:
+            messagebox.showerror("Bad input", str(e))
+            return
+        self._start_off_proc(argv, report_json="")
+
+    def _on_off_stop(self):
+        if self.off_proc and self.off_proc.poll() is None:
+            terminate_process_group(self.off_proc)
+            self.q.put(("offlog", "[stopped by user]"))
+
+    def _load_report_to_diag(self, path: str):
+        if not path or not os.path.exists(path):
+            messagebox.showinfo("No report", "Report JSON not found.")
+            return
+        import json
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            report = data.get("baseline_report", data)
+            self._render(report)
+            self.nb.select(self.tab_diag)
+            self._log(f"Loaded {os.path.basename(path)}")
+        except (OSError, ValueError, KeyError) as e:
+            messagebox.showerror("Cannot open", str(e))
+
     # ------------------------------------------------------------- run/thread
     def _log(self, msg): self.q.put(("log", msg))
 
@@ -453,9 +838,12 @@ class DiagnosticGUI:
             return (int(a) if a else -9999, int(b) if b else 9999)
 
         try:
+            since = parse_iso_timestamp(self.v_since.get()) if self.v_since.get().strip() else None
+            until = parse_iso_timestamp(self.v_until.get()) if self.v_until.get().strip() else None
             spec = DiagnosticSpec(
                 username=self.v_user.get().strip(),
                 rating_band=(int(self.v_rmin.get()), int(self.v_rmax.get())),
+                site=self.v_site.get(),
                 perf=self.v_perf.get(),
                 time_control=self.v_tc.get().strip() or None,
                 bot_pgn=self.v_botpgn.get().strip() or None,
@@ -464,6 +852,8 @@ class DiagnosticGUI:
                 bot_max_games=int(self.v_botmax.get()),
                 baseline_max_games=int(self.v_basemax.get()) if self.v_basemax.get() else None,
                 fetch_max_games=int(self.v_botmax.get()),
+                since=since,
+                until=until,
                 opponent_band=band(self.v_oppmin, self.v_oppmax),
                 diff_range=band(self.v_diffmin, self.v_diffmax),
             )
@@ -535,6 +925,29 @@ class DiagnosticGUI:
                         text="done" if ok else f"exited with code {payload}")
                     if ok:
                         self.sim_analyze_btn.configure(state="normal")
+                elif kind == "sesslog":
+                    self.sess_log.insert("end", payload + "\n")
+                    self.sess_log.see("end")
+                elif kind == "sessdone":
+                    self.sess_run_btn.configure(state="normal")
+                    self.sess_stop_btn.configure(state="disabled")
+                    ok = payload == 0
+                    self.sess_status.configure(
+                        text="done" if ok else f"exited with code {payload}")
+                    if ok and os.path.exists(self.sess_report_json):
+                        self.sess_open_btn.configure(state="normal")
+                elif kind == "offlog":
+                    self.off_log.insert("end", payload + "\n")
+                    self.off_log.see("end")
+                elif kind == "offdone":
+                    self.op_run_btn.configure(state="normal")
+                    self.su_run_btn.configure(state="normal")
+                    self.off_stop_btn.configure(state="disabled")
+                    ok = payload == 0
+                    self.off_status.configure(
+                        text="done" if ok else f"exited with code {payload}")
+                    if ok and self.off_report_json and os.path.exists(self.off_report_json):
+                        self.off_open_btn.configure(state="normal")
         except queue.Empty:
             pass
         self.root.after(120, self._drain_queue)
@@ -676,7 +1089,8 @@ class DiagnosticGUI:
         import json
         try:
             with open(path, encoding="utf-8") as fh:
-                report = json.load(fh)
+                data = json.load(fh)
+            report = data.get("baseline_report", data)
             self._render(report)
             self._log(f"Loaded {os.path.basename(path)}")
         except (OSError, ValueError, KeyError) as e:
@@ -695,7 +1109,8 @@ class DiagnosticGUI:
 
 
 def main():
-    root = tk.Tk()
+    root = tk.Tk(className="hcp-cheat-detection")
+    apply_window_icon(root, "cheat_detection.png")
     DiagnosticGUI(root)
     root.mainloop()
 

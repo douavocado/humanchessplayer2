@@ -145,17 +145,16 @@ Everything runs from the repo root with the repo venv.
 venv/bin/python -m cheat_detection.gui
 ```
 
-Enter the bot's Lichess account, rating band and time control, point at a
-baseline (or a corpus PGN to build one), and hit **Run diagnostic**. Analysis
-runs in a background thread; progress streams to the log and the result renders
-as a z-score chart plus a sortable feature table. A second **Simulation** tab
-drives `simulation/` self-play: configure each bot's name, rating, difficulty,
-quickness and mouse speed (fixed or alternating colours), run, and hand the
-finished PGN straight back to the Diagnostic tab. Click any feature row to
-drill down into its distribution — a histogram of human per-game values overlaid
-with the bot's per-game values, human mean and ±2σ marked (**⟵ Overview**
-returns to the z-score chart). **Open report JSON...** views a previously saved
-report instantly (no recompute), including the drill-downs.
+Enter the bot's Lichess or Chess.com account (`site` selector, optional `since`/`until`
+date slice), rating band and time control, point at a baseline (or a corpus PGN
+to build one), and hit **Run diagnostic**. Analysis runs in a background thread;
+progress streams to the log and the result renders as a z-score chart plus a
+sortable feature table. Three additional tabs cover the full toolkit:
+- **Simulation**: self-play or human-seeded branch rollouts (`--seed-pgn`, `--branch-ply`, `--simulate-full`), handing the finished PGN straight back to Diagnostic.
+- **Sessions (Real Games)**: slice `logs/game_history.jsonl` by last N sessions, session ID, git commit SHA, site, or date, and load the report directly into the Diagnostic chart/table.
+- **Off-Policy & Suite**: run teacher-forcing replay on real human games (`analyze replay`) or the fast position Monte Carlo regression suite (`analyze suite`), with one-click loading of baseline reports into Diagnostic.
+
+Click any feature row in Diagnostic to drill down into its distribution — a histogram of human per-game values overlaid with the bot's per-game values, human mean and ±2σ marked (**⟵ Overview** returns to the z-score chart). **Open report JSON...** views any previously saved diagnostic, session, or off-policy report instantly.
 
 ### One command: `run`
 
