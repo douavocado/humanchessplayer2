@@ -14,7 +14,7 @@ import chess.svg
 import joblib
 from cairosvg import svg2png
 from PySide6.QtCore import Qt, QSize
-from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -1335,10 +1335,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception:
             pass
 
+    QGuiApplication.setApplicationName("Model Explorer")
+    QGuiApplication.setDesktopFileName("hcp-model-explorer")
     app = QApplication([sys.argv[0], *qt_args])
     app.setStyle("Fusion")
-    app.setApplicationName("Model Explorer")
-    app.setDesktopFileName("hcp-model-explorer")
 
     icon_path = REPO_ROOT / "assets" / "icons" / "model_explorer.png"
     if icon_path.is_file():

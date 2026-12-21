@@ -36,7 +36,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
 
 from PySide6.QtCore import Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QColor, QIcon, QPixmap, QTextCursor  # noqa: E402
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPixmap, QTextCursor  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractItemView,
     QApplication,
@@ -1839,10 +1839,10 @@ def main() -> None:
         except Exception:
             pass
 
+    QGuiApplication.setApplicationName("Cheat Detection & Simulator")
+    QGuiApplication.setDesktopFileName("hcp-cheat-detection")
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setApplicationName("Cheat Detection & Simulator")
-    app.setDesktopFileName("hcp-cheat-detection")
 
     icon_path = REPO_ROOT / "assets" / "icons" / "cheat_detection.png"
     if icon_path.is_file():

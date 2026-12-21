@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPixmap, QTextCharFormat, QTextCursor
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPixmap, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -1751,10 +1751,10 @@ def main() -> None:
         except Exception:
             pass
 
+    QGuiApplication.setApplicationName("HumanChessPlayer")
+    QGuiApplication.setDesktopFileName("hcp-controller")
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
-    app.setApplicationName("HumanChessPlayer")
-    app.setDesktopFileName("hcp-controller")
 
     icon_path = REPO_ROOT / "assets" / "icons" / "controller.png"
     if icon_path.is_file():
