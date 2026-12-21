@@ -62,9 +62,23 @@ TITLE_MATCH_THRESHOLD = 0.75
 POST_GAME_GREEN_MIN_FRACTION = 0.08
 POST_GAME_OCR_INTERVAL = 1.5
 _POST_GAME_PANEL_RE = re.compile(
-    r"(?:game\s+review|\brematch\b|\bnew\s+\d+\s*min\b)",
+    r"(?:game\s+review|\brematch\b|\bnew\s+\d+\s*min\b|\bnext\s+arena\b)",
     re.IGNORECASE,
 )
+_NEXT_ARENA_RE = re.compile(r"next\s+arena", re.IGNORECASE)
+_ARENA_FINISHED_RE = re.compile(
+    r"(?:\bfinished\b|\bcompleted\b|tournament\s+ended|\b00:00\b)",
+    re.IGNORECASE,
+)
+_VARIANT_EXCLUSIONS = ("swiss", "bughouse", "kingofthehill", "crazyhouse", "3check", "chess960", "quad")
+_TC_ARENA_SHORTHAND = {
+    "1+0": "1+0bulletarena",
+    "2+1": "2+1bulletarena",
+    "3+0": "3+0blitzarena",
+    "3+2": "3+2blitzarena",
+    "5+0": "5+0blitzarena",
+    "10+0": "10+0rapidarena",
+}
 
 # --- lobby geometry -------------------------------------------------------
 # Offsets are in board steps from the board origin, matching how the Lichess
@@ -151,9 +165,10 @@ class ChessComSite(Site):
     live_clock_states = ("play",)
     end_clock_states = ()
 
-    # No arena format, so neither control exists.
+    # chess.com has no berserk mechanic, but its arenas have a "Next Arena Game"
+    # button that queues back into the arena lobby after each game.
     supports_berserk = False
-    supports_back_to_lobby = False
+    supports_back_to_lobby = True
 
     # A queued premove is drawn at its destination square before the server
     # confirms it, so the scraped position can legitimately run ahead of the
@@ -310,6 +325,11 @@ class ChessComSite(Site):
             return None
         if self._find_start_game_button() is not None:
             # The Start Game button only exists in the lobby.
+            return None
+        if self._is_arena_lobby_visible():
+            # Arena lobby shows a starting preview board + full clock while
+            # waiting for pairing, and its dark "X Cancel" button sits inside
+            # GAME_CONTROLS_BOX.
             return None
 
         try:
@@ -712,21 +732,339 @@ class ChessComSite(Site):
         return True
 
     def _capture_post_game_panel(self):
-        """Capture the lower-right panel where Game Review / Rematch appear."""
+        """Capture the lower-right panel where Game Review / Rematch / Next Arena Game appear."""
         rx = int(START_X + 8 * STEP)
         ry = int(START_Y + 5.6 * STEP)
         rw = int(5.2 * STEP)
-        rh = int(2.4 * STEP)
+        rh = int(3.2 * STEP)
         if rw <= 0 or rh <= 0:
             return None
-        img = SCREEN_CAPTURE.capture((rx, ry, rw, rh))
-        if img is None or img.size == 0:
+        captured = self._capture_clamped(rx, ry, rw, rh)
+        if captured is None:
             return None
-        return img[:, :, :3].copy()
+        panel, _origin = captured
+        return panel
+
+    def _find_green_button_matching(self, x0, y0, w, h, pattern):
+        """Find a chess.com action-green button inside ``(x0, y0, w, h)`` whose
+        white text matches ``pattern``. Returns ``(cx, cy, matched_text)`` or None.
+        """
+        captured = self._capture_clamped(x0, y0, w, h)
+        if captured is None:
+            return None
+        crop, (cx0, cy0) = captured
+        b = crop[:, :, 0].astype(int)
+        g = crop[:, :, 1].astype(int)
+        r = crop[:, :, 2].astype(int)
+        mask = ((g > 110) & (g < 220) & (g - b > 40) & (g - r > 20)).astype(np.uint8) * 255
+        n_labels, _labels, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
+        min_area = 0.03 * STEP * STEP
+        min_w = int(1.0 * STEP)
+        candidates = []
+        for i in range(1, n_labels):
+            area = stats[i, cv2.CC_STAT_AREA]
+            bw = int(stats[i, cv2.CC_STAT_WIDTH])
+            bh = int(stats[i, cv2.CC_STAT_HEIGHT])
+            if area >= min_area and bw >= min_w and bh > 15 and (bw / bh) >= 2.0:
+                bx = int(stats[i, cv2.CC_STAT_LEFT])
+                by = int(stats[i, cv2.CC_STAT_TOP])
+                candidates.append((area, bx, by, bw, bh))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _area, bx, by, bw, bh in candidates:
+            btn = crop[by:by + bh, bx:bx + bw]
+            white_mask = (
+                (btn[:, :, 0] > 190) & (btn[:, :, 1] > 190) & (btn[:, :, 2] > 190)
+            ).astype(np.uint8) * 255
+            try:
+                txt = pytesseract.image_to_string(
+                    255 - white_mask, config="--oem 3 --psm 7",
+                ).strip()
+            except Exception:
+                continue
+            if pattern.search(txt or ""):
+                return (cx0 + bx + bw // 2, cy0 + by + bh // 2, txt)
+        return None
+
+    def _find_next_arena_game_button(self, prefer_modal=True):
+        """Locate the green 'Next Arena Game' button (in the result modal or right panel)."""
+        if prefer_modal:
+            try:
+                band = self._centre_band()
+                if band is not None and band.size > 0 and self._dark_fraction(band) >= MODAL_DARK_FRACTION:
+                    modal_btn = self._find_green_button_matching(
+                        int(START_X), int(START_Y), int(8 * STEP), int(8 * STEP),
+                        _NEXT_ARENA_RE,
+                    )
+                    if modal_btn is not None:
+                        return (modal_btn[0], modal_btn[1])
+            except Exception:
+                pass
+        panel_btn = self._find_green_button_matching(
+            int(START_X + 8 * STEP), int(START_Y + 5.6 * STEP),
+            int(5.2 * STEP), int(3.2 * STEP),
+            _NEXT_ARENA_RE,
+        )
+        if panel_btn is not None:
+            return (panel_btn[0], panel_btn[1])
+        return None
+
+    def _find_cancel_button(self):
+        """Locate the 'X Cancel' button at the bottom of the arena standings panel."""
+        words, _ = self._panel_ocr_words(top_y_offset=7.5, height_steps=1.6)
+        for t, x, y, w, h in words:
+            if t == "cancel":
+                return (x + w // 2, y + h // 2)
+        return None
+
+    def _is_arena_lobby_visible(self):
+        """Return True if the right-hand panel shows an arena standings/queue lobby."""
+        top_words, _ = self._panel_ocr_words(top_y_offset=0.0, height_steps=2.2)
+        top_tokens = {w[0] for w in top_words}
+        if "standings" in top_tokens and "moves" not in top_tokens:
+            return True
+        return self._find_cancel_button() is not None
+
+    def _find_tournaments_button(self):
+        """Locate the 'Tournaments' card/button on /play or /play/online."""
+        words, _ = self._panel_ocr_words(top_y_offset=0.0, height_steps=7.0)
+        for t, x, y, w, h in words:
+            if "tournament" in t:
+                return (x + w // 2, y + h // 2)
+        return None
+
+    @staticmethod
+    def _normalize_arena_text(text):
+        """Normalize OCR or user tournament text for robust matching."""
+        s = (text or "").lower()
+        # Tesseract sometimes reads '0' as 'o' right next to '+' (e.g. '5+oblitzarena').
+        s = re.sub(r"\+\s*o\b", "+0", s)
+        s = re.sub(r"\+o(?=[a-z])", "+0", s)
+        return re.sub(r"[^a-z0-9+]+", "", s)
+
+    def _find_tournaments_modal_join(self, tournament_name=None):
+        """Scan the chess.com Tournaments modal overlay and return the (cx, cy)
+        of the 'Join' button for the matching arena row, or None.
+
+        Returns ``("not_open", None)`` if the Tournaments modal isn't on screen,
+        ``("open", None)`` if it is open but the target row isn't currently visible,
+        or ``("found", (cx, cy))`` when a matching row + Join button is located.
+        """
+        screen = self._get_screen_size()
+        if screen is None:
+            return "not_open", None
+        sw, sh = screen
+        captured = self._capture_clamped(
+            int(sw * 0.10), int(sh * 0.14), int(sw * 0.86), int(sh * 0.80),
+        )
+        if captured is None:
+            return "not_open", None
+        crop, (cx0, cy0) = captured
+        try:
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+            if float(np.mean(gray)) < 127.0:
+                gray = 255 - gray
+            data = pytesseract.image_to_data(
+                gray, config="--psm 6", output_type=pytesseract.Output.DICT,
+            )
+        except Exception:
+            return "not_open", None
+
+        words = []
+        for i, raw in enumerate(data.get("text", [])):
+            t = raw.strip().lower()
+            if t:
+                words.append((
+                    t,
+                    cx0 + int(data["left"][i]),
+                    cy0 + int(data["top"][i]),
+                    int(data["width"][i]),
+                    int(data["height"][i]),
+                ))
+
+        tokens = {w[0] for w in words}
+        if not ("tournaments" in tokens and ("current" in tokens or "schedule" in tokens or "join" in tokens)):
+            return "not_open", None
+
+        # Group words into table rows by y-coordinate proximity.
+        lines = []
+        for wd in sorted(words, key=lambda item: (item[2], item[1])):
+            placed = False
+            for ln in lines:
+                if abs(wd[2] - ln[0][2]) < 18:
+                    ln.append(wd)
+                    placed = True
+                    break
+            if not placed:
+                lines.append([wd])
+
+        raw_target = (tournament_name or "").strip()
+        norm_target = self._normalize_arena_text(raw_target)
+        if norm_target in _TC_ARENA_SHORTHAND:
+            norm_target = _TC_ARENA_SHORTHAND[norm_target]
+
+        # Collect x-centre of visible 'join' buttons so even if OCR misses 'join'
+        # on one specific row, we still know the Join column x-coordinate.
+        join_xs = [
+            x + w // 2
+            for t, x, _y, w, _h in words
+            if t == "join" and x > cx0 + int(crop.shape[1] * 0.65)
+        ]
+        fallback_join_x = int(np.median(join_xs)) if join_xs else None
+
+        for ln in lines:
+            ln.sort(key=lambda item: item[1])
+            line_text = " ".join(item[0] for item in ln)
+            norm_line = self._normalize_arena_text(line_text)
+            if "arena" not in norm_line:
+                continue
+            # Exclude variant/Swiss arenas unless the caller explicitly asked for them.
+            if any(ex in norm_line and ex not in norm_target for ex in _VARIANT_EXCLUSIONS):
+                continue
+            if norm_target and norm_target not in norm_line:
+                continue
+            row_joins = [
+                item for item in ln
+                if item[0] == "join" and item[1] > cx0 + int(crop.shape[1] * 0.65)
+            ]
+            if row_joins:
+                _t, jx, jy, jw, jh = row_joins[-1]
+                return "found", (jx + jw // 2, jy + jh // 2)
+            if fallback_join_x is not None:
+                row_y = int(np.median([item[2] + item[4] // 2 for item in ln]))
+                return "found", (fallback_join_x, row_y)
+
+        return "open", None
+
+    def back_to_lobby(self, actions):
+        """Queue for the next game in a chess.com arena via 'Next Arena Game'."""
+        pos = self._find_next_arena_game_button(prefer_modal=True)
+        if pos is not None:
+            x, y = pos
+            actions.log(f"chess.com: clicking 'Next Arena Game' at ({x}, {y}). \n")
+            actions.click(x, y, tolerance=10, clicks=1, duration=np.random.uniform(0.3, 0.7))
+            actions.sleep(float(np.random.uniform(0.6, 1.2)))
+            return True
+        if self._is_arena_lobby_visible():
+            actions.log("chess.com: already in arena lobby (Standings/Cancel visible). \n")
+            return True
+        actions.log("chess.com: 'Next Arena Game' button not found on screen. \n")
+        return False
+
+    def withdraw_tournament(self, actions):
+        """Click 'X Cancel' in the chess.com arena lobby to leave the pairing queue."""
+        pos = self._find_cancel_button()
+        if pos is None:
+            actions.log("chess.com: arena Cancel button not found on screen. \n")
+            return False
+        x, y = pos
+        actions.log(f"chess.com: clicking arena Cancel button at ({x}, {y}). \n")
+        actions.click(x, y, tolerance=8, clicks=1, duration=np.random.uniform(0.3, 0.7))
+        return True
+
+    def is_tournament_finished(self):
+        """Return True if the visible chess.com arena lobby page shows the arena has ended."""
+        top_words, _ = self._panel_ocr_words(top_y_offset=0.0, height_steps=2.2)
+        top_tokens = {w[0] for w in top_words}
+        if "standings" not in top_tokens or "moves" in top_tokens:
+            return False
+        if self._find_cancel_button() is not None:
+            return False
+        header_text = " ".join(w[0] for w in top_words)
+        return _ARENA_FINISHED_RE.search(header_text) is not None
+
+    def join_tournament(self, actions, tournament_name=None, tournament_url=None):
+        """Join a chess.com Arena tournament.
+
+        Supports:
+        1. Already queued in an arena lobby (Cancel button visible -> returns True).
+        2. Direct ``tournament_url`` navigation via ``actions.navigate_url``.
+        3. Navigating to the Tournaments overlay (``/play/online/tournaments``),
+           scrolling to find ``tournament_name`` (e.g. ``"1+0"``, ``"1 + 0 Bullet Arena"``,
+           ``"3 + 0 Blitz Arena"``), and clicking its row's ``Join`` button.
+        """
+        def click(pos, tolerance=10):
+            actions.click(pos[0], pos[1], tolerance=tolerance, clicks=1,
+                          duration=np.random.uniform(0.3, 0.7))
+
+        if self._find_cancel_button() is not None:
+            actions.log("chess.com: already queued in arena lobby (Cancel button visible). \n")
+            return True
+
+        clean_url = str(tournament_url or "").strip()
+        if clean_url and getattr(actions, "navigate_url", None) is not None:
+            actions.log(f"chess.com: navigating to arena URL {clean_url}. \n")
+            actions.navigate_url(clean_url)
+            actions.sleep(2.5)
+            for _ in range(4):
+                if self._find_cancel_button() is not None:
+                    actions.log("chess.com: arena already joined after URL navigation. \n")
+                    return True
+                join_btn = self._find_green_button_matching(
+                    int(START_X + 8 * STEP), int(START_Y + 5.6 * STEP),
+                    int(5.2 * STEP), int(3.4 * STEP),
+                    re.compile(r"\bjoin\b", re.IGNORECASE),
+                )
+                if join_btn is not None:
+                    actions.log(f"chess.com: clicking arena Join button at ({join_btn[0]}, {join_btn[1]}). \n")
+                    click((join_btn[0], join_btn[1]))
+                    return True
+                actions.sleep(1.0)
+            actions.log(f"chess.com: navigated to {clean_url}, but Join button was not found. \n")
+            return False
+
+        # Check if the Tournaments modal is already open; otherwise open it.
+        state, join_pos = self._find_tournaments_modal_join(tournament_name)
+        if state == "not_open":
+            tourn_btn = self._find_tournaments_button()
+            if tourn_btn is None:
+                play_nav = self._find_play_nav_button() or self._at(PLAY_MENU_OFFSET)
+                click(play_nav)
+                actions.sleep(1.2)
+                tourn_btn = self._find_tournaments_button()
+            if tourn_btn is not None:
+                actions.log(f"chess.com: clicking Tournaments button at {tourn_btn}. \n")
+                click(tourn_btn)
+                actions.sleep(2.0)
+            elif getattr(actions, "navigate_url", None) is not None:
+                actions.log("chess.com: navigating to https://www.chess.com/play/online/tournaments. \n")
+                actions.navigate_url("https://www.chess.com/play/online/tournaments")
+                actions.sleep(2.5)
+            else:
+                actions.log("chess.com: Tournaments button not found on screen. \n")
+                return False
+            state, join_pos = self._find_tournaments_modal_join(tournament_name)
+
+        if state == "found" and join_pos is not None:
+            actions.log(f"chess.com: clicking Join for arena '{tournament_name or 'any'}' at {join_pos}. \n")
+            click(join_pos, tolerance=8)
+            return True
+
+        # Scroll down inside the Tournaments table if the desired arena is below the fold.
+        scroll_fn = getattr(actions, "scroll", None)
+        screen = self._get_screen_size()
+        if state == "open" and scroll_fn is not None and screen is not None:
+            sw, sh = screen
+            for _ in range(4):
+                scroll_fn(-5, int(sw * 0.50), int(sh * 0.60))
+                actions.sleep(0.5)
+                state, join_pos = self._find_tournaments_modal_join(tournament_name)
+                if state == "found" and join_pos is not None:
+                    actions.log(
+                        f"chess.com: clicking Join for arena '{tournament_name or 'any'}' "
+                        f"at {join_pos} after scroll. \n"
+                    )
+                    click(join_pos, tolerance=8)
+                    return True
+
+        actions.log(
+            f"chess.com: could not find matching arena '{tournament_name or 'any'}' "
+            f"in Tournaments modal (state={state}). \n"
+        )
+        return False
 
     def _detect_post_game_panel(self):
         """Detect an ended game whose centre modal was dismissed, via the
-        green 'Game Review' + 'Rematch' / 'New X min' controls on the right."""
+        green 'Next Arena Game' or 'Game Review' + 'Rematch' / 'New X min' controls."""
         try:
             panel = self._capture_post_game_panel()
             if panel is None or panel.size == 0:
@@ -741,6 +1079,21 @@ class ChessComSite(Site):
             if last_ocr is not None and (now - last_ocr) < POST_GAME_OCR_INTERVAL:
                 return None
             self._last_post_game_ocr_time = now
+            # Check white-on-green arena button first (standard panel grayscale
+            # inversion has low contrast on bright green buttons).
+            arena_btn = self._find_green_button_matching(
+                int(START_X + 8 * STEP), int(START_Y + 5.6 * STEP),
+                int(5.2 * STEP), int(3.2 * STEP),
+                _NEXT_ARENA_RE,
+            )
+            if arena_btn is not None:
+                return GameEndSignal(
+                    method="post_game_panel",
+                    detail={
+                        'green_fraction': round(green_frac, 3),
+                        'match': arena_btn[2],
+                    },
+                )
             gray = cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY)
             txt = pytesseract.image_to_string(255 - gray, config="--oem 3 --psm 6")
             match = _POST_GAME_PANEL_RE.search(txt or "")

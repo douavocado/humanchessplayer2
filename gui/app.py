@@ -38,6 +38,17 @@ from PySide6.QtWidgets import (
 )
 
 from common.lichess_tournaments import LichessTournament, fetch_public_tournaments
+
+# Standard recurring Chess.com arenas (Chess.com has no public global live-arena API).
+_CHESS_COM_ARENA_PRESETS = [
+    ("1 + 0 Bullet Arena", 60, 0),
+    ("2 + 1 Bullet Arena", 120, 1),
+    ("3 + 0 Blitz Arena", 180, 0),
+    ("3 + 2 Blitz Arena", 180, 2),
+    ("5 + 0 Blitz Arena", 300, 0),
+    ("10 + 0 Rapid Arena", 600, 0),
+]
+_CHESS_COM_ARENA_PRESET_MAP = {p[0]: p for p in _CHESS_COM_ARENA_PRESETS}
 from gui.config import (
     LauncherConfig,
     ProfileInfo,
@@ -490,9 +501,10 @@ class HumanChessLauncherApp(QMainWindow):
 
         # ---- Arena Tournament Card (shown only in Arena Mode) ----
         self.arena_card = Card(
-            "Lichess Arena Tournament",
-            subtitle="Opt-in public arena picker, auto-join scheduling, and berserk strategy",
+            "Arena Tournament",
+            subtitle="Lichess public arena picker or Chess.com arena presets, auto-join, and berserk",
         )
+        self._arena_site_mode: Optional[str] = None
         arg = QGridLayout()
         arg.setHorizontalSpacing(10)
         arg.setVerticalSpacing(8)
@@ -1255,6 +1267,11 @@ class HumanChessLauncherApp(QMainWindow):
                 self.edt_xephyr_url.setText(SITE_URLS[info.site])
         self._update_command_preview()
 
+    def _current_play_site(self) -> str:
+        name = self.cmb_play_profile.currentText().strip()
+        info = self.profile_map.get(name)
+        return info.site if info is not None else "lichess"
+
     def _update_profile_meta(self) -> None:
         name = self.cmb_play_profile.currentText().strip()
         info = self.profile_map.get(name)
@@ -1267,6 +1284,7 @@ class HumanChessLauncherApp(QMainWindow):
                 f"Site: {info.site}  •  Board: {info.board_size}px  •  Fitted: {ts}"
             )
             self.lbl_header_subtitle.setText(f"Profile: {info.name}  •  {info.site}")
+        self._sync_arena_site_ui()
 
     def _apply_tc_preset(self, secs: int, inc: int) -> None:
         self.spn_time.setValue(secs)
@@ -1277,11 +1295,61 @@ class HumanChessLauncherApp(QMainWindow):
         is_arena = self.btn_mode_arena.isChecked()
         self.arena_card.setVisible(is_arena)
         self.chk_auto_start.setVisible(not is_arena)
+        self._sync_arena_site_ui()
         self._sync_berserk_inputs()
         self._update_command_preview()
 
+    def _sync_arena_site_ui(self) -> None:
+        if not hasattr(self, "arena_card"):
+            return
+        site = self._current_play_site()
+        is_chess_com = site == "chess_com"
+        self.btn_fetch_arenas.setVisible(not is_chess_com)
+        self.btn_berserk_always.setEnabled(not is_chess_com)
+        self.btn_berserk_rule.setEnabled(not is_chess_com)
+        if is_chess_com and not self.btn_berserk_off.isChecked():
+            self.btn_berserk_off.setChecked(True)
+
+        if self._arena_site_mode == site:
+            return
+        self._arena_site_mode = site
+
+        if is_chess_com:
+            self.edt_arena_url.setPlaceholderText(
+                "Optional: https://www.chess.com/play/arena/... (or leave blank to join preset)"
+            )
+            if "lichess.org" in self.edt_arena_url.text():
+                self.edt_arena_url.clear()
+            preset_labels = [p[0] for p in _CHESS_COM_ARENA_PRESETS]
+            self.cmb_arena_tournament.blockSignals(True)
+            self.cmb_arena_tournament.clear()
+            self.cmb_arena_tournament.addItems(preset_labels)
+            if self._arena_name_str in preset_labels:
+                self.cmb_arena_tournament.setCurrentText(self._arena_name_str)
+            else:
+                self.cmb_arena_tournament.setCurrentIndex(0)
+                if not self._loading_ui:
+                    self._arena_name_str = preset_labels[0]
+            self.cmb_arena_tournament.blockSignals(False)
+            self.lbl_arena_fetch_status.setText("Pick a Chess.com arena preset or paste URL")
+        else:
+            self.edt_arena_url.setPlaceholderText("https://lichess.org/tournament/...")
+            if "chess.com" in self.edt_arena_url.text():
+                self.edt_arena_url.clear()
+            self.cmb_arena_tournament.blockSignals(True)
+            self.cmb_arena_tournament.clear()
+            if self._arena_label_map:
+                self.cmb_arena_tournament.addItems(list(self._arena_label_map.keys()))
+            self.cmb_arena_tournament.blockSignals(False)
+            self.lbl_arena_fetch_status.setText("Click Fetch or paste URL")
+
     def _sync_berserk_inputs(self) -> None:
-        rule_on = self.btn_mode_arena.isChecked() and self.btn_berserk_rule.isChecked()
+        is_chess_com = self._current_play_site() == "chess_com"
+        rule_on = (
+            not is_chess_com
+            and self.btn_mode_arena.isChecked()
+            and self.btn_berserk_rule.isChecked()
+        )
         self.spn_rule_berserk_gap.setEnabled(rule_on)
         self.spn_rule_berserk_opp_factor.setEnabled(rule_on)
         self._update_command_preview()
@@ -1415,6 +1483,21 @@ class HumanChessLauncherApp(QMainWindow):
             self.lbl_arena_fetch_status.setText("No upcoming/live standard arenas found")
 
     def _on_arena_tournament_selected(self, lbl: str) -> None:
+        if self._current_play_site() == "chess_com":
+            preset = _CHESS_COM_ARENA_PRESET_MAP.get(lbl)
+            if preset is None:
+                return
+            name, secs, inc = preset
+            self._arena_name_str = name
+            if not self._loading_ui:
+                if "lichess.org" in self.edt_arena_url.text():
+                    self.edt_arena_url.clear()
+                self.spn_time.setValue(secs)
+                self.spn_increment.setValue(inc)
+                self.chk_arena_auto_join.setChecked(True)
+                self._update_command_preview()
+            return
+
         t = self._arena_label_map.get(lbl)
         if t is None:
             return
@@ -1428,7 +1511,12 @@ class HumanChessLauncherApp(QMainWindow):
         self._update_command_preview()
 
     def _open_arena_in_xephyr(self) -> None:
-        url = self.edt_arena_url.text().strip() or "https://lichess.org/tournament"
+        default_url = (
+            "https://www.chess.com/play/online/tournaments"
+            if self._current_play_site() == "chess_com"
+            else "https://lichess.org/tournament"
+        )
+        url = self.edt_arena_url.text().strip() or default_url
         cfg = self._collect_config()
         cfg.save()
         cmd = build_xephyr_cmd("open-url", cfg, url_override=url)

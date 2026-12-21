@@ -145,11 +145,12 @@ class GameControlsBandTest(unittest.TestCase):
 class _ScriptedSite(ChessComSite):
     """detect_new_game with everything but the page test forced to 'yes'."""
 
-    def __init__(self, controls, start_button=None, modal=False):
+    def __init__(self, controls, start_button=None, modal=False, arena_lobby=False):
         super().__init__()
         self._controls = controls
         self._start_button = start_button
         self._modal = modal
+        self._arena_lobby = arena_lobby
 
     def _game_controls_visible(self):
         return self._controls
@@ -159,6 +160,9 @@ class _ScriptedSite(ChessComSite):
 
     def game_over_screen_visible(self):
         return self._modal
+
+    def _is_arena_lobby_visible(self):
+        return self._arena_lobby
 
 
 class DetectNewGameTest(unittest.TestCase):
@@ -208,6 +212,10 @@ class DetectNewGameTest(unittest.TestCase):
 
     def test_result_modal_still_wins(self):
         site = _ScriptedSite(controls=True, modal=True)
+        self.assertIsNone(site.detect_new_game(expected_time=60))
+
+    def test_refuses_arena_lobby_even_when_game_controls_band_is_non_flat(self):
+        site = _ScriptedSite(controls=True, arena_lobby=True)
         self.assertIsNone(site.detect_new_game(expected_time=60))
 
     def test_a_board_that_is_not_start_like_is_still_refused(self):
