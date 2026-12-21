@@ -25,6 +25,7 @@ from .config import AnalysisConfig
 from .fetch_chesscom import fetch_chesscom_user_games
 from .fetch_lichess import fetch_user_games
 from .fetch_session import export_session_games, parse_iso_timestamp
+from .offpolicy_replay import add_replay_args, run_from_args as cmd_replay
 from .orchestrate import DiagnosticSpec, run_diagnostic, save_result
 from .outlier_check import evaluate as evaluate_outliers
 from .parallel import collect_units
@@ -387,6 +388,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add_engine_args(ps)
     _add_filter_args(ps)
     ps.set_defaults(func=cmd_session)
+
+    prep = sub.add_parser(
+        "replay",
+        help="off-policy teacher-forcing replay of the bot on real human games",
+    )
+    add_replay_args(prep)
+    prep.set_defaults(func=cmd_replay)
 
     return parser
 

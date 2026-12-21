@@ -217,6 +217,33 @@ Use `--session <id>` (repeatable), `--since` / `--until`, or `--site {all,liches
 to narrow the slice. Standalone PGN export is also available via
 `venv/bin/python -m cheat_detection.fetch_session`.
 
+### Off-policy replay on real human games (`replay`)
+
+Instead of bot-vs-bot self-play, `replay` steps the bot (`Engine` + `SimClient`)
+through real human-vs-human games using **teacher forcing** (feeding real board
+histories, real clocks, and real opponent moves, then advancing with the actual
+human move). It outputs:
+
+1. **Paired human-prediction & residual tables** on identical positions: exact
+   human-move match rate (overall and sliced by phase, eval regime, sharpness,
+   and clock pressure), paired `bot - human` diffs on T1 match, ACPL,
+   win-chance loss, blunder rate, EMT, and `corr(bot_emt, human_emt)`.
+2. **Standard `cheat_detection` baseline + `outlier_check`** on the bot's
+   counterfactual units, reusing the SQLite Stockfish eval cache.
+
+```bash
+venv/bin/python -m cheat_detection.analyze replay \
+    --pgn cheat_detection/corpora/bullet_1plus0_2300_plus.pgn \
+    --rating 2500 2800 --tc 60+0 --max-units 40 --workers 4 \
+    --baseline cheat_detection/baselines/bullet_1plus0_2500_2800.json \
+    --dispersion cheat_detection/baselines/dispersion_2500_2800.json \
+    --out-jsonl cheat_detection/runs/offpolicy/replays.jsonl \
+    --out-md cheat_detection/runs/offpolicy/report.md
+```
+
+Pass `--from-jsonl <replays.jsonl>` to re-analyse saved replays without
+re-running the bot.
+
 ### Manual steps
 
 The `baseline` and `report` subcommands remain for fine control.
@@ -335,6 +362,7 @@ per worker and everything already committed is reused on the next run.
 | `fetch_lichess.py` | download a Lichess user's games or batch-export game IDs via the API |
 | `fetch_chesscom.py` | download a Chess.com user's standard games (with clocks) from public monthly archives |
 | `fetch_session.py` | slice `logs/game_history.jsonl` by session/date/site and export exact real bot games |
+| `offpolicy_replay.py` | off-policy teacher-forcing replay on real human games + paired move/timing residuals |
 | `fetch_corpus.py` | filter a Lichess dump to a rating band + time control |
 | `pgn_loader.py` | PGN → per-move records with elapsed move times (Lichess & Chess.com clocks) |
 | `engine_analysis.py` | Stockfish multi-PV with on-disk cache |
@@ -342,7 +370,7 @@ per worker and everything already committed is reused on the next run.
 | `pipeline.py` | PGN → analysis → features → per-unit vectors |
 | `baseline.py` | build/load the human reference distribution |
 | `report.py` | compare bot vs. baseline, render markdown/JSON |
-| `analyze.py` | CLI (`run`, `fetch-games`, `session`, `baseline`, `report` subcommands) |
+| `analyze.py` | CLI (`run`, `fetch-games`, `session`, `replay`, `baseline`, `report` subcommands) |
 
 ## Notes & limitations
 
