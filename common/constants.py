@@ -282,11 +282,11 @@ GAME_SNAP_GATE_RANGE = (0.55, 0.95)
 # per-game draw above, so the trust-the-gut-vs-grinding character survives the
 # split rather than being flattened by it.
 #
-# Both default to 0.0: the mechanism ships inert (bit-identical behaviour, no
-# extra RNG draw) and the values come from a sweep, exactly as the breadth
-# bonuses did. Grid and judging criteria:
-# docs/superpowers/specs/2026-07-27-ambiguity-snap-gate-design.md
-AMBIGUITY_FORCED_SNAP_DELTA = 0.0   # ambiguity == 1: raise the snap probability
+# Tuned 2026-12-21 via 60-unit off-policy replay + 50-game full 60+0 sim:
+# +0.20 raises the sharp-forced snap probability, cutting corr_time_sharpness
+# and t1_rate_forced while dropping full-sim player-outliers 3 -> 1 and
+# persistent-bf 7 -> 3 (mean|player_z| 1.212 -> 1.097).
+AMBIGUITY_FORCED_SNAP_DELTA = 0.20   # ambiguity == 1: raise the snap probability
 AMBIGUITY_MESSY_SNAP_DELTA = 0.0    # ambiguity >= 2: lower it
 # "Hesitation before the mistake" (engine.py:_adjust_time_for_move_loss):
 # humans think longer in positions where they end up erring, giving a
@@ -302,10 +302,9 @@ AMBIGUITY_MESSY_SNAP_DELTA = 0.0    # ambiguity >= 2: lower it
 # they are sure of. The trim keeps the mean move time level despite the
 # stretches and adds correlation from the fast side.
 MISTAKE_HESITATION_WC_LOSS = 0.05
-# 0.75 -> 0.88 and snap 0.6 -> 0.7 for the 2500-2800 band: its
-# time-vs-loss correlation is stronger (pop mean 0.109; the bot sat at
-# player_z -1.3..-1.6, the largest residual after the means centred).
-MISTAKE_HESITATION_PROB = 0.88
+# 0.88 -> 0.78 (2026-12-21): live 149-game audit showed corr_time_cploss
+# overshooting at player_z=+2.26; easing back to 0.78 keeps it centered.
+MISTAKE_HESITATION_PROB = 0.78
 MISTAKE_HESITATION_RANGE = (1.4, 2.6)
 MISTAKE_HESITATION_MIN_TIME = 10
 MISTAKE_SNAP_WC_LOSS = 0.02
