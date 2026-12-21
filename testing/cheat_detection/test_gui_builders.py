@@ -21,6 +21,9 @@ class _DummyVar:
 class TestGuiCommandBuilders(unittest.TestCase):
     def _make_stub_gui(self) -> DiagnosticGUI:
         gui = DiagnosticGUI.__new__(DiagnosticGUI)
+        gui._baseline_map = {"bullet_1plus0_2500_2800.json": "/abs/b.json"}
+        gui._disp_map = {"dispersion_2500_2800.json": "/abs/d.json"}
+        gui._recent_map = {}
         # Simulation tab vars
         gui.s_games = _DummyVar("10")
         gui.s_tc = _DummyVar("60+0")

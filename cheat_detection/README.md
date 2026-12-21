@@ -145,6 +145,9 @@ Everything runs from the repo root with the repo venv.
 venv/bin/python -m cheat_detection.gui
 ```
 
+See [GUI_GUIDE.md](GUI_GUIDE.md) for a full walkthrough of all tabs and how to
+read the charts and flags.
+
 Enter the bot's Lichess or Chess.com account (`site` selector, optional `since`/`until`
 date slice), rating band and time control, point at a baseline (or a corpus PGN
 to build one), and hit **Run diagnostic**. Analysis runs in a background thread;
