@@ -26,7 +26,7 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox, ttk
 
 import matplotlib
 
@@ -163,7 +163,8 @@ class DiagnosticGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Bot Human-Likeness Diagnostic")
-        self.root.geometry("1180x800")
+        self.root.geometry("1260x820")
+        self._configure_styles()
         self.q: queue.Queue = queue.Queue()
         self.worker: threading.Thread | None = None
         self.last_result = None
@@ -199,6 +200,17 @@ class DiagnosticGUI:
         self._build_sim_tab()
         self._build_guide_tab()
         self.root.after(120, self._drain_queue)
+
+    def _configure_styles(self) -> None:
+        """Set explicit Treeview row height so rows never overlap on Linux/HiDPI."""
+        style = ttk.Style(self.root)
+        try:
+            linespace = tkfont.nametofont("TkDefaultFont").metrics("linespace")
+        except tk.TclError:
+            linespace = 16
+        rowheight = max(26, linespace + 10)
+        style.configure("Diag.Treeview", rowheight=rowheight)
+        style.configure("Diag.Treeview.Heading", padding=(4, 4))
 
     def _refresh_preset_maps(self) -> None:
         self._baseline_map = {
@@ -412,12 +424,13 @@ class DiagnosticGUI:
 
     # ------------------------------------------------------------------ body
     def _build_body(self):
-        body = ttk.Frame(self.tab_diag)
+        body = ttk.PanedWindow(self.tab_diag, orient="horizontal")
         body.pack(fill="both", expand=True, padx=8, pady=4)
 
         left = ttk.Frame(body)
-        left.pack(side="left", fill="both", expand=True)
-        self.verdict = ttk.Label(left, text="", font=("TkDefaultFont", 11, "bold"))
+        body.add(left, weight=5)
+        self.verdict = ttk.Label(left, text="", font=("TkDefaultFont", 10, "bold"),
+                                 wraplength=560, justify="left")
         self.verdict.pack(anchor="w")
         chart_bar = ttk.Frame(left)
         chart_bar.pack(anchor="w", pady=(2, 0))
@@ -428,22 +441,42 @@ class DiagnosticGUI:
             text="  click a feature in the table to see its distribution",
         )
         self.chart_hint.pack(side="left")
-        self.fig = Figure(figsize=(5.6, 5.4), dpi=96)
+        self.fig = Figure(figsize=(5.4, 5.2), dpi=96)
         self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, master=left)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
         self._draw_empty()
 
         right = ttk.Frame(body)
-        right.pack(side="right", fill="both", expand=True, padx=(8, 0))
+        body.add(right, weight=6)
+        tree_wrap = ttk.Frame(right)
+        tree_wrap.pack(fill="both", expand=True)
+        tree_wrap.rowconfigure(0, weight=1)
+        tree_wrap.columnconfigure(0, weight=1)
+
         cols = ("feature", "human", "bot", "z", "p", "vratio", "vp")
-        self.tree = ttk.Treeview(right, columns=cols, show="headings", height=18)
-        for c, txt, w in [("feature", "Feature", 200), ("human", "Human m±sd", 115),
-                          ("bot", "Bot", 75), ("z", "z", 55), ("p", "p (Welch)", 75),
-                          ("vratio", "σ ratio", 60), ("vp", "var p", 65)]:
-            self.tree.heading(c, text=txt)
-            self.tree.column(c, width=w, anchor="w")
-        self.tree.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(
+            tree_wrap, columns=cols, show="headings", height=16, style="Diag.Treeview"
+        )
+        col_specs = [
+            ("feature", "Feature", 190, 140, True, "w"),
+            ("human", "Human m±sd", 105, 95, False, "e"),
+            ("bot", "Bot", 68, 60, False, "e"),
+            ("z", "z", 54, 48, False, "e"),
+            ("p", "p (Welch)", 72, 65, False, "e"),
+            ("vratio", "σ ratio", 58, 52, False, "e"),
+            ("vp", "var p", 64, 58, False, "e"),
+        ]
+        for c, txt, w, mw, stretch, anchor in col_specs:
+            self.tree.heading(c, text=txt, anchor=anchor)
+            self.tree.column(c, width=w, minwidth=mw, stretch=stretch, anchor=anchor)
+
+        ysb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
+        xsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=ysb.set, xscrollcommand=xsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        ysb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self._on_feature_select)
 
         logf = ttk.LabelFrame(self.tab_diag, text="Log", padding=4)
