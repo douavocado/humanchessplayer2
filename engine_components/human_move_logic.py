@@ -41,6 +41,7 @@ from common.constants import (
     PASSED_PAWN_END_SF, SOLO_FACTOR_SF, THREATENED_LVL_DIFF_SF,
     REPETITION_DRAW_EVAL, REPETITION_TWOFOLD_PENALTY, REPETITION_WINNING_EVAL,
     HUMAN_PROGRESS_MIN_EVAL, HUMAN_PROGRESS_SCALE_CP, PROGRESS_EVAL_TOLERANCE,
+    HUMAN_PRIOR_MIN_EVAL, HUMAN_PRIOR_WEIGHT, HUMAN_PRIOR_MIN_LOG_RATIO,
 )
 
 
@@ -787,4 +788,37 @@ def human_endgame_progress_adjustments(
             net += bonus
         if net != 0.0:
             adjustments[move_uci] = net * scale_cp
+    return adjustments
+
+
+def compute_human_prior_adjustments(
+    move_evals: dict,
+    raw_move_probs: dict,
+    liq_urgency: float = 0.0,
+    min_eval: float = HUMAN_PRIOR_MIN_EVAL,
+    weight: float = HUMAN_PRIOR_WEIGHT,
+    min_log_ratio: float = HUMAN_PRIOR_MIN_LOG_RATIO,
+) -> dict:
+    """Soft log-probability human prior gated to decided winning positions.
+
+    Only active when ``best_eval >= min_eval`` and flag-insurance liquidation
+    is inactive (``liq_urgency == 0.0``). Returns ``{move_uci: delta_cp}``
+    (<= 0.0) penalising low-probability shortlist moves relative to the
+    highest-probability shortlisted move in ``raw_move_probs`` (the unaltered
+    NN human distribution).
+    """
+    if weight <= 0.0 or liq_urgency > 0.0 or not move_evals or not raw_move_probs:
+        return {}
+    valid_evals = [v[0] for v in move_evals.values() if v[0] is not None]
+    if not valid_evals or max(valid_evals) < min_eval:
+        return {}
+    p_max = max((float(raw_move_probs.get(m, 0.0)) for m in move_evals), default=0.0)
+    if p_max <= 0.0:
+        return {}
+    adjustments = {}
+    for m in move_evals:
+        p = max(float(raw_move_probs.get(m, 0.0)), 1e-6)
+        log_ratio = max(float(np.log(p / p_max)), float(min_log_ratio))
+        if log_ratio != 0.0:
+            adjustments[m] = weight * log_ratio
     return adjustments

@@ -519,6 +519,17 @@ class Engine:
                 {self.current_board.san(chess.Move.from_uci(m)): round(v, 1)
                  for m, v in progress_adjustments.items()})
 
+        # Soft log-probability human prior gated to decided winning positions
+        # (best_eval >= HUMAN_PRIOR_MIN_EVAL), so flat winning ties favour
+        # natural human moves without altering normal middlegames.
+        prior_adjustments = human_move_logic.compute_human_prior_adjustments(
+            new_human_move_evals, un_altered_move_dic, liq_urgency=liq_urgency
+        )
+        if prior_adjustments:
+            self.log += "Human-prior adjustments (cp): {} \n".format(
+                {self.current_board.san(chess.Move.from_uci(m)): round(v, 1)
+                 for m, v in prior_adjustments.items()})
+
         # To further randomise and avoid repetitional play, we cloud the evaluations further by some Gaussian noise
         # To incentivise re-evaluated moves (so that spending longer on moves actually means better judgement)
         # we have larger noise levels for non re-evaluated moves. The greater the depth 
@@ -565,6 +576,7 @@ class Engine:
                 effective_eval + noise + capture_bonus
                 + liq_bonuses.get(move_uci, 0.0)
                 + progress_adjustments.get(move_uci, 0.0)
+                + prior_adjustments.get(move_uci, 0.0)
             )
         
         san_human_move_evals = {self.current_board.san(chess.Move.from_uci(k)): v for k, v in eval_only_dic.items()}

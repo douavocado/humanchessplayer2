@@ -118,6 +118,13 @@ THREATENED_LVL_DIFF_SF = 0.4485
 DEPTH_PENALTY = 15
 ZERO_DEPTH_PENALTY = 30
 CAPTURE_BONUS = 10
+# Soft log-probability human prior gated to already-decided winning positions
+# (best candidate eval >= HUMAN_PRIOR_MIN_EVAL). Breaks flat +500..+750 ties
+# toward natural human moves (e.g. Bxd8/Kxg2/Qe7+) instead of 1-3% sidelines
+# (Bh4/h6/Kg1), while leaving equal/tactical/losing positions 100% untouched.
+HUMAN_PRIOR_MIN_EVAL = 450
+HUMAN_PRIOR_WEIGHT = 15.0
+HUMAN_PRIOR_MIN_LOG_RATIO = -3.5
 
 
 QUICKNESS = 2.5 # adjust depending on computer fastness. The bigger the number the slower the moves made
