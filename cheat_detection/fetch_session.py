@@ -81,12 +81,14 @@ def filter_history_records(
     until: float | None = None,
     site: str | None = None,
     time_control: str | None = None,
+    commit: str | None = None,
     include_aborted: bool = False,
     min_bot_moves: int = 2,
 ) -> list[GameRecord]:
     """Filter ``GameRecord`` entries from ``game_history.jsonl``."""
     target_tc = parse_time_control(time_control) if time_control else None
     site_norm = site.strip().lower() if site and site.lower() != "all" else None
+    commit_prefix = commit.strip().lower() if commit else None
 
     wanted_sessions: set[str] | None = None
     if sessions:
@@ -119,6 +121,8 @@ def filter_history_records(
         if until is not None and r.started_at > until:
             continue
         if target_tc is not None and not _history_tc_matches(r.time_control, target_tc):
+            continue
+        if commit_prefix and not (r.git_commit or "").lower().startswith(commit_prefix):
             continue
         out.append(r)
     return out
@@ -178,6 +182,7 @@ def export_session_games(
     until: float | None = None,
     site: str | None = None,
     time_control: str | None = None,
+    commit: str | None = None,
     chesscom_user: str | None = None,
     include_aborted: bool = False,
     on_log: Callable[[str], None] | None = None,
@@ -198,6 +203,7 @@ def export_session_games(
         until=until,
         site=site,
         time_control=time_control,
+        commit=commit,
         include_aborted=include_aborted,
     )
 
@@ -319,6 +325,7 @@ def main(argv=None) -> int:
     p.add_argument("--until", help="include games started at/before ISO date/time")
     p.add_argument("--site", choices=["all", "lichess", "chess_com"], default="all")
     p.add_argument("--tc", help="exact time control to keep, e.g. 60+0")
+    p.add_argument("--commit", help="filter games recorded on a git commit prefix")
     p.add_argument("--chesscom-user",
                    help="Chess.com username (required to fetch Chess.com session games)")
     p.add_argument("--include-aborted", action="store_true",
@@ -334,6 +341,7 @@ def main(argv=None) -> int:
         until=parse_iso_timestamp(args.until) if args.until else None,
         site=args.site,
         time_control=args.tc,
+        commit=args.commit,
         chesscom_user=args.chesscom_user,
         include_aborted=args.include_aborted,
         on_log=print,

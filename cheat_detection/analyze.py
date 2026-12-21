@@ -226,6 +226,7 @@ def cmd_session(args) -> int:
         until=parse_iso_timestamp(args.until) if args.until else None,
         site=args.site,
         time_control=args.tc,
+        commit=args.commit,
         chesscom_user=args.chesscom_user,
         include_aborted=args.include_aborted,
         on_log=print,
@@ -373,6 +374,7 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--since", help="include games started at/after ISO date/time")
     ps.add_argument("--until", help="include games started at/before ISO date/time")
     ps.add_argument("--site", choices=["all", "lichess", "chess_com"], default="all")
+    ps.add_argument("--commit", help="filter games recorded on a git commit prefix")
     ps.add_argument("--chesscom-user",
                     help="Chess.com username (required when exporting Chess.com session games)")
     ps.add_argument("--player", nargs="+",

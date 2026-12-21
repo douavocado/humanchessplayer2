@@ -90,6 +90,8 @@ class GameRecord:
     url: str = ""
     final_fen: str = ""
     session_dir: str = ""
+    git_commit: str = ""
+    git_dirty: bool = False
 
     @property
     def duration_seconds(self) -> float:
@@ -459,6 +461,9 @@ def record_completed_game(
     end_method = getattr(signal, "method", "") or ""
     end_detail = signal.describe() if signal is not None and hasattr(signal, "describe") else ""
 
+    from common.version_info import get_bot_version_info
+
+    ver = get_bot_version_info()
     rec = GameRecord(
         game_id=uuid.uuid4().hex[:12],
         started_at=float(start_ts),
@@ -477,6 +482,8 @@ def record_completed_game(
         resigned_by_bot=bool(resigned_by_bot),
         final_fen=final_fen or "",
         session_dir=str(session_dir or ""),
+        git_commit=str(ver.get("git_commit", "")),
+        git_dirty=bool(ver.get("git_dirty", False)),
     )
 
     try:

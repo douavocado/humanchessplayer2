@@ -288,13 +288,47 @@ class TestAnalyzeCliExtensions(unittest.TestCase):
         self.assertEqual(args_fetch.site, "chess_com")
 
         args_sess = parser.parse_args([
-            "session", "--last-sessions", "2",
+            "session", "--last-sessions", "2", "--commit", "937a5be",
             "--baseline", "b.json", "--dispersion", "d.json",
             "--tc", "60+0", "--chesscom-user", "mybot",
         ])
         self.assertEqual(args_sess.last_sessions, 2)
+        self.assertEqual(args_sess.commit, "937a5be")
         self.assertEqual(args_sess.chesscom_user, "mybot")
         self.assertEqual(args_sess.dispersion, "d.json")
+
+    def test_version_stamping_and_commit_filter(self):
+        from common.logging import SessionLogger
+        from common.version_info import format_version_banner, get_bot_version_info
+
+        info = get_bot_version_info()
+        self.assertTrue(info["git_commit"])
+        banner = format_version_banner(info)
+        self.assertIn(f"git={info['git_commit']}", banner)
+
+        with tempfile.TemporaryDirectory() as td:
+            logger = SessionLogger(base_dir=td, console_output=False)
+            logger.close()
+            info_txt = (logger.session_dir / "session_info.txt").read_text(encoding="utf-8")
+            client_log = (logger.session_dir / "client.log").read_text(encoding="utf-8")
+            engine_log = (logger.session_dir / "engine.log").read_text(encoding="utf-8")
+            self.assertIn("Git Commit:", info_txt)
+            self.assertIn("Bot Config:", info_txt)
+            self.assertIn("[VERSION]", client_log)
+            self.assertIn("[VERSION]", engine_log)
+
+        recs = [
+            GameRecord(
+                game_id="a", started_at=1.0, ended_at=2.0, bot_moves=10,
+                git_commit="937a5be",
+            ),
+            GameRecord(
+                game_id="b", started_at=3.0, ended_at=4.0, bot_moves=10,
+                git_commit="bfd4eb7",
+            ),
+        ]
+        kept = filter_history_records(recs, commit="937a")
+        self.assertEqual([r.game_id for r in kept], ["a"])
 
 
 if __name__ == "__main__":

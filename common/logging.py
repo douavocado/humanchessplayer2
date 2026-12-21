@@ -231,8 +231,9 @@ class SessionLogger:
         # Update 'latest' symlink
         self._update_latest_symlink()
         
-        # Write session info
+        # Write session info + version banner at start of both logs
         self._write_session_info()
+        self._log_version_banner()
         
         # Track game count for sub-session organisation
         self._game_count = 0
@@ -250,16 +251,32 @@ class SessionLogger:
             pass  # Symlinks may not work on all platforms
     
     def _write_session_info(self) -> None:
-        """Write session metadata to a separate file."""
+        """Write session metadata (including git/config version) to session_info.txt."""
+        from common.version_info import get_bot_version_info
+
+        v = get_bot_version_info()
+        cfg = v.get("bot_config") or {}
+        cfg_str = ", ".join(f"{k}={val}" for k, val in cfg.items()) if cfg else "n/a"
         info_file = self.session_dir / "session_info.txt"
         info = [
             f"Session ID: {self.session_id}",
             f"Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             f"Working Directory: {os.getcwd()}",
+            f"Git Commit: {v['git_commit']} ({v['git_branch']}, {'dirty' if v['git_dirty'] else 'clean'})",
+            f"Git Subject: {v['git_subject'] or 'n/a'}",
+            f"Bot Config: {cfg_str}",
             "",
         ]
         with open(info_file, 'w') as f:
             f.write('\n'.join(info))
+
+    def _log_version_banner(self) -> None:
+        """Stamp the bot git revision and config at the top of client.log and engine.log."""
+        from common.version_info import format_version_banner
+
+        banner = format_version_banner()
+        self._client.log(LogLevel.INFO, banner, context="VERSION")
+        self._engine.log(LogLevel.INFO, banner, context="VERSION")
     
     @classmethod
     def get_instance(cls) -> Optional['SessionLogger']:
