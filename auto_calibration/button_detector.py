@@ -744,6 +744,54 @@ class ButtonDetector:
 
         return self._find_phrase_in_region(region, [withdraw_re], offset_x=ox, offset_y=oy)
 
+    def _find_tournament_closed_banner(
+        self,
+        region: np.ndarray,
+        patterns: List[re.Pattern],
+    ) -> bool:
+        """
+        Detect Lichess's blue info banner (white text on ~#3692e7 / #1b78d0
+        background) announcing e.g. "The tournament pairings are now closed.".
+
+        Extracting the blue banner contour and inverting its grayscale channel
+        before OCR is far more reliable than full-page OCR for white text on
+        medium blue.
+        """
+        if region is None or region.size == 0 or region.ndim != 3:
+            return False
+
+        hsv = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+        blue_mask = cv2.inRange(hsv, (92, 60, 70), (132, 255, 255))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (15, 5))
+        closed = cv2.morphologyEx(blue_mask, cv2.MORPH_CLOSE, kernel)
+        contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        for cnt in contours:
+            x, y, w, h = cv2.boundingRect(cnt)
+            if w < 160 or not (14 <= h <= 90):
+                continue
+            if w / float(h) < 4.0:
+                continue
+            if cv2.contourArea(cnt) / float(w * h) < 0.65:
+                continue
+
+            crop = region[y:y + h, x:x + w]
+            up = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+            gray = cv2.cvtColor(up, cv2.COLOR_BGR2GRAY)
+            inv = 255 - gray
+            _, otsu_inv = cv2.threshold(inv, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+            for variant in (inv, otsu_inv):
+                for psm in ("--oem 3 --psm 7", "--oem 3 --psm 6"):
+                    try:
+                        txt = pytesseract.image_to_string(variant, config=psm)
+                    except Exception:
+                        continue
+                    cleaned = " ".join(txt.split())
+                    if any(pat.search(cleaned) for pat in patterns):
+                        return True
+        return False
+
     def is_tournament_finished_screen(
         self,
         image: np.ndarray = None,
@@ -760,26 +808,50 @@ class ButtonDetector:
         img_h, img_w = image.shape[:2]
         if search_region is None:
             search_region = (
-                int(img_w * 0.20),
-                int(img_h * 0.10),
-                int(img_w * 0.75),
-                int(img_h * 0.50),
+                int(img_w * 0.15),
+                int(img_h * 0.08),
+                int(img_w * 0.85),
+                int(img_h * 0.52),
             )
         region, ox, oy = self._crop_search_region(image, search_region)
         if region is None:
             return False
 
+        # Unambiguous tournament-ended notices (check before active_pat so stray
+        # words like "join"/"pause" in chat/rules/controls never mask them).
+        explicit_finished_pats = [
+            re.compile(r"\bpairings?\s+(?:are\s+)?(?:now\s+)?closed\b", re.IGNORECASE),
+            re.compile(r"\btournament\s+(?:is\s+)?(?:complete|finished)\b", re.IGNORECASE),
+        ]
+
+        # Fast path: Lichess blue "The tournament pairings are now closed." banner.
+        if self._find_tournament_closed_banner(region, explicit_finished_pats):
+            return True
+
+        # Single-pass OCR fallback over the upper-center region so negative
+        # checks during await_new_game() stay fast (~200-350ms instead of
+        # running 24 full-region Tesseract passes).
+        gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY) if region.ndim == 3 else region
+        ocr_img = (255 - gray) if float(np.mean(gray)) < 127.0 else gray
+        try:
+            text = " ".join(
+                pytesseract.image_to_string(ocr_img, config="--oem 3 --psm 6").split()
+            )
+        except Exception:
+            text = ""
+
+        if any(pat.search(text) for pat in explicit_finished_pats):
+            return True
+
         # If JOIN / PAUSE / WITHDRAW is visible, the tournament is still active/upcoming.
-        active_pat = [re.compile(r"\b(join|pause|withdraw)\b", re.IGNORECASE)]
-        if self._find_phrase_in_region(region, active_pat, offset_x=ox, offset_y=oy) is not None:
+        if re.search(r"\b(join|pause|withdraw)\b", text, re.IGNORECASE):
             return False
 
-        finished_pats = [
-            re.compile(r"\btournament\s+(complete|finished)\b", re.IGNORECASE),
+        soft_finished_pats = [
             re.compile(r"\bfinal\s+standings\b", re.IGNORECASE),
             re.compile(r"\bwinners\b", re.IGNORECASE),
         ]
-        return self._find_phrase_in_region(region, finished_pats, offset_x=ox, offset_y=oy) is not None
+        return any(pat.search(text) for pat in soft_finished_pats)
 
     def find_arena_tournaments_menu_item(
         self,

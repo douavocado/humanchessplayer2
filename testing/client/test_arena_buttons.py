@@ -238,6 +238,88 @@ class TestArenaButtonDetection(unittest.TestCase):
         img_done = _make_panel_image("TOURNAMENT COMPLETE", (980, 260), dark_theme=True)
         self.assertTrue(is_tournament_finished_screen(image=img_done))
 
+    def test_tournament_closed_blue_banner_detection(self) -> None:
+        """Lichess shows a blue info banner when arena pairings close."""
+        for dark in (False, True):
+            for text in (
+                "The tournament pairings are now closed.",
+                "All tournament pairings now closed",
+            ):
+                bg = (28, 28, 30) if dark else (242, 242, 242)
+                img = np.full((1080, 1920, 3), bg, dtype=np.uint8)
+                # Lichess blue notice bar (#3692e7 -> BGR 231, 146, 54)
+                cv2.rectangle(img, (540, 260), (1325, 294), (218, 150, 78), -1)
+                cv2.putText(
+                    img,
+                    text,
+                    (740, 283),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.62,
+                    (255, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+                # Even if "PAUSE" appears elsewhere in the scan region, the
+                # explicit closed-pairings banner must win.
+                fg = (220, 220, 220) if dark else (40, 40, 40)
+                cv2.putText(
+                    img,
+                    "PAUSE",
+                    (1220, 420),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    fg,
+                    2,
+                    cv2.LINE_AA,
+                )
+                self.assertTrue(
+                    is_tournament_finished_screen(image=img),
+                    f"Failed to detect blue banner (dark={dark}, text={text!r})",
+                )
+
+        # A blue banner with unrelated text must not false-positive.
+        img_other = np.full((1080, 1920, 3), 242, dtype=np.uint8)
+        cv2.rectangle(img_other, (540, 260), (1325, 294), (218, 150, 78), -1)
+        cv2.putText(
+            img_other,
+            "Waiting for next round pairing",
+            (740, 283),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.62,
+            (255, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+        self.assertFalse(is_tournament_finished_screen(image=img_other))
+
+    def test_await_new_game_exits_early_on_stop_check(self) -> None:
+        import sys
+
+        for mod in ("engine", "common.custom_cursor", "pyautogui"):
+            sys.modules.setdefault(mod, MagicMock())
+
+        from clients import mp_original as mp
+
+        calls = {"n": 0}
+
+        def _stop_after_one() -> bool:
+            calls["n"] += 1
+            return calls["n"] >= 1
+
+        with patch.object(mp, "new_game_found", return_value=None), \
+             patch.object(mp, "save_debug_screenshot") as mock_save, \
+             patch.object(mp, "play_sound") as mock_sound:
+            res = mp.await_new_game(
+                timeout=30,
+                expected_time=180,
+                stop_check=_stop_after_one,
+                stop_check_interval=0.0,
+            )
+
+        self.assertIsNone(res)
+        mock_save.assert_not_called()
+        mock_sound.assert_not_called()
+
     def test_join_tournament_navigates_via_address_bar(self) -> None:
         site = LichessSite()
         actions = MagicMock()

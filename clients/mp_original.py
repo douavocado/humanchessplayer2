@@ -514,15 +514,32 @@ def new_game_found(expected_time=None):
     """
     return SITE.detect_new_game(expected_time=expected_time)
 
-def await_new_game(timeout=60, expected_time=None):
+def await_new_game(timeout=60, expected_time=None, stop_check=None, stop_check_interval=5.0):
     global LOG
     time_start = time.time()
+    last_stop_check = time_start
     while time.time() - time_start < timeout:
         res = new_game_found(expected_time=expected_time)
         if res is not None:
             sound_file = "assets/audio/new_game_found.mp3"
             play_sound(sound_file)
             return res
+        if stop_check is not None:
+            now = time.time()
+            if now - last_stop_check >= stop_check_interval:
+                last_stop_check = now
+                try:
+                    if stop_check():
+                        return None
+                except Exception:
+                    pass
+
+    if stop_check is not None:
+        try:
+            if stop_check():
+                return None
+        except Exception:
+            pass
 
     debug_files = save_debug_screenshot(
         "new_game_timeout",

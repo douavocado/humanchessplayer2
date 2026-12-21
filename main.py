@@ -1112,7 +1112,14 @@ if args.arena == True:
     idle_cycles = 0
     while True:
         time.sleep(0.5)
-        res = await_new_game(timeout=60, expected_time=args.time if args.time > 0 else None)
+        if is_tournament_finished():
+            session_logger.client_info("Tournament finished — exiting arena mode.")
+            break
+        res = await_new_game(
+            timeout=60,
+            expected_time=args.time if args.time > 0 else None,
+            stop_check=is_tournament_finished,
+        )
         if res is not None:
             idle_cycles = 0
             session_logger.start_game({
