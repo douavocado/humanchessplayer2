@@ -23,6 +23,7 @@ from models.alter_move_prob_nn import AlterMoveProbNN
 from common.board_information import (
     phase_of_game, king_danger, get_lucas_analytics, is_under_mate_threat
 )
+from common.window_icon import apply_window_icon
 
 class ChessGUI:
     def __init__(self, root):
@@ -1168,7 +1169,8 @@ def main(argv=None):
                          help="Tick 'Alter Move Probabilities' before analysing")
     args = parser.parse_args(argv)
 
-    root = tk.Tk()
+    root = tk.Tk(className="hcp-model-explorer")
+    apply_window_icon(root, "model_explorer.png")
     app = ChessGUI(root)
 
     if args.weight_type:

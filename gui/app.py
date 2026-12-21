@@ -13,6 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Dict, List, Optional
 
 from common.lichess_tournaments import LichessTournament, fetch_public_tournaments
+from common.window_icon import apply_window_icon
 
 from gui.config import (
     LauncherConfig,
@@ -79,8 +80,9 @@ GLAMOR_OPTIONS = ["auto", "yes", "no"]
 
 class HumanChessLauncherApp(tk.Tk):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(className="hcp-controller")
         self.title("HumanChessPlayer — Control Center")
+        apply_window_icon(self, "controller.png")
         self.geometry("1080x820")
         self.minsize(920, 700)
         self.configure(bg=COLORS["bg"])

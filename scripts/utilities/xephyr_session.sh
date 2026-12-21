@@ -174,7 +174,7 @@ cmd_start() {
         local extra=("$@")
         : > "$PID_FILE"
         echo "Starting Xephyr on DISPLAY=${DISPLAY_NUM} (${SCREEN_SIZE}x24${extra[*]:+, ${extra[*]}})..."
-        env "${xephyr_env[@]}" Xephyr "$DISPLAY_NUM" -screen "${SCREEN_SIZE}x24" "${extra[@]}" -ac -title "HumanChessPlayer (${DISPLAY_NUM})" >/dev/null 2>&1 &
+        env "${xephyr_env[@]}" Xephyr "$DISPLAY_NUM" -screen "${SCREEN_SIZE}x24" "${extra[@]}" -ac -name "hcp-xephyr" -title "HumanChessPlayer (${DISPLAY_NUM})" >/dev/null 2>&1 &
         local xpid=$!
         echo "$xpid" >> "$PID_FILE"
 
