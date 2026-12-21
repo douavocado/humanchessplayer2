@@ -30,6 +30,7 @@ from .orchestrate import DiagnosticSpec, run_diagnostic, save_result
 from .outlier_check import evaluate as evaluate_outliers
 from .parallel import collect_units
 from .pgn_loader import parse_tc_seconds  # re-exported for existing importers
+from .position_suite import add_suite_args, run_suite_from_args as cmd_suite
 from .report import build_report
 
 
@@ -395,6 +396,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_replay_args(prep)
     prep.set_defaults(func=cmd_replay)
+
+    psuite = sub.add_parser(
+        "suite",
+        help="run curated position Monte Carlo regression suite",
+    )
+    add_suite_args(psuite)
+    psuite.set_defaults(func=cmd_suite)
 
     return parser
 

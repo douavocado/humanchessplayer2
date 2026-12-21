@@ -1,0 +1,69 @@
+{
+  "positions": [
+    {
+      "id": "win_bxd8_vs_bh4",
+      "tag": "winning_conversion",
+      "fen": "3r4/p3B3/2B1n1k1/1p2P3/3p4/2P3P1/PP5P/5R1K w - - 0 33",
+      "self_clock": 18.0,
+      "opp_clock": 5.0,
+      "initial_time": 60.0,
+      "expected_moves": ["e7d8"],
+      "avoid_moves": ["e7h4", "e7a3", "e7b4"],
+      "human_move": "e7d8",
+      "max_avoid_rate": 0.25,
+      "note": "Logged Game 8 Move 33 (8JYt2A66): winning exchange Bxd8 vs low-prior sideline Bh4."
+    },
+    {
+      "id": "sharp_fried_liver_tactic",
+      "tag": "sharp_forced",
+      "fen": "r1bqkb1r/ppp2ppp/2n2n2/3pp1N1/2B1P3/8/PPPP1PPP/RNBQK2R w KQkq - 0 5",
+      "self_clock": 48.0,
+      "opp_clock": 48.0,
+      "initial_time": 60.0,
+      "expected_moves": ["e4d5"],
+      "avoid_moves": ["g5f7"],
+      "human_move": "e4d5",
+      "max_avoid_rate": 0.25,
+      "note": "Sharp opening tactic: exd5 is forced; premature Nxf7 loses."
+    },
+    {
+      "id": "quiet_italian_middlegame",
+      "tag": "quiet_equal",
+      "fen": "r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2PP1N2/PP3PPP/RNBQ1RK1 w - - 1 7",
+      "self_clock": 45.0,
+      "opp_clock": 46.0,
+      "initial_time": 60.0,
+      "expected_moves": ["b1d2", "c4b3", "h2h3", "f1e1", "a2a4"],
+      "avoid_moves": [],
+      "human_move": "b1d2",
+      "max_avoid_rate": 0.25,
+      "note": "Quiet equal Italian middlegame with several natural developing moves."
+    },
+    {
+      "id": "tp_free_queen_capture",
+      "tag": "time_pressure",
+      "fen": "r4rk1/ppp2ppp/2n5/3q4/3P4/2PB1N2/PP3PPP/R2Q1RK1 w - - 0 12",
+      "self_clock": 7.0,
+      "opp_clock": 9.0,
+      "initial_time": 60.0,
+      "expected_moves": ["d3h7", "f1e1", "d1b3", "d1c2"],
+      "avoid_moves": [],
+      "human_move": "f1e1",
+      "max_avoid_rate": 0.25,
+      "note": "Sub-10s middlegame decision under mutual time pressure."
+    },
+    {
+      "id": "win_rook_endgame_conversion",
+      "tag": "winning_conversion",
+      "fen": "8/5pk1/6p1/3R3p/5P2/6P1/r4K1P/8 w - - 0 42",
+      "self_clock": 15.0,
+      "opp_clock": 12.0,
+      "initial_time": 60.0,
+      "expected_moves": ["f2g1", "f2f3", "f2e3"],
+      "avoid_moves": [],
+      "human_move": "f2g1",
+      "max_avoid_rate": 0.25,
+      "note": "Practical king-safety move in rook endgame with check."
+    }
+  ]
+}

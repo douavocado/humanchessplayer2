@@ -49,6 +49,8 @@ def game_to_pgn(sim: SimGame, round_no: int = 1,
     game.headers["Result"] = sim.result
     game.headers["Termination"] = TERMINATION_HEADER.get(sim.termination, "Normal")
     game.headers["SimSeed"] = str(sim.seed)
+    if sim.branch_ply > 0:
+        game.headers["BranchPly"] = str(sim.branch_ply)
 
     node = game
     for mv in sim.moves:

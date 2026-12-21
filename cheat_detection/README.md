@@ -244,6 +244,38 @@ venv/bin/python -m cheat_detection.analyze replay \
 Pass `--from-jsonl <replays.jsonl>` to re-analyse saved replays without
 re-running the bot.
 
+### Human-seeded branch rollouts (`simulation.run --seed-pgn`)
+
+To test closed-loop behavior (pondering, premoves, flag scrambles) without a
+move-1 self-play echo chamber, branch simulated games from real human
+middlegame/endgame snapshots:
+
+```bash
+venv/bin/python -m simulation.run --games 40 --tc 60+0 --workers 4 \
+    --seed-pgn cheat_detection/corpora/bullet_1plus0_2300_plus.pgn \
+    --seed-rating 2500 2800 --branch-ply 16 36 \
+    --simulate-full --out cheat_detection/runs/branch_40.pgn
+```
+
+Prefix moves are tagged `[%kind human_seed]` (with header `[BranchPly "..."]`)
+and automatically skipped by `cheat_detection` so only the bot's closed-loop
+continuation moves are profiled.
+
+### Curated position Monte Carlo regression suite (`suite`)
+
+Fast (~10s) targeted regression check running `K` independent draws per tagged
+position (e.g. winning-position traps like `Bxd8` vs `Bh4`, sharp forced
+tactics, quiet equal middlegames, time pressure):
+
+```bash
+venv/bin/python -m cheat_detection.analyze suite --draws 10
+
+# Auto-build a stratified suite from a human corpus PGN:
+venv/bin/python -m cheat_detection.analyze suite \
+    --build-from-pgn cheat_detection/corpora/bullet_1plus0_2300_plus.pgn \
+    --rating 2500 2800 --per-tag 5 --suite cheat_detection/runs/my_suite.json
+```
+
 ### Manual steps
 
 The `baseline` and `report` subcommands remain for fine control.
@@ -363,6 +395,7 @@ per worker and everything already committed is reused on the next run.
 | `fetch_chesscom.py` | download a Chess.com user's standard games (with clocks) from public monthly archives |
 | `fetch_session.py` | slice `logs/game_history.jsonl` by session/date/site and export exact real bot games |
 | `offpolicy_replay.py` | off-policy teacher-forcing replay on real human games + paired move/timing residuals |
+| `position_suite.py` | curated position Monte Carlo regression suite + corpus suite builder |
 | `fetch_corpus.py` | filter a Lichess dump to a rating band + time control |
 | `pgn_loader.py` | PGN → per-move records with elapsed move times (Lichess & Chess.com clocks) |
 | `engine_analysis.py` | Stockfish multi-PV with on-disk cache |
@@ -370,7 +403,7 @@ per worker and everything already committed is reused on the next run.
 | `pipeline.py` | PGN → analysis → features → per-unit vectors |
 | `baseline.py` | build/load the human reference distribution |
 | `report.py` | compare bot vs. baseline, render markdown/JSON |
-| `analyze.py` | CLI (`run`, `fetch-games`, `session`, `replay`, `baseline`, `report` subcommands) |
+| `analyze.py` | CLI (`run`, `fetch-games`, `session`, `replay`, `suite`, `baseline`, `report`) |
 
 ## Notes & limitations
 

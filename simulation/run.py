@@ -104,9 +104,14 @@ def _play_chunk(task: tuple) -> list:
                             "n_seeds": len(jobs)})
         try:
             runner = GameRunner(engine_a, engine_b, cfg)
-            for seed, a_white in jobs:
+            for job in jobs:
+                if len(job) == 3:
+                    seed, a_white, prefix = job
+                else:
+                    seed, a_white = job
+                    prefix = None
                 t0 = time.perf_counter()
-                game = runner.play_game(seed, a_plays_white=a_white)
+                game = runner.play_game(seed, a_plays_white=a_white, prefix=prefix)
                 wall = time.perf_counter() - t0
                 results.append((game, wall))
                 if progress_q is not None:
@@ -277,6 +282,15 @@ def main(argv=None) -> int:
                         "default: stop and adjudicate from a Stockfish eval "
                         "as soon as either side's clock drops below 25%% of "
                         "initial time (see simulation/adjudicate_result.py)")
+    p.add_argument("--seed-pgn",
+                   help="human corpus PGN to branch from (semi-off-policy "
+                        "rollouts starting from real human middlegames/clocks)")
+    p.add_argument("--seed-rating", type=int, nargs=2, default=[2500, 2800],
+                   metavar=("MIN", "MAX"),
+                   help="Elo band for --seed-pgn games (default 2500 2800)")
+    p.add_argument("--branch-ply", type=int, nargs=2, default=[16, 36],
+                   metavar=("MIN", "MAX"),
+                   help="ply range to branch from in --seed-pgn (default 16 36)")
     p.add_argument("--out", help="output PGN path")
     p.add_argument("--plain", action="store_true",
                    help="plain-line progress on stderr instead of a tqdm bar")
@@ -348,8 +362,31 @@ def main(argv=None) -> int:
     cfg = SimConfig(initial_time=float(base), increment=float(inc),
                     bot_a=bot_a, bot_b=bot_b, max_plies=args.max_plies,
                     simulate_full=args.simulate_full)
-    jobs = [(args.seed + i, args.sides == "fixed" or i % 2 == 0)
-            for i in range(args.games)]
+
+    prefixes = [None] * args.games
+    if args.seed_pgn:
+        from .seed_positions import sample_human_prefixes
+
+        sampled = sample_human_prefixes(
+            args.seed_pgn,
+            args.games,
+            rating_band=(args.seed_rating[0], args.seed_rating[1]),
+            initial_time=float(base),
+            branch_ply_range=(args.branch_ply[0], args.branch_ply[1]),
+            seed=args.seed,
+        )
+        if not sampled:
+            print(f"ERROR: no qualifying human games found in {args.seed_pgn} "
+                  f"for rating {args.seed_rating} and branch ply {args.branch_ply}.",
+                  file=sys.stderr)
+            return 1
+        if len(sampled) < args.games:
+            print(f"WARNING: only {len(sampled)}/{args.games} human prefixes matched "
+                  f"--seed-pgn; running {len(sampled)} games.", file=sys.stderr)
+        prefixes = sampled
+
+    jobs = [(args.seed + i, args.sides == "fixed" or i % 2 == 0, prefixes[i])
+            for i in range(len(prefixes))]
     workers = max(1, min(args.workers, len(jobs)))
 
     t_start = time.perf_counter()

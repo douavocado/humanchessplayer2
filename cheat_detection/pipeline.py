@@ -81,6 +81,8 @@ def units_for_game(
         for rec in game.moves:
             if rec.mover != color:
                 continue
+            if rec.kind == "human_seed":
+                continue
             pe = analyzer.analyse(rec.fen_before)
             if not pe.candidates:
                 continue

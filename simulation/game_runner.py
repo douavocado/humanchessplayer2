@@ -47,6 +47,9 @@ class SimGame:
     # Set only when termination == "adjudicated": the Stockfish eval (White's
     # pov, centipawns) the result was decided from. None otherwise.
     adjudicated_cp: Optional[float] = None
+    # Non-zero when the game was branched from a real human game prefix
+    # (plies 0..branch_ply-1 carry kind="human_seed").
+    branch_ply: int = 0
 
 
 @dataclass
@@ -154,7 +157,8 @@ class GameRunner:
         self.engine_b = engine_b
 
     def play_game(self, seed: int, a_plays_white: bool = True,
-                  on_progress: Optional[callable] = None) -> SimGame:
+                  on_progress: Optional[callable] = None,
+                  prefix=None) -> SimGame:
         cfg = self.cfg
         rng = random.Random(seed)
         bots = {chess.WHITE: cfg.bot_a if a_plays_white else cfg.bot_b,
@@ -185,7 +189,25 @@ class GameRunner:
                        white_name=bots[chess.WHITE].name,
                        black_name=bots[chess.BLACK].name,
                        white_elo=bots[chess.WHITE].rating,
-                       black_elo=bots[chess.BLACK].rating)
+                       black_elo=bots[chess.BLACK].rating,
+                       branch_ply=len(prefix.moves_uci) if prefix is not None else 0)
+
+        if prefix is not None:
+            for uci, clk_after in zip(prefix.moves_uci, prefix.clocks_after):
+                side = board.turn
+                mv = chess.Move.from_uci(uci)
+                san = board.san(mv)
+                prev_clk = clocks[side][-1]
+                charged = max(0.0, prev_clk - float(clk_after) + cfg.increment)
+                board.push(mv)
+                fens.append(board.fen())
+                last_moves.append(uci)
+                clocks[side].append(float(clk_after))
+                clock.remaining[side] = float(clk_after)
+                game.moves.append(SimMove(
+                    ply=len(game.moves), move_uci=uci, san=san,
+                    mover=side, charged_secs=charged,
+                    clock_after=float(clk_after), kind="human_seed"))
 
         while True:
             if board.is_game_over(claim_draw=True):
