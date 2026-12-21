@@ -2152,7 +2152,7 @@ def _persist_game_history(arena=False):
     except Exception:
         session_dir = ""
 
-    init_t = GAME_INFO.get("self_initial_time")
+    init_t = GAME_INFO.get("base_initial_time") or GAME_INFO.get("self_initial_time")
     tc_str = f"{int(init_t)}s" if init_t is not None else ""
     final_fen = DYNAMIC_INFO["fens"][-1] if DYNAMIC_INFO.get("fens") else ""
     signal = LAST_GAME_END_SIGNAL
@@ -2176,6 +2176,7 @@ def _persist_game_history(arena=False):
     try:
         record_completed_game(
             site=getattr(SITE, "name", "lichess"),
+            account=os.getenv("HCP_ACCOUNT", "").strip(),
             playing_side=GAME_INFO.get("playing_side"),
             started_at=GAME_INFO.get("game_start_wall"),
             time_control=tc_str,

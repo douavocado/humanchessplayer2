@@ -75,6 +75,7 @@ class GameRecord:
     started_at: float
     ended_at: float
     site: str = "lichess"
+    account: str = ""
     side: str = "unknown"  # "white" | "black" | "unknown"
     time_control: str = ""
     self_rating: Optional[int] = None
@@ -404,11 +405,99 @@ def load_game_history(
     return records
 
 
+_TC_PLUS_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*\+\s*(\d+(?:\.\d+)?)\s*$")
+_TC_SECS_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:s|onds?)?)?\s*$", re.IGNORECASE)
+
+
+def _parse_tc_initial_seconds(time_control: str) -> Optional[float]:
+    """Return raw initial seconds from ``'180s'`` or ``'3+2'``, or None."""
+    s = (time_control or "").strip()
+    if not s:
+        return None
+    m_plus = _TC_PLUS_RE.match(s)
+    if m_plus:
+        return float(m_plus.group(1)) * 60.0
+    m_sec = _TC_SECS_RE.match(s)
+    if m_sec:
+        return float(m_sec.group(1))
+    return None
+
+
+def classify_speed_category(time_control: str) -> str:
+    """Classify a time control string into ``bullet``, ``blitz``, ``rapid``, ``classical``, or ``unknown``.
+
+    Follows Lichess's standard estimated-duration thresholds
+    (``initial_sec + 40 * increment_sec``):
+    - ``< 180s`` -> ``bullet``
+    - ``180s .. < 480s`` -> ``blitz``
+    - ``480s .. < 1500s`` -> ``rapid``
+    - ``>= 1500s`` -> ``classical``
+    """
+    s = (time_control or "").strip().lower()
+    if not s:
+        return "unknown"
+    for name in ("bullet", "blitz", "rapid", "classical"):
+        if name in s:
+            return name
+
+    est: Optional[float] = None
+    m_plus = _TC_PLUS_RE.match(s)
+    if m_plus:
+        est = float(m_plus.group(1)) * 60.0 + 40.0 * float(m_plus.group(2))
+    else:
+        m_sec = _TC_SECS_RE.match(s)
+        if m_sec:
+            est = float(m_sec.group(1))
+
+    if est is None:
+        return "unknown"
+    if est < 180.0:
+        return "bullet"
+    if est < 480.0:
+        return "blitz"
+    if est < 1500.0:
+        return "rapid"
+    return "classical"
+
+
+def resolve_record_speeds(records: Iterable[GameRecord]) -> Dict[str, str]:
+    """Map ``record.game_id -> speed_category`` with berserked-session normalization.
+
+    Older records saved ``self_initial_time`` after berserking (e.g. ``'90s'``
+    in a 3-minute ``'180s'`` Blitz arena). If a session contains games at
+    ``2 * t`` (within 2s) in the same ``(site, account)``, treat the halved
+    games as belonging to the un-berserked speed category.
+    """
+    rec_list = list(records)
+    session_secs: Dict[Tuple[str, str, str], set] = {}
+    for rec in rec_list:
+        if rec.session_dir:
+            sec = _parse_tc_initial_seconds(rec.time_control)
+            if sec is not None:
+                key = (rec.site, rec.account, rec.session_dir)
+                session_secs.setdefault(key, set()).add(round(sec))
+
+    out: Dict[str, str] = {}
+    for rec in rec_list:
+        speed = classify_speed_category(rec.time_control)
+        if rec.session_dir:
+            sec = _parse_tc_initial_seconds(rec.time_control)
+            if sec is not None:
+                siblings = session_secs.get((rec.site, rec.account, rec.session_dir), set())
+                doubled = round(sec * 2.0)
+                if any(abs(s - doubled) <= 2 for s in siblings):
+                    speed = classify_speed_category(f"{int(doubled)}s")
+        out[rec.game_id] = speed
+    return out
+
+
 def infer_rating_deltas(records: List[GameRecord]) -> None:
-    """Fill ``rating_delta`` (and ``result`` when unknown) from immediately consecutive games."""
-    last_by_bucket: Dict[Tuple[str, str], GameRecord] = {}
+    """Fill ``rating_delta`` (and ``result`` when unknown) from immediately consecutive games
+    within the same ``(site, account, speed_category)`` rating pool."""
+    speeds = resolve_record_speeds(records)
+    last_by_bucket: Dict[Tuple[str, str, str], GameRecord] = {}
     for rec in records:
-        bucket = (rec.site, rec.time_control)
+        bucket = (rec.site, rec.account, speeds.get(rec.game_id, "unknown"))
         prev = last_by_bucket.get(bucket)
         if (
             prev is not None
@@ -434,6 +523,7 @@ def infer_rating_deltas(records: List[GameRecord]) -> None:
 def record_completed_game(
     *,
     site: str,
+    account: str = "",
     playing_side: Optional[Any],
     started_at: Optional[float],
     ended_at: Optional[float] = None,
@@ -469,6 +559,7 @@ def record_completed_game(
         started_at=float(start_ts),
         ended_at=float(now),
         site=site or "lichess",
+        account=str(account or "").strip(),
         side=_normalize_side(playing_side),
         time_control=time_control,
         self_rating=int(self_rating) if self_rating is not None else None,

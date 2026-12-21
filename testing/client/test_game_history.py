@@ -13,12 +13,14 @@ from common.game_history import (
     _CHROME_EPOCH_OFFSET_SEC,
     append_game_record,
     canonicalize_game_url,
+    classify_speed_category,
     infer_rating_deltas,
     interpret_game_result,
     load_game_history,
     match_url_for_game,
     read_local_chrome_game_urls,
     record_completed_game,
+    resolve_record_speeds,
 )
 from sites.base import GameEndSignal
 
@@ -99,6 +101,45 @@ class TestGameHistory(unittest.TestCase):
         self.assertEqual(r1.result_source, "rating_delta")
         self.assertIsNone(r2.rating_delta)
         self.assertEqual(r2.result, "unknown")
+
+    def test_speed_classification_berserk_and_account_buckets(self) -> None:
+        self.assertEqual(classify_speed_category("60s"), "bullet")
+        self.assertEqual(classify_speed_category("2+1"), "bullet")
+        self.assertEqual(classify_speed_category("180s"), "blitz")
+        self.assertEqual(classify_speed_category("3+2"), "blitz")
+        self.assertEqual(classify_speed_category("600s"), "rapid")
+        self.assertEqual(classify_speed_category("15+10"), "rapid")
+        self.assertEqual(classify_speed_category("30+0"), "classical")
+
+        # Berserked 90s game inside a 180s Blitz session stays in Blitz pool,
+        # while a separate account or Bullet pool never cross-contaminates deltas.
+        b1 = GameRecord(
+            game_id="b1", started_at=100, ended_at=150, site="lichess", account="acctA",
+            time_control="180s", self_rating=2377, session_dir="sess1",
+        )
+        b2 = GameRecord(
+            game_id="b2", started_at=200, ended_at=250, site="lichess", account="acctA",
+            time_control="90s", self_rating=2383, session_dir="sess1",
+        )
+        other_acct = GameRecord(
+            game_id="a2", started_at=250, ended_at=280, site="lichess", account="acctB",
+            time_control="180s", self_rating=2100, session_dir="sess1",
+        )
+        bullet = GameRecord(
+            game_id="u1", started_at=300, ended_at=340, site="lichess", account="acctA",
+            time_control="60s", self_rating=2573, session_dir="sess2",
+        )
+        recs = [b1, b2, other_acct, bullet]
+        speeds = resolve_record_speeds(recs)
+        self.assertEqual(speeds["b1"], "blitz")
+        self.assertEqual(speeds["b2"], "blitz")
+        self.assertEqual(speeds["u1"], "bullet")
+
+        infer_rating_deltas(recs)
+        self.assertEqual(b1.rating_delta, 6)
+        self.assertIsNone(b2.rating_delta)
+        self.assertIsNone(other_acct.rating_delta)
+        self.assertIsNone(bullet.rating_delta)
 
     def test_chrome_sqlite_url_matching_and_jsonl_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
