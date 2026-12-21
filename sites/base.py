@@ -40,6 +40,7 @@ class SiteActions:
     sleep: Callable[[float], None]
     log: Callable[[str], None]
     navigate_url: Optional[Callable[[str], None]] = None
+    scroll: Optional[Callable[[int, int, int], None]] = None
 
 
 @dataclass
@@ -205,7 +206,7 @@ class Site(ABC):
         """
 
     @abstractmethod
-    def detect_game_end(self, fens=None, arena: bool = False) -> Optional[GameEndSignal]:
+    def detect_game_end(self, fens=None, arena: bool = False, position_counts=None) -> Optional[GameEndSignal]:
         """
         Return a GameEndSignal if the game has ended, else None.
 

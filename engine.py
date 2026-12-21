@@ -160,6 +160,10 @@ class Engine:
             "opp_clock_times": None,
             "self_initial_time": None,
             "opp_initial_time": None,
+            # Pre-berserk starting clock / real time control. Optional:
+            # callers that don't send it (simulator, parity harness) fall
+            # back to self_initial_time.
+            "base_initial_time": None,
             "opp_rating": None,
             "self_rating": None,
             "last_moves": None,
@@ -443,7 +447,20 @@ class Engine:
         self.log += "Re-evaluated evals with depth considered statistics are: {} \n".format(san_re_evaluations_dic)
         # some evals in re_evaluations_dic may be None if we didn't have time to consider them. Filter these out
         re_evaluations_dic = {k:v for k,v in re_evaluations_dic.items() if v[0] is not None}
-        
+
+        # Human-filtered re-evaluation only searches the opponent's top-k
+        # human replies; when a tactic falls outside that shortlist its score
+        # can be far too optimistic. Do not let it improve on the candidate's
+        # full-width Stockfish eval by more than the cap (see
+        # REEVAL_OPTIMISM_CAP_CP). Downward clouding and the human shortlist
+        # itself are untouched.
+        re_evaluations_dic, capped_re_evaluations = human_move_logic.cap_re_evaluation_optimism(
+            re_evaluations_dic, human_move_evals)
+        if capped_re_evaluations:
+            self.log += "Capped re-evaluation optimism (human reply shortlist missed a tactic): {} \n".format(
+                {self.current_board.san(chess.Move.from_uci(k)): (full, original, depth)
+                 for k, (full, original, depth) in capped_re_evaluations.items()})
+
         new_human_move_evals = {k: [v,0] for k,v in human_move_evals.items()} # includes depth considered statistics
         new_human_move_evals.update(re_evaluations_dic)
         reval_end = time.time()
@@ -490,6 +507,18 @@ class Engine:
                 self.log += "Flag-insurance liquidation bonuses (urgency {:.2f}): {} \n".format(
                     liq_urgency, {m: round(v, 1) for m, v in liq_bonuses.items()})
 
+        # Endgame conversion progress tie-breaker: in clearly winning endgames
+        # (without active flag-insurance liquidation), nudge away from aimless
+        # shuffles and break ties in favour of pushing passed pawns, promoting,
+        # and safe captures.
+        progress_adjustments = human_move_logic.human_endgame_progress_adjustments(
+            self.current_board, new_human_move_evals, game_phase, liq_urgency=liq_urgency
+        )
+        if progress_adjustments:
+            self.log += "Endgame conversion progress adjustments (cp): {} \n".format(
+                {self.current_board.san(chess.Move.from_uci(m)): round(v, 1)
+                 for m, v in progress_adjustments.items()})
+
         # To further randomise and avoid repetitional play, we cloud the evaluations further by some Gaussian noise
         # To incentivise re-evaluated moves (so that spending longer on moves actually means better judgement)
         # we have larger noise levels for non re-evaluated moves. The greater the depth 
@@ -532,7 +561,11 @@ class Engine:
             else:
                 effective_eval = eval_
 
-            eval_only_dic[move_uci] = effective_eval + noise + capture_bonus + liq_bonuses.get(move_uci, 0.0)
+            eval_only_dic[move_uci] = (
+                effective_eval + noise + capture_bonus
+                + liq_bonuses.get(move_uci, 0.0)
+                + progress_adjustments.get(move_uci, 0.0)
+            )
         
         san_human_move_evals = {self.current_board.san(chess.Move.from_uci(k)): v for k, v in eval_only_dic.items()}
         self.log += "Updated human move evaluations after noise and capture bonuses are: {} \n".format(san_human_move_evals)

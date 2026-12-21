@@ -22,6 +22,76 @@ from common.lichess_tournaments import (
 from sites.lichess import LichessSite
 
 
+def _draw_berserk_icon(
+    img: np.ndarray,
+    center: tuple[int, int],
+    size: int = 38,
+    dark_theme: bool = True,
+) -> None:
+    """Draw a square, multi-stroke icon resembling Lichess's berserk glyph."""
+    fg = (205, 205, 205) if dark_theme else (70, 70, 70)
+    cx, cy = center
+    x1 = cx - size // 2
+    y1 = cy - size // 2
+    # Two narrow upper strokes above one wide lower shape (same component
+    # layout as the real lichess font glyph).
+    top_h = max(4, int(size * 0.30))
+    for fx in (0.28, 0.68):
+        cv2.rectangle(
+            img,
+            (x1 + int(size * fx), y1),
+            (x1 + int(size * (fx + 0.18)), y1 + top_h),
+            fg,
+            -1,
+        )
+    cv2.rectangle(
+        img,
+        (x1, y1 + int(size * 0.36)),
+        (x1 + size, y1 + size),
+        fg,
+        -1,
+    )
+
+
+def _make_clock_row_image(
+    icon_center: tuple[int, int] | None = None,
+    rank_center: tuple[int, int] | None = None,
+    dark_theme: bool = False,
+) -> np.ndarray:
+    bg = (24, 22, 20) if dark_theme else (233, 235, 237)
+    fg = (205, 205, 205) if dark_theme else (70, 70, 70)
+    img = np.full((1080, 1920, 3), bg, dtype=np.uint8)
+    if icon_center is not None:
+        _draw_berserk_icon(img, icon_center, size=38, dark_theme=dark_theme)
+    if rank_center is not None:
+        cv2.putText(
+            img,
+            "#12",
+            (rank_center[0] - 22, rank_center[1] + 8),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            fg,
+            1,
+            cv2.LINE_AA,
+        )
+    return img
+
+
+class _FakeCalibrationConfig:
+    """Minimal calibration config matching the xephyr 1080p Lichess profile."""
+
+    def get_clock_position(self, clock_type: str, state: str = "play"):
+        boxes = {
+            "play": (1338, 678, 219, 42),
+            "start1": (1338, 692, 219, 42),
+            "start2": (1338, 706, 219, 42),
+        }
+        return boxes.get(state, boxes["play"])
+
+    def get_rating_position(self, rating_type: str):
+        return (1684, 666, 49, 24)
+
+
 def _make_panel_image(
     button_text: str,
     btn_center: tuple[int, int],
@@ -90,6 +160,27 @@ class TestArenaButtonDetection(unittest.TestCase):
             self.assertLess(abs(pos[0] - target[0]), 25)
             self.assertLess(abs(pos[1] - target[1]), 20)
 
+    def test_berserk_icon_next_to_clock_dark_and_light(self) -> None:
+        """Live Lichess renders the berserk button as an icon, not text."""
+        search_region = (1557, 663, 182, 100)
+        for dark in (False, True):
+            target = (1629, 705)
+            img = _make_clock_row_image(
+                icon_center=target,
+                rank_center=(1708, 712),
+                dark_theme=dark,
+            )
+            pos = find_berserk_button(image=img, search_region=search_region)
+            self.assertIsNotNone(pos, f"Failed to detect berserk icon (dark={dark})")
+            self.assertLess(abs(pos[0] - target[0]), 12)
+            self.assertLess(abs(pos[1] - target[1]), 12)
+
+    def test_berserk_detector_ignores_clock_row_rank_text(self) -> None:
+        """Tournament rank text beside the clock must not look like the icon."""
+        search_region = (1557, 663, 182, 100)
+        img = _make_clock_row_image(icon_center=None, rank_center=(1708, 712))
+        self.assertIsNone(find_berserk_button(image=img, search_region=search_region))
+
     def test_lichess_site_uses_dynamic_then_fallback(self) -> None:
         site = LichessSite()
         actions = MagicMock()
@@ -106,16 +197,29 @@ class TestArenaButtonDetection(unittest.TestCase):
             self.assertLess(abs(click_y - 620), 20)
 
         actions.reset_mock()
-        blank = np.full((1080, 1920, 3), 30, dtype=np.uint8)
+        target = (1629, 705)
+        img_berserk = _make_clock_row_image(icon_center=target, rank_center=(1708, 712))
         with patch("sites.lichess.SCREEN_CAPTURE") as mock_cap, \
-             patch("sites.lichess.START_X", 547), \
-             patch("sites.lichess.START_Y", 152), \
-             patch("sites.lichess.STEP", 97):
+             patch("auto_calibration.config.get_config", return_value=_FakeCalibrationConfig()):
+            mock_cap.capture.return_value = img_berserk
+            self.assertTrue(site.berserk(actions))
+            click_x, click_y = actions.click.call_args[0][:2]
+            self.assertLess(abs(click_x - target[0]), 12)
+            self.assertLess(abs(click_y - target[1]), 12)
+
+        actions.reset_mock()
+        blank = np.full((1080, 1920, 3), 233, dtype=np.uint8)
+        with patch("sites.lichess.SCREEN_CAPTURE") as mock_cap, \
+             patch("auto_calibration.config.get_config", return_value=_FakeCalibrationConfig()):
             mock_cap.capture.return_value = blank
             self.assertTrue(site.berserk(actions))
             click_x, click_y = actions.click.call_args[0][:2]
-            self.assertAlmostEqual(click_x, 547 + 10.2 * 97)
-            self.assertAlmostEqual(click_y, 152 + 6.4 * 97)
+            # Calibration-derived fallback inside the clock row to the right
+            # of the clock, not the old hardcoded board-step offset.
+            self.assertGreater(click_x, 1557)
+            self.assertLess(click_x, 1700)
+            self.assertGreater(click_y, 678)
+            self.assertLess(click_y, 748)
 
     def test_join_withdraw_and_finished_detection(self) -> None:
         img_join = _make_panel_image("JOIN", (1380, 260), dark_theme=True)

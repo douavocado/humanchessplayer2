@@ -70,6 +70,7 @@ class ManagedProcess:
         task_name: str,
         env_overrides: Optional[Dict[str, str]] = None,
         cwd: Path = REPO_ROOT,
+        stdin_pipe: bool = False,
     ) -> None:
         with self._lock:
             if self._proc is not None and self._proc.poll() is None:
@@ -89,6 +90,8 @@ class ManagedProcess:
                 errors="replace",
                 bufsize=1,
             )
+            if stdin_pipe:
+                kwargs["stdin"] = subprocess.PIPE
             if os.name == "posix":
                 kwargs["start_new_session"] = True
             else:
@@ -130,6 +133,19 @@ class ManagedProcess:
                     returncode=rc,
                 )
             )
+
+    def send_line(self, line: str) -> bool:
+        """Write a single newline-terminated message to the child's stdin pipe."""
+        with self._lock:
+            proc = self._proc
+            if proc is None or proc.poll() is not None or proc.stdin is None:
+                return False
+            try:
+                proc.stdin.write(line + "\n")
+                proc.stdin.flush()
+                return True
+            except Exception:
+                return False
 
     def stop(self, graceful_timeout: float = 5.0) -> bool:
         """Stop the running process cleanly (SIGINT -> SIGTERM -> SIGKILL).

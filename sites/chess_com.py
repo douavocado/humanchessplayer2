@@ -10,11 +10,13 @@ absent. chess.com instead covers the board centre with a result modal, and
 that modal is what this site keys off.
 """
 
+import re
 import time
 
 import chess
 import cv2
 import numpy as np
+import pytesseract
 
 from chessimage.image_scrape_utils import (
     SCREEN_CAPTURE,
@@ -51,6 +53,18 @@ MODAL_DARK_FRACTION = 0.20
 
 # Confidence needed to name which ending the modal shows.
 TITLE_MATCH_THRESHOLD = 0.75
+
+# Dismissed-modal post-game fallback: when a move click lands right as the
+# game ends (e.g. a 0:00 timeout scramble), clicking the board dismisses the
+# centre modal. The right-hand panel still shows the bright green "Game
+# Review" button above "+ New X min" / "Rematch". A <1ms HSV pre-check gates
+# OCR so active play (where green_fraction is ~0.00) pays zero OCR cost.
+POST_GAME_GREEN_MIN_FRACTION = 0.08
+POST_GAME_OCR_INTERVAL = 1.5
+_POST_GAME_PANEL_RE = re.compile(
+    r"(?:game\s+review|\brematch\b|\bnew\s+\d+\s*min\b)",
+    re.IGNORECASE,
+)
 
 # --- lobby geometry -------------------------------------------------------
 # Offsets are in board steps from the board origin, matching how the Lichess
@@ -697,16 +711,61 @@ class ChessComSite(Site):
         click(start)
         return True
 
+    def _capture_post_game_panel(self):
+        """Capture the lower-right panel where Game Review / Rematch appear."""
+        rx = int(START_X + 8 * STEP)
+        ry = int(START_Y + 5.6 * STEP)
+        rw = int(5.2 * STEP)
+        rh = int(2.4 * STEP)
+        if rw <= 0 or rh <= 0:
+            return None
+        img = SCREEN_CAPTURE.capture((rx, ry, rw, rh))
+        if img is None or img.size == 0:
+            return None
+        return img[:, :, :3].copy()
+
+    def _detect_post_game_panel(self):
+        """Detect an ended game whose centre modal was dismissed, via the
+        green 'Game Review' + 'Rematch' / 'New X min' controls on the right."""
+        try:
+            panel = self._capture_post_game_panel()
+            if panel is None or panel.size == 0:
+                return None
+            hsv = cv2.cvtColor(panel, cv2.COLOR_BGR2HSV)
+            green = cv2.inRange(hsv, (32, 90, 110), (65, 255, 255))
+            green_frac = float(np.count_nonzero(green)) / float(green.size)
+            if green_frac < POST_GAME_GREEN_MIN_FRACTION:
+                return None
+            now = time.monotonic()
+            last_ocr = getattr(self, "_last_post_game_ocr_time", None)
+            if last_ocr is not None and (now - last_ocr) < POST_GAME_OCR_INTERVAL:
+                return None
+            self._last_post_game_ocr_time = now
+            gray = cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY)
+            txt = pytesseract.image_to_string(255 - gray, config="--oem 3 --psm 6")
+            match = _POST_GAME_PANEL_RE.search(txt or "")
+            if match is None:
+                return None
+            return GameEndSignal(
+                method="post_game_panel",
+                detail={
+                    'green_fraction': round(green_frac, 3),
+                    'match': match.group(0),
+                },
+            )
+        except Exception:
+            return None
+
     def game_over_screen_visible(self):
         try:
             band = self._centre_band()
-            if band is None or band.size == 0:
-                return False
-            return self._dark_fraction(band) >= MODAL_DARK_FRACTION
+            if band is not None and band.size > 0 and self._dark_fraction(band) >= MODAL_DARK_FRACTION:
+                return True
         except Exception:
-            return False
+            pass
+        return self._detect_post_game_panel() is not None
 
-    def detect_game_end(self, fens=None, arena=False):
+    def detect_game_end(self, fens=None, arena=False, position_counts=None):
         fens = fens or []
 
         # Board outcome first - site-independent and the most reliable signal
@@ -714,11 +773,26 @@ class ChessComSite(Site):
         # where the board is still the starting position.
         if len(fens) > 0:
             try:
-                outcome = chess.Board(fens[-1]).outcome()
+                board = chess.Board(fens[-1])
+                outcome = board.outcome()
                 if outcome is not None:
+                    res_name = (
+                        "draw" if outcome.winner is None
+                        else ("white_win" if outcome.winner == chess.WHITE else "black_win")
+                    )
                     return GameEndSignal(
                         method="board_outcome",
+                        result=res_name,
                         detail={'termination': outcome.termination, 'fen': fens[-1]},
+                    )
+                if position_counts and position_counts.get(board.epd(), 0) >= 3:
+                    return GameEndSignal(
+                        method="board_outcome",
+                        result="draw",
+                        detail={
+                            'termination': chess.Termination.THREEFOLD_REPETITION,
+                            'fen': fens[-1],
+                        },
                     )
             except Exception:
                 pass
@@ -729,16 +803,19 @@ class ChessComSite(Site):
         # leaving the bot playing on into a dead board.
         try:
             band = self._centre_band()
-            if band is None or band.size == 0:
-                return None
-            dark = self._dark_fraction(band)
-            if dark < MODAL_DARK_FRACTION:
-                return None
-            name, score = self._identify_ending(band)
-            return GameEndSignal(
-                method="modal",
-                result=name,
-                detail={'dark_fraction': round(dark, 3), 'title_score': round(score, 3)},
-            )
+            if band is not None and band.size > 0:
+                dark = self._dark_fraction(band)
+                if dark >= MODAL_DARK_FRACTION:
+                    name, score = self._identify_ending(band)
+                    return GameEndSignal(
+                        method="modal",
+                        result=name,
+                        detail={'dark_fraction': round(dark, 3), 'title_score': round(score, 3)},
+                    )
         except Exception:
-            return None
+            pass
+
+        # Fallback when the centre modal was dismissed (e.g. a move click
+        # landed right as the clock hit 0:00): detect the right-hand post-game
+        # panel ("Game Review" + "Rematch" / "New X min").
+        return self._detect_post_game_panel()

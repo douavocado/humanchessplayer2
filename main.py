@@ -32,8 +32,20 @@ parser.add_argument("-g", "--games", type=int, default=5,
                     help="The number of games to play of the specified time control. Only used when not in tournament mode.")
 parser.add_argument("-a", "--arena", help="Tournament arena mode",
                         action="store_true")
-parser.add_argument("-b", "--berserk", help="Always beserk in tournament arena mode",
+berserk_group = parser.add_mutually_exclusive_group()
+berserk_group.add_argument("-b", "--berserk", help="Always beserk in tournament arena mode",
                         action="store_true")
+berserk_group.add_argument("--rule-berserk", action="store_true",
+                    help="In arena mode, berserk only when rating rule qualifies: "
+                         "self rating > opponent effective rating + gap. Opponent "
+                         "effective rating is their rating, or their rating scaled "
+                         "by --rule-berserk-opp-factor if they already berserked.")
+parser.add_argument("--rule-berserk-gap", type=float, default=200.0,
+                    help="Required rating edge over opponent effective rating "
+                         "for --rule-berserk (default 200)")
+parser.add_argument("--rule-berserk-opp-factor", type=float, default=80.0,
+                    help="Opponent effective rating as a percentage of their "
+                         "rating when they have berserked (default 80 = 80%%)")
 parser.add_argument("--auto-join", action="store_true",
                     help="In arena mode, automatically click the JOIN button "
                          "on the open Lichess tournament page before waiting "
@@ -114,6 +126,11 @@ calib_group.add_argument("--calibration-profile", type=str,
                     help="Named calibration profile to use (auto_calibration/calibrations/<profile>.json)")
 args = parser.parse_args()
 
+if args.rule_berserk_gap < 0:
+    parser.error("--rule-berserk-gap must be >= 0")
+if not (0 < args.rule_berserk_opp_factor <= 100):
+    parser.error("--rule-berserk-opp-factor must be in (0, 100]")
+
 # =============================================================================
 # Initialise Unified Logging System
 # =============================================================================
@@ -139,6 +156,11 @@ logger = init_logging(
 atexit.register(logger.close)
 
 print(f"📝 Logging to: {logger.session_dir}")
+
+# Snapshot true module defaults before CLI overrides patch them, so live GUI
+# updates can revert a cleared field back to its constants.py default.
+from common.live_params import capture_defaults, start_stdin_listener
+_LIVE_PARAM_DEFAULTS = capture_defaults()
 
 # Set the values, using command line arguments if provided, otherwise use defaults from constants
 DIFFICULTY = args.difficulty if args.difficulty is not None else constants.DIFFICULTY
@@ -180,6 +202,7 @@ from clients.mp_original import (
     new_game,
     back_to_lobby,
     berserk,
+    maybe_rule_berserk,
     join_tournament,
     withdraw_tournament,
     is_tournament_finished,
@@ -973,6 +996,17 @@ if args.debug or args.offline:
 # Get the logger for game start/end tracking
 session_logger = get_logger()
 
+# When launched from the Control Center GUI, listen for zero-latency live
+# behaviour-param updates on stdin (blocking daemon thread, no move-loop overhead).
+if os.environ.get("HCP_LIVE_CONTROL") == "1":
+    import clients.mp_original as _mp_original_live
+    start_stdin_listener(
+        get_engine=lambda: _mp_original_live.ENGINE,
+        mp_module=_mp_original_live,
+        logger=session_logger,
+        defaults=_LIVE_PARAM_DEFAULTS,
+    )
+
 def _crash_handler(exc_type, exc_value, exc_tb):
     """
     Save a fullscreen capture and the traceback when the program dies on an
@@ -1085,7 +1119,8 @@ if args.arena == True:
                 "Mode": "Arena",
                 "Game": game_num + 1,
                 "Initial Time": f"{res}s",
-                "Berserk": args.berserk
+                "Berserk": args.berserk,
+                "Rule-based Berserk": args.rule_berserk,
             })
             if setup_game_with_retries(res):
                 game_num += 1
@@ -1093,6 +1128,12 @@ if args.arena == True:
                     # beserk mode
                     berserk()
                     time.sleep(0.5)
+                elif args.rule_berserk:
+                    maybe_rule_berserk(
+                        rating_gap=args.rule_berserk_gap,
+                        opp_factor_pct=args.rule_berserk_opp_factor,
+                        arena=True,
+                    )
                 run_game(arena=True)
                 session_logger.end_game()
                 print("Finished tournament game.")

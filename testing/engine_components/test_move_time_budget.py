@@ -41,7 +41,7 @@ def _board_at(fullmove_number):
 
 
 def _engine(own_time, opp_times=None, fullmove_number=1, initial_time=180,
-            mood="confident", pace_sf=None):
+            mood="confident", pace_sf=None, base_initial_time=None):
     return types.SimpleNamespace(
         log="",
         quickness=1.8,
@@ -49,6 +49,7 @@ def _engine(own_time, opp_times=None, fullmove_number=1, initial_time=180,
         input_info={
             "self_initial_time": initial_time,
             "opp_initial_time": initial_time,
+            "base_initial_time": base_initial_time,
             "self_clock_times": [own_time],
             "opp_clock_times": opp_times if opp_times is not None else [own_time],
             "side": chess.WHITE,
@@ -121,6 +122,28 @@ class TestMoveTimeBudget(unittest.TestCase):
         for own_time in (2, 10, 45, 58):
             b = _engine(own_time=own_time, fullmove_number=40, initial_time=60)
             self.assertLessEqual(move_time_cap(b), own_time * 0.7 + 1)
+
+    def test_berserked_clock_keeps_its_base_time_control_cap(self):
+        """A berserked 3+0 has a 90s effective clock but is still 180s control."""
+        engine = _engine(
+            own_time=80, fullmove_number=10, initial_time=90,
+            base_initial_time=180, mood="cautious",
+        )
+        self.assertAlmostEqual(move_time_budget_multiple(engine),
+                               CLOCK_BUDGET_MAX_MULTIPLE)
+        self.assertAlmostEqual(
+            move_time_cap(engine),
+            move_time_budget(engine) * CLOCK_BUDGET_MAX_MULTIPLE,
+        )
+        # A berserked 1+0 must keep the 1+0 bullet multiplier (10.2x), not a
+        # further-loosened one just because the effective clock reads 30s.
+        berserk_bullet = _engine(
+            own_time=25, fullmove_number=10, initial_time=30,
+            base_initial_time=60,
+        )
+        normal_bullet = _engine(own_time=50, fullmove_number=10, initial_time=60)
+        self.assertAlmostEqual(move_time_budget_multiple(berserk_bullet),
+                               move_time_budget_multiple(normal_bullet))
 
 
 class TestCapAppliedToDecidedTime(unittest.TestCase):

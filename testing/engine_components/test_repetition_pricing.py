@@ -63,6 +63,44 @@ class TestPriceRepetitions(unittest.TestCase):
         self.assertEqual(priced["d6b5"][0], REPETITION_DRAW_EVAL)
         self.assertGreater(priced["d6b5"][0], priced["d6c4"][0])
 
+    def test_opponent_immediate_threefold_reply_is_priced_as_draw(self):
+        """ Final position of the 2026-12-20 arena loss (won game drawn).
+
+        Black (+14) played ...Kd6, which was only the second occurrence of its
+        resulting position, so it just took the twofold penalty. White's
+        immediate Rf6+ was the third occurrence of a checked position that had
+        already been seen twice, ending the game in a draw.
+        """
+        board = chess.Board(
+            "8/pp4rp/8/3k1R2/2n5/8/P3K3/7q b - - 13 48"
+        )
+        after_kd6 = chess.Board(
+            "8/pp4rp/3k4/5R2/2n5/8/P3K3/7q w - - 14 49"
+        ).epd()
+        # Position reached by White's Rf6+ after ...Kd6; already seen twice.
+        repeated_by_reply = chess.Board(
+            "8/pp4rp/3k1R2/8/2n5/8/P3K3/7q b - - 15 49"
+        ).epd()
+        engine = _engine({after_kd6: 1, repeated_by_reply: 2})
+        priced = price_repetitions(
+            engine, board, {"d5d6": [1079, 0], "d5d4": [700, 0]}
+        )
+        self.assertEqual(priced["d5d6"][0], REPETITION_DRAW_EVAL)
+        self.assertEqual(priced["d5d4"][0], 700)
+
+    def test_losing_move_allowed_opponent_draw_keeps_its_negative_eval(self):
+        """ An opponent drawing reply is only taken by a dominating opponent;
+            it must not turn a lost move into a 0 draw. """
+        board = chess.Board(
+            "8/pp4rp/8/3k1R2/2n5/8/P3K3/7q b - - 13 48"
+        )
+        repeated_by_reply = chess.Board(
+            "8/pp4rp/3k1R2/8/2n5/8/P3K3/7q b - - 15 49"
+        ).epd()
+        engine = _engine({repeated_by_reply: 2})
+        priced = price_repetitions(engine, board, {"d5d6": [-800, 0]})
+        self.assertEqual(priced["d5d6"][0], -800)
+
     def test_twofold_penalised_only_while_winning(self):
         """ The setup move takes a nudge, not a veto, and only when we can
             afford it -- this is what breaks the near-tie that starts a

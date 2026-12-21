@@ -28,8 +28,10 @@ from common.board_information import (
     opponent_can_promote, stops_opponent_promotion,
     opponent_advanced_passed_pawn_path_squares,
     opponent_fork_threat, defends_against_fork,
+    move_progress_score, seen_position_keys,
 )
 from common.utils import flip_uci, patch_fens, extend_mate_score
+from common.search_constants import REEVAL_OPTIMISM_CAP_CP
 from common.constants import (
     WEIRD_MOVE_SD_DIC, LOWER_THRESH_SF,
     PROTECT_KING_SF, CAPTURE_EN_PRIS_SF, BREAK_PIN_SF, CAPTURE_SF,
@@ -38,6 +40,7 @@ from common.constants import (
     PROMOTION_STOP_SF, ADVANCED_PASSED_PAWN_DEFENCE_SF, FORK_DEFENCE_SF,
     PASSED_PAWN_END_SF, SOLO_FACTOR_SF, THREATENED_LVL_DIFF_SF,
     REPETITION_DRAW_EVAL, REPETITION_TWOFOLD_PENALTY, REPETITION_WINNING_EVAL,
+    HUMAN_PROGRESS_MIN_EVAL, HUMAN_PROGRESS_SCALE_CP, PROGRESS_EVAL_TOLERANCE,
 )
 
 
@@ -621,6 +624,38 @@ def alter_move_probabilties(engine, move_dic, board, prev_board=None, prev_prev_
     return move_dic
 
 
+def cap_re_evaluation_optimism(re_evaluations_dic, full_evals,
+                               max_optimism=REEVAL_OPTIMISM_CAP_CP):
+    """ Stop narrowed human-filtered re-evaluation over-promising.
+
+    `re_evaluate` searches only the opponent's human top-k replies (deliberate
+    human foresight). When a tactic falls outside that shortlist, the narrowed
+    search scores our candidate too highly. It then replaced the candidate's
+    full-width Stockfish eval in `new_human_move_evals`, so a blunder looked
+    better than it really was.
+
+    Allow re-evaluation to cloud a move's score upward by at most
+    `max_optimism` centipawns over its full-width eval. Downward clouds are
+    untouched (missing a resource is the realistic error), and candidates
+    without a full-width eval are untouched.
+
+    Returns (priced_dic, capped) where capped maps move_uci ->
+    (full_eval, original_reeval_eval, depth_considered) for logging.
+    """
+    capped = {}
+    priced = {}
+    for move_uci, value in re_evaluations_dic.items():
+        eval_, depth_considered = value
+        full_eval = full_evals.get(move_uci)
+        if (eval_ is not None and full_eval is not None
+                and eval_ > full_eval + max_optimism):
+            capped[move_uci] = (full_eval, eval_, depth_considered)
+            priced[move_uci] = [full_eval + max_optimism, depth_considered]
+        else:
+            priced[move_uci] = value
+    return priced, capped
+
+
 def price_repetitions(engine, board, move_evals, log=True):
     """ Re-prices candidate moves that repeat a position earlier in the game.
 
@@ -640,6 +675,12 @@ def price_repetitions(engine, board, move_evals, log=True):
           say so: the eval becomes 0. This is deliberately signed rather than
           a penalty -- when we are losing, a repetition is worth more than
           the alternatives and should now be *preferred*.
+        - A winning move that leaves the opponent an immediate legal reply
+          reaching a position already seen twice also concedes a draw (the
+          opponent will take it). Check that one ply ahead: on 2026-12-20 a
+          +14 winning endgame was drawn because ...Kd6 itself only repeated a
+          position once (so it merely took the twofold penalty) but White's
+          reply Rf6+ was the third occurrence of another position.
         - A move that merely repeats a position once is the setup rather than
           the draw itself, so it takes a modest penalty, and only while we
           are winning enough that giving up REPETITION_TWOFOLD_PENALTY still
@@ -655,8 +696,18 @@ def price_repetitions(engine, board, move_evals, log=True):
     if not counts:
         return move_evals
 
+    def _opponent_has_threefold_reply(after: chess.Board) -> bool:
+        if after.is_game_over():
+            return False
+        for reply in after.legal_moves:
+            reply_board = after.copy(stack=False)
+            reply_board.push(reply)
+            if counts.get(reply_board.epd(), 0) >= 2:
+                return True
+        return False
+
     priced = {}
-    drawn, discouraged = [], []
+    drawn, allowed_draw, discouraged = [], [], []
     for move_uci, value in move_evals.items():
         eval_, depth_considered = value
         if eval_ is None:
@@ -672,13 +723,68 @@ def price_repetitions(engine, board, move_evals, log=True):
         if seen >= 2:
             priced[move_uci] = [REPETITION_DRAW_EVAL, depth_considered]
             drawn.append(board.san(chess.Move.from_uci(move_uci)))
+        elif eval_ > REPETITION_DRAW_EVAL and _opponent_has_threefold_reply(dummy_board):
+            # Opponent can claim a draw on their next move; from a winning
+            # position that is worth exactly a draw, not our eval.
+            priced[move_uci] = [REPETITION_DRAW_EVAL, depth_considered]
+            allowed_draw.append(board.san(chess.Move.from_uci(move_uci)))
         elif seen == 1 and eval_ > REPETITION_WINNING_EVAL + REPETITION_TWOFOLD_PENALTY:
             priced[move_uci] = [eval_ - REPETITION_TWOFOLD_PENALTY, depth_considered]
             discouraged.append(board.san(chess.Move.from_uci(move_uci)))
         else:
             priced[move_uci] = value
 
-    if log and (drawn or discouraged):
-        engine.log += "Repetition pricing: {} would be a threefold (priced as a draw), {} repeat a position once (penalised {}cp). \n".format(
-            drawn or "none", discouraged or "none", REPETITION_TWOFOLD_PENALTY)
+    if log and (drawn or allowed_draw or discouraged):
+        engine.log += "Repetition pricing: {} would be a threefold (priced as a draw), {} allow an immediate opponent threefold (priced as a draw), {} repeat a position once (penalised {}cp). \n".format(
+            drawn or "none", allowed_draw or "none", discouraged or "none", REPETITION_TWOFOLD_PENALTY)
     return priced
+
+
+def human_endgame_progress_adjustments(
+    board: chess.Board,
+    move_evals: dict,
+    game_phase: str,
+    liq_urgency: float = 0.0,
+    min_eval: float = HUMAN_PROGRESS_MIN_EVAL,
+    tolerance: float = PROGRESS_EVAL_TOLERANCE,
+    scale_cp: float = HUMAN_PROGRESS_SCALE_CP,
+) -> dict:
+    """Compute centipawn conversion-progress adjustments for human-filtered
+    winning endgames.
+
+    Mirrors the gated progress tie-breaker in stockfish_move_logic:
+    - Only active when game_phase == "endgame", flag-insurance liquidation is
+      inactive (liq_urgency == 0.0), and the best candidate eval >= min_eval.
+    - Shuffle/undo penalties apply unconditionally to all candidates.
+    - Plan bonuses (pawn push, passed pawn, promotion, safe capture) apply only
+      to candidates within `tolerance` of the best candidate eval so they break
+      ties among winning moves without overriding a real tactical drop.
+
+    Returns {move_uci: delta_cp} for moves with a non-zero adjustment.
+    """
+    if game_phase != "endgame" or liq_urgency > 0.0 or not move_evals:
+        return {}
+    valid_evals = {k: v[0] for k, v in move_evals.items() if v[0] is not None}
+    if not valid_evals:
+        return {}
+    best_eval = max(valid_evals.values())
+    if best_eval < min_eval:
+        return {}
+
+    own_last_move = board.move_stack[-2] if len(board.move_stack) >= 2 else None
+    seen_keys = seen_position_keys(board)
+    adjustments = {}
+    for move_uci, eval_ in valid_evals.items():
+        try:
+            move_obj = chess.Move.from_uci(move_uci)
+        except ValueError:
+            continue
+        bonus, penalty = move_progress_score(
+            board, move_obj, seen_keys=seen_keys, own_last_move=own_last_move
+        )
+        net = -penalty
+        if eval_ >= best_eval - tolerance:
+            net += bonus
+        if net != 0.0:
+            adjustments[move_uci] = net * scale_cp
+    return adjustments

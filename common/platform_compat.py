@@ -175,8 +175,29 @@ def is_capslock_on():
 # Sound
 # --------------------------------------------------------------------------
 
+SOUNDS_ENABLED = os.environ.get("HCP_SOUNDS", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
+
+def is_sounds_enabled() -> bool:
+    """Return whether notification sounds are currently enabled."""
+    return bool(SOUNDS_ENABLED)
+
+
+def set_sounds_enabled(enabled: bool) -> None:
+    """Enable or mute notification sounds at runtime (zero gameplay overhead)."""
+    global SOUNDS_ENABLED
+    SOUNDS_ENABLED = bool(enabled)
+
+
 def play_sound(sound_file):
     """Play a notification sound. Never raises -- these are only chimes."""
+    if not SOUNDS_ENABLED:
+        return
     if IS_WINDOWS:
         _play_sound_windows(sound_file)
         return

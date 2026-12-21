@@ -37,6 +37,9 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
                 games=10,
                 arena=True,
                 berserk=True,
+                rule_berserk=False,
+                rule_berserk_rating_gap="250",
+                rule_berserk_opp_factor="75",
                 difficulty="5",
                 quickness="2.2",
                 target_rating="2700",
@@ -164,6 +167,30 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
         bad_cfg = LauncherConfig(difficulty="not-an-int")
         with self.assertRaises(ValueError):
             build_play_cmd("venv/bin/python", bad_cfg)
+
+        rule_cfg = LauncherConfig(
+            arena=True,
+            rule_berserk=True,
+            rule_berserk_rating_gap="250",
+            rule_berserk_opp_factor="75",
+        )
+        rule_cmd, _ = build_play_cmd("venv/bin/python", rule_cfg)
+        self.assertIn("--rule-berserk", rule_cmd)
+        self.assertIn("--rule-berserk-gap", rule_cmd)
+        self.assertEqual(rule_cmd[rule_cmd.index("--rule-berserk-gap") + 1], "250")
+        self.assertIn("--rule-berserk-opp-factor", rule_cmd)
+        self.assertEqual(rule_cmd[rule_cmd.index("--rule-berserk-opp-factor") + 1], "75")
+        self.assertNotIn("-b", rule_cmd)
+
+        both_cfg = LauncherConfig(arena=True, berserk=True, rule_berserk=True)
+        with self.assertRaises(ValueError):
+            build_play_cmd("venv/bin/python", both_cfg)
+
+        bad_factor = LauncherConfig(
+            arena=True, rule_berserk=True, rule_berserk_opp_factor="120"
+        )
+        with self.assertRaises(ValueError):
+            build_play_cmd("venv/bin/python", bad_factor)
 
     def test_build_calibration_and_debug_cmds(self) -> None:
         cfg = LauncherConfig(

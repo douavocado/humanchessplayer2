@@ -53,6 +53,9 @@ class LauncherConfig:
     games: int = 5
     arena: bool = False
     berserk: bool = False
+    rule_berserk: bool = False
+    rule_berserk_rating_gap: str = "200"
+    rule_berserk_opp_factor: str = "80"
     arena_auto_join: bool = False
     arena_join_at: str = ""
     arena_max_games: int = 0
@@ -69,9 +72,10 @@ class LauncherConfig:
     reeval_order: str = ""  # "" | "human" | "random" | "eval"
     midgame_breadth_bonus: str = ""
 
-    # Logging
+    # Logging & Audio
     log_level: str = "PERF"
     verbose: bool = True
+    sounds_enabled: bool = True
 
     # Calibration & debug settings
     calib_profile: str = "xephyr"
@@ -241,8 +245,31 @@ def build_play_cmd(python_exe: str, cfg: LauncherConfig) -> Tuple[List[str], Dic
 
     if cfg.arena:
         cmd.append("-a")
+        if cfg.berserk and cfg.rule_berserk:
+            raise ValueError(
+                "Choose either always berserk or rule-based berserk, not both"
+            )
         if cfg.berserk:
             cmd.append("-b")
+        elif cfg.rule_berserk:
+            cmd.append("--rule-berserk")
+            gap = _parse_optional_int(
+                cfg.rule_berserk_rating_gap, "Rule-based berserk rating gap"
+            )
+            if gap is not None:
+                if gap < 0:
+                    raise ValueError("Rule-based berserk rating gap must be >= 0")
+                cmd.extend(["--rule-berserk-gap", str(gap)])
+            factor = _parse_optional_float(
+                cfg.rule_berserk_opp_factor,
+                "Rule-based berserk opponent factor (%)",
+            )
+            if factor is not None:
+                if not (0 < factor <= 100):
+                    raise ValueError(
+                        "Rule-based berserk opponent factor must be in (0, 100]"
+                    )
+                cmd.extend(["--rule-berserk-opp-factor", f"{factor:g}"])
         if cfg.arena_auto_join:
             cmd.append("--auto-join")
             arena_url = cfg.arena_tournament_url.strip()
@@ -297,7 +324,10 @@ def build_play_cmd(python_exe: str, cfg: LauncherConfig) -> Tuple[List[str], Dic
     if cfg.calibration_profile.strip():
         cmd.extend(["--calibration-profile", cfg.calibration_profile.strip()])
 
-    return cmd, build_env_overrides(cfg)
+    env = build_env_overrides(cfg)
+    if not cfg.sounds_enabled:
+        env["HCP_SOUNDS"] = "0"
+    return cmd, env
 
 
 def build_live_calibrator_cmd(python_exe: str, cfg: LauncherConfig) -> Tuple[List[str], Dict[str, str]]:

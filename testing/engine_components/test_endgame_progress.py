@@ -133,5 +133,38 @@ class TestAppealIntegration(unittest.TestCase):
         self.assertEqual(eligible, {"a", "b", "c"})
 
 
+class TestHumanEndgameProgress(unittest.TestCase):
+    """Tests for human_endgame_progress_adjustments used by get_human_move."""
+
+    def test_inactive_outside_winning_endgame(self):
+        from engine_components.human_move_logic import human_endgame_progress_adjustments
+        board = chess.Board("8/8/8/8/8/1P3k2/6P1/6K1 w - - 0 50")
+        evals = {"b3b4": [500, 1], "g1f1": [500, 1]}
+        self.assertEqual(human_endgame_progress_adjustments(board, evals, "midgame"), {})
+        self.assertEqual(human_endgame_progress_adjustments(board, evals, "endgame", liq_urgency=0.5), {})
+        low_evals = {"b3b4": [100, 1], "g1f1": [100, 1]}
+        self.assertEqual(human_endgame_progress_adjustments(board, low_evals, "endgame"), {})
+
+    def test_rewards_passed_pawn_and_penalises_undo_in_winning_endgame(self):
+        from engine_components.human_move_logic import human_endgame_progress_adjustments
+        board = chess.Board("8/8/8/6k1/8/1P6/6K1/8 w - - 0 50")
+        # Push g2g1 -> g5g4 so our own last move was g2g1 (undo is g1g2)
+        board.push_uci("g2g1")
+        board.push_uci("g5g4")
+        evals = {"b3b4": [620, 1], "g1g2": [620, 1], "g1f1": [620, 1]}
+        adj = human_endgame_progress_adjustments(board, evals, "endgame")
+        self.assertGreater(adj.get("b3b4", 0.0), 0.0)
+        self.assertLess(adj.get("g1g2", 0.0), 0.0)
+        self.assertNotIn("g1f1", adj)
+
+    def test_bonus_gated_by_tolerance_so_mate_is_not_overridden(self):
+        from engine_components.human_move_logic import human_endgame_progress_adjustments
+        board = chess.Board("8/8/8/6k1/8/1P6/6K1/8 w - - 0 50")
+        # M4 (760) vs non-mate pawn push (620, outside 100cp tolerance)
+        evals = {"g2f2": [760, 1], "b3b4": [620, 1]}
+        adj = human_endgame_progress_adjustments(board, evals, "endgame")
+        self.assertNotIn("b3b4", adj)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -464,14 +464,118 @@ class ButtonDetector:
             region, patterns, offset_x=ox, offset_y=oy, upscale=2
         )
 
+    def _find_berserk_icon_in_region(
+        self,
+        region: np.ndarray,
+        offset_x: int = 0,
+        offset_y: int = 0,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Locate Lichess's icon-only "Go berserk" button, which sits in the
+        player's clock row (right of the clock digits) and is rendered from the
+        ``lichess`` icon font.
+
+        The button has no text label, so OCR cannot see it. Its glyph consists
+        of a few disconnected strokes spanning a roughly square box about
+        one clock-box height tall, while any tournament-rank text beside it is
+        much shorter and narrower/wider. Group the ink components in the row
+        into clusters and pick the square cluster.
+        """
+        if region is None or region.size == 0:
+            return None
+
+        gray = (
+            cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+            if region.ndim == 3
+            else region
+        )
+        # The clock row has a uniform background; any glyph ink stands out
+        # strongly from the per-crop median (works for light and dark themes).
+        background = float(np.median(gray))
+        diff = np.abs(gray.astype(np.float32) - background)
+        if float(diff.max()) < 35.0:
+            return None
+
+        diff_u8 = np.clip(diff, 0, 255).astype(np.uint8)
+        _, mask = cv2.threshold(
+            diff_u8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+        )
+        n_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
+            mask, 8
+        )
+        if n_labels <= 1:
+            return None
+
+        region_h, region_w = gray.shape[:2]
+        min_area = max(4, int(region_w * region_h * 0.0002))
+        components = []
+        for idx in range(1, n_labels):
+            x, y, w, h, area = stats[idx]
+            if area < min_area or w <= 0 or h <= 0:
+                continue
+            components.append((int(x), int(y), int(w), int(h)))
+        if not components:
+            return None
+
+        # Merge glyph strokes that sit close horizontally (the berserk glyph
+        # is several disjoint shapes spanning one footprint). The gap is
+        # scaled to the search-row height so 1080p and 4K behave the same.
+        gap_limit = max(3, int(round(region_h * 0.14)))
+        clusters = []
+        for x, y, w, h in sorted(components, key=lambda c: c[0]):
+            x2, y2 = x + w, y + h
+            merged = False
+            for cluster in clusters:
+                if (
+                    x <= cluster["x2"] + gap_limit
+                    and x2 >= cluster["x1"] - gap_limit
+                    and not (y2 < cluster["y1"] - gap_limit or y > cluster["y2"] + gap_limit)
+                ):
+                    cluster["x1"] = min(cluster["x1"], x)
+                    cluster["y1"] = min(cluster["y1"], y)
+                    cluster["x2"] = max(cluster["x2"], x2)
+                    cluster["y2"] = max(cluster["y2"], y2)
+                    merged = True
+                    break
+            if not merged:
+                clusters.append({"x1": x, "y1": y, "x2": x2, "y2": y2})
+
+        best = None
+        for cluster in clusters:
+            bw = cluster["x2"] - cluster["x1"]
+            bh = cluster["y2"] - cluster["y1"]
+            if bh <= 0 or bw <= 0:
+                continue
+            aspect = bw / float(bh)
+            height_ratio = bh / float(max(1, region_h))
+            # Icon: roughly square, ~35-45% of a padded clock-row crop.
+            # Rank text ("#12") is far shorter and/or wider.
+            if not (0.25 <= height_ratio <= 0.9):
+                continue
+            if not (0.60 <= aspect <= 1.65):
+                continue
+            score = abs(aspect - 1.0) + abs(height_ratio - 0.45)
+            if best is None or score < best[0]:
+                best = (
+                    score,
+                    offset_x + (cluster["x1"] + cluster["x2"]) // 2,
+                    offset_y + (cluster["y1"] + cluster["y2"]) // 2,
+                )
+        if best is None:
+            return None
+        return (best[1], best[2])
+
     def find_berserk_button(
         self,
         image: np.ndarray = None,
         search_region: Optional[Tuple[int, int, int, int]] = None,
     ) -> Optional[Tuple[int, int]]:
         """
-        Find the "BERSERK" / "GO BERSERK" button in the right-hand panel at
-        the start of a Lichess Arena game.
+        Find the "Go berserk" button at the start of a Lichess Arena game.
+
+        On the live round page this is an icon (no text) rendered next to the
+        player's own clock. Older/alternate layouts that show a literal
+        "BERSERK" / "GO BERSERK" button are still handled by the OCR fallback.
         """
         if image is None:
             image = capture_screenshot()
@@ -482,8 +586,12 @@ class ButtonDetector:
         if region is None:
             return None
 
-        # Try colored button contour first (in case themed/highlighted),
-        # then 2x upscaled phrase OCR for standard light/dark grey Lichess buttons.
+        # Primary path: the icon-only button next to the clock.
+        pos = self._find_berserk_icon_in_region(region, offset_x=ox, offset_y=oy)
+        if pos is not None:
+            return pos
+
+        # Fallback for layouts that do render a text label.
         berserk_re = re.compile(r"\b(go\s+)?berser[kx]\b", re.IGNORECASE)
         pos = self._find_colored_button_in_region(region, berserk_re, offset_x=ox, offset_y=oy)
         if pos is not None:
@@ -554,26 +662,37 @@ class ButtonDetector:
                 return None
 
         img_h, img_w = image.shape[:2]
-        if search_region is None:
-            search_region = (
-                int(img_w * 0.40),
-                int(img_h * 0.10),
-                int(img_w * 0.56),
-                int(img_h * 0.48),
+        # Colored-button contour scan is fast (<0.3s) even across the full
+        # vertical height of the tournament column, catching Team Battles where
+        # the team leaderboard pushes JOIN down near the bottom of the screen.
+        color_region_box = search_region or (
+            int(img_w * 0.35),
+            int(img_h * 0.10),
+            int(img_w * 0.60),
+            int(img_h * 0.89),
+        )
+        color_region, cox, coy = self._crop_search_region(image, color_region_box)
+        if color_region is not None:
+            pos = self._find_colored_button_in_region(
+                color_region,
+                re.compile(r"\bjoin\b", re.IGNORECASE),
+                offset_x=cox,
+                offset_y=coy,
             )
-        region, ox, oy = self._crop_search_region(image, search_region)
+            if pos is not None:
+                return pos
+
+        # Keep full-panel OCR fallback scoped to the upper half so it doesn't
+        # spend tens of seconds OCRing a long team leaderboard.
+        phrase_region_box = search_region or (
+            int(img_w * 0.40),
+            int(img_h * 0.10),
+            int(img_w * 0.56),
+            int(img_h * 0.48),
+        )
+        region, ox, oy = self._crop_search_region(image, phrase_region_box)
         if region is None:
             return None
-
-        # Fast & reliable path: Lichess's green solid JOIN button with white text.
-        pos = self._find_colored_button_in_region(
-            region,
-            re.compile(r"\bjoin\b", re.IGNORECASE),
-            offset_x=ox,
-            offset_y=oy,
-        )
-        if pos is not None:
-            return pos
 
         patterns = [
             re.compile(r"^\s*join\s*$", re.IGNORECASE),
@@ -595,26 +714,33 @@ class ButtonDetector:
                 return None
 
         img_h, img_w = image.shape[:2]
-        if search_region is None:
-            search_region = (
-                int(img_w * 0.40),
-                int(img_h * 0.10),
-                int(img_w * 0.56),
-                int(img_h * 0.48),
+        withdraw_re = re.compile(r"\b(pause|withdraw)\b", re.IGNORECASE)
+        color_region_box = search_region or (
+            int(img_w * 0.35),
+            int(img_h * 0.10),
+            int(img_w * 0.60),
+            int(img_h * 0.89),
+        )
+        color_region, cox, coy = self._crop_search_region(image, color_region_box)
+        if color_region is not None:
+            pos = self._find_colored_button_in_region(
+                color_region,
+                withdraw_re,
+                offset_x=cox,
+                offset_y=coy,
             )
-        region, ox, oy = self._crop_search_region(image, search_region)
+            if pos is not None:
+                return pos
+
+        phrase_region_box = search_region or (
+            int(img_w * 0.40),
+            int(img_h * 0.10),
+            int(img_w * 0.56),
+            int(img_h * 0.48),
+        )
+        region, ox, oy = self._crop_search_region(image, phrase_region_box)
         if region is None:
             return None
-
-        withdraw_re = re.compile(r"\b(pause|withdraw)\b", re.IGNORECASE)
-        pos = self._find_colored_button_in_region(
-            region,
-            withdraw_re,
-            offset_x=ox,
-            offset_y=oy,
-        )
-        if pos is not None:
-            return pos
 
         return self._find_phrase_in_region(region, [withdraw_re], offset_x=ox, offset_y=oy)
 

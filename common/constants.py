@@ -441,6 +441,17 @@ PROGRESS_PROMOTION_BONUS = 5.0
 PROGRESS_PAWN_ADVANCE_COEFF = 0.4
 # No king-march term: measured and rejected, see move_progress_score's
 # docstring in common/board_information.py.
+#
+# Conversion progress in human-filtered winning endgames
+# (engine.py:get_human_move). Mirrors the gated tie-breaker above, scaled to
+# centipawns: only active in the endgame when clearly winning
+# (>= HUMAN_PROGRESS_MIN_EVAL) and liquidation is not active. Shuffle/undo
+# penalties apply unconditionally; plan bonuses (pawn push, passed pawn,
+# promotion, capture) are gated to candidates within PROGRESS_EVAL_TOLERANCE
+# of the best candidate eval so they break ties among winning moves without
+# overriding a real tactical drop.
+HUMAN_PROGRESS_MIN_EVAL = 300
+HUMAN_PROGRESS_SCALE_CP = 15.0
 # --- Repetition pricing (engine_components/human_move_logic.py:price_repetitions)
 # A candidate that would put a position on the board for the third time is
 # worth exactly a draw, whatever the material says, so it is priced at 0
@@ -580,6 +591,16 @@ DIFFICULTY   |   QUICKNESS   |    ELO
 WINNING_MATE_MIN_MOVES = 3
 WINNING_MATE_CAP = 650
 WINNING_MATE_STEP = 10
+# Non-mate centipawn scores above WINNING_CP_SOFT_START are compressed
+# asymptotically into [WINNING_CP_SOFT_START, WINNING_MATE_CAP - 1] inside
+# cap_winning_mate_score. Keeps cp <= 600 untouched while guaranteeing that:
+#  1) M3..M15 (650..770) is NEVER outranked by a non-mating +900..+1400cp
+#     endgame shuffle (fixes the mate-cap inversion where promotions/mates
+#     lost to passive moves once re_evaluate discovered a forced mate), and
+#  2) huge non-mate pawn-endgame scores (e.g. +5500cp) never leak into
+#     extend_mate_score and explode to 300k+.
+WINNING_CP_SOFT_START = 600
+WINNING_CP_SOFT_HALF = 400
 
 # Activated at 4.0: blends only min/maj 4-7, every band of which was measured
 # in the 8400-position held-out sweep (+0.40pp pooled p=0.023, +1.58pp at the

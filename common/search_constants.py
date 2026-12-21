@@ -402,6 +402,20 @@ STOCKFISH_HASH_MB = 128
 REEVAL_ORDER = "human"
 REEVAL_ORDERS = ("random", "human", "eval")
 
+# Maximum centipawns that human-filtered re-evaluation may add on top of a
+# candidate's already-computed full-width Stockfish eval. Re-evaluation
+# narrows the opponent's replies to the human top-k, which is deliberate
+# human foresight, but a tactical reply outside that shortlist made the
+# narrowed search *over-optimistic* -- and because its result then replaced
+# the full eval, a blunder could look better than it really was. On
+# 2026-12-20, 30...Qd6 had a full-width eval of -410, but the top-3 NN
+# replies excluded the pin Qd2 (ranked 10th at 2.6%), so re-evaluation
+# returned 0 and the bot played it; ...Bxc4 followed and Qxd6 lost the
+# queen. Capping optimism preserves the human shortlist and still lets the
+# deeper human-filtered line cloud a move's score, it just cannot turn a
+# clearly bad full-width eval into a good-looking one.
+REEVAL_OPTIMISM_CAP_CP = 200
+
 # Minimum number of our own candidate moves the ponder shortlists for a
 # position it is preparing a reply to (ponderer.ponder). The shortlist is
 # `[:search_width]` off the altered NN ranking and is then handed to

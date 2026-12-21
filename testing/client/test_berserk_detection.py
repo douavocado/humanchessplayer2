@@ -63,6 +63,23 @@ class BerserkDetectionTest(unittest.TestCase):
         """A 1+0 arena game berserked to 30s, a few moves in."""
         self.assertTrue(self._detect([29, 28], 60, elapsed=20.0))
 
+    def test_exact_half_clock_is_detected(self):
+        """A berserked 3+0 clock reads exactly 1:30 (=90s) when first seen.
+
+        Game 3 of the 2026-12-20 15:32 session showed [180, 90, 90, 89, 89]
+        after a manual berserk. Strict `<` rejected the 90s readings, and by
+        the time the first 89s confirmation arrived the move-5 window had
+        closed, so the game stayed paced as a full 3+0.
+        """
+        self.assertTrue(self._detect([180, 90, 90], 180, elapsed=5.0))
+        self.assertTrue(self._detect([90, 90], 180, elapsed=4.0))
+
+    def test_berserk_move_window_includes_move_five(self):
+        """Second confirmation reading at fullmove 5 must still count."""
+        self.assertTrue(mp._berserk_move_window_open(1))
+        self.assertTrue(mp._berserk_move_window_open(5))
+        self.assertFalse(mp._berserk_move_window_open(6))
+
     def test_chess_com_never_berserks(self):
         """chess.com has no berserk, so a halved clock there is a misread."""
         self.assertFalse(self._detect([29, 28], 60, supports_berserk=False, elapsed=20.0))

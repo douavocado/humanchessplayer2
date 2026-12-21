@@ -11,6 +11,7 @@ import time
 from common.board_information import calculate_threatened_levels, get_threatened_board, PIECE_VALS
 from common.constants import (
     WINNING_MATE_MIN_MOVES, WINNING_MATE_CAP, WINNING_MATE_STEP,
+    WINNING_CP_SOFT_START, WINNING_CP_SOFT_HALF,
 )
 
 class InvalidPositionError(Exception):
@@ -73,10 +74,14 @@ def extend_mate_score(score, mate_score=2500, extension=100):
     """ Given we are close to mating opponent, extend mate score to be such that
         each move closer to mate is not 1 eval difference but rather extension amount
         in difference.
-        
+
+        Only applies to the mate band [mate_score - 15, mate_score] so large
+        non-mate centipawn scores (> mate_score, e.g. +5500cp in pawn endgames)
+        are never misclassified as forced mates and exploded by 100x.
+
         Returns altered score.
     """
-    if score >= mate_score - 15:
+    if mate_score - 15 <= score <= mate_score:
         # can see mate in 15 or fewer
         return score + (score+15 -mate_score)*extension
     else:
@@ -91,23 +96,39 @@ def cap_winning_mate_score(
     cap=WINNING_MATE_CAP,
     step=WINNING_MATE_STEP,
     move_offset=0,
+    cp_soft_start=WINNING_CP_SOFT_START,
+    cp_soft_half=WINNING_CP_SOFT_HALF,
 ):
     """ Score a python-chess POV Score for human-filtered move selection,
-        compressing deep winning mates (M3+) into the ordinary winning cp band.
+        compressing deep winning mates (M3+) into the ordinary winning cp band
+        while keeping non-mate winning evals strictly below the mate floor.
 
         - M1 and M2 (effective mate distance < min_mate) keep full
           extend_mate_score so obvious mates are never missed.
-        - Opponent mates (m <= 0) and non-mate cp scores (m is None) are
-          untouched (avoids confusing +2450cp non-mate evals with Mate(+50)).
         - M3+ compresses to cap + max(0, 15 - eff_m) * step (~650..770cp),
-          keeping M3 > M4 > ... ordering and staying >500cp above equal moves
-          while letting practical +650..+900cp wins compete naturally.
+          keeping M3 > M4 > ... ordering and staying >500cp above equal moves.
+        - Non-mate cp scores <= cp_soft_start (600cp) are untouched.
+        - Non-mate cp scores > cp_soft_start are compressed asymptotically into
+          [cp_soft_start, cap - 1] so a +1000cp non-mating shuffle can never
+          outrank a forced M3..M15, and huge Stockfish cp scores (e.g. +5500cp)
+          never pass through extend_mate_score.
+        - Opponent mates (m <= 0) are untouched.
         - move_offset=1 is used when scoring the board immediately after our
           candidate move (opponent to move), where python-chess's mate() has
           decremented by 1 relative to the root mate distance.
     """
     m = pov_score.mate()
-    if m is not None and m > 0:
+    if m is None:
+        cp = pov_score.score()
+        if cp is None:
+            return 0
+        if cp > cp_soft_start:
+            max_gain = max(cap - 1 - cp_soft_start, 0)
+            excess = cp - cp_soft_start
+            compressed = cp_soft_start + (max_gain * excess) / (excess + cp_soft_half)
+            return min(cap - 1, round(compressed))
+        return cp
+    if m > 0:
         eff_m = m + move_offset
         if eff_m >= min_mate:
             return cap + max(0, 15 - eff_m) * step

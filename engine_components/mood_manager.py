@@ -52,6 +52,14 @@ def set_mood(engine):
     # We define low time to be normally distributed about (initial_time*0.1 + 15*0.7)
     # with standard deviation initial_time/30
     self_initial_time = engine.input_info["self_initial_time"]
+    # The time control's real starting clock, before berserk halved it. Without
+    # this, a berserked 3+0 (effective 90s) looks like a fresh 90s game at move
+    # 1: own_time (89) > self_initial_time - low_time_threshold/2, so the
+    # opening-cocky branch fires for the whole first ~10s and every early move
+    # is labelled cocky -- even though we are actually a full minute behind an
+    # un-berserked opponent. Normal games (and simulator/parity callers with no
+    # base_initial_time) keep using self_initial_time exactly as before.
+    base_initial_time = engine.input_info.get("base_initial_time") or self_initial_time
     opp_initial_time = engine.input_info["opp_initial_time"]
     own_time = max(engine.input_info["self_clock_times"][-1],1)
     opp_time = max(engine.input_info["opp_clock_times"][-1],1)
@@ -97,10 +105,10 @@ def set_mood(engine):
     # Also in the initial stages of the game when we are blitzing out opening moves.
     # We define "up on time by a lot" by initial_time/6
     # We define initial stages as  time > initial_time - low_time_threshold/2
-    if own_time > self_initial_time - self_low_time_threshold/2:
+    if own_time > base_initial_time - self_low_time_threshold/2:
         return "cocky"
     engine.log += "Not in initial stages and blitzing opening moves. Not in cocky mode. \n"
-    time_gap = self_initial_time/6
+    time_gap = base_initial_time/6
     if current_eval > 300 and own_time - opp_time > time_gap:
         return "cocky"
     engine.log += "Time gap {} and on current eval {}. We are not in cocky mode. \n".format(own_time - opp_time, current_eval)

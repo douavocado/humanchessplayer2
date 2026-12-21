@@ -71,11 +71,16 @@ def _site_actions():
         global LOG
         LOG += message
 
+    def _scroll(clicks, x, y):
+        pyautogui.moveTo(int(x), int(y), duration=0.05)
+        pyautogui.scroll(int(clicks))
+
     return SiteActions(
         click=click_mouse,
         sleep=time.sleep,
         log=_log,
         navigate_url=navigate_browser_url,
+        scroll=_scroll,
     )
 
 # Button detection and the calibrated resign position are now consulted by
@@ -184,6 +189,13 @@ def save_debug_screenshot(prefix: str, board_img=None, clock_imgs=None, extra_in
 # global variables
 FEN_NO_CAP = 8 # the max number of successive fens e store from the most recent position
 SCRAPE_EVERY = 0.5 # the time gap between scraping
+# Rating OCR is optional (a missing rating just skips the rating pacing
+# factor); making the first move is not. A missing/shifted row used to let
+# capture_rating_agreed + rule-berserk retries spend 30s+ in setup, and a
+# Lichess 3+0 noStart game is abandoned after ~20s (2026-12-20 Game 9:
+# "Black didn't move", 0 moves, then the arena had dropped us).
+GAME_START_RATING_BUDGET = 2.5
+RULE_BERSERK_RATING_RETRY_BUDGET = 0.5
 # MOVE_DELAY / DRAG_MOVE_DELAY / CLICK_MOVE_DELAY now live in
 # common/move_timing.py, shared with the offline simulator.
 
@@ -199,6 +211,12 @@ ENGINE = Engine(playing_level=DIFFICULTY)
 GAME_INFO = {"playing_side": None,
                   "self_initial_time": None,
                   "opp_initial_time": None,
+                  # The time control's starting clock, before any berserk
+                  # halving. self_initial_time is the effective pacing clock;
+                  # this stays the real control (e.g. 180s for a berserked
+                  # 3+0) so short-TC pacing allowances don't misread a
+                  # berserk-halved clock as a shorter time control.
+                  "base_initial_time": None,
                   "opp_rating": None,
                   "self_rating": None,
                   # Wall-clock time the game was set up, used to sanity-check
@@ -210,6 +228,7 @@ GAME_INFO = {"playing_side": None,
                   "resigned_by_bot": False} # these statistics don't change within a game
 
 LAST_GAME_END_SIGNAL = None
+LAST_KNOWN_SELF_RATING = None
 
 CASTLING_RIGHTS_FEN = "KQkq"
 
@@ -288,18 +307,22 @@ RESYNC_CONFIRM_MIN_TIME = 15
 # one bad frame on move 1 of a 3+0 game permanently halved self_initial_time
 # and mis-paced every remaining move of two games out of three.
 #
-# Number of consecutive readings of the same clock that must all sit below
-# half the initial time. A genuine berserk holds from the first move onward,
-# so it still registers within the move-5 window; a transient misread does
-# not survive the next scan.
+# Number of consecutive readings of the same clock that must all sit at or
+# below half the initial time. A genuine berserk holds from the first move
+# onward, so it still registers within the move-5 window; a transient misread
+# does not survive the next scan. "At or below" matters: Lichess shows the
+# berserked clock as exactly initial/2 at the start (and rounding can keep it
+# there for a scan), so a strict `<` missed games whose first readings were
+# 3+0's "1:30" (=90s) rather than 89s.
 BERSERK_CONFIRM_SCANS = 2
 # A berserked clock starts at initial/2 and burns real time from there, so it
 # can never sit further below initial/2 than the game has actually been
 # running. The slack absorbs server-side lag, our own scan latency and the
 # clock's second-level rounding.
 BERSERK_WALL_SLACK = 10.0
-# Berserk only exists inside the move-5 window; past that a low clock is just
-# a low clock.
+# Berserk only exists inside the move-5 window (inclusive, since the second
+# confirmation reading can arrive right as the game rolls over to fullmove 5);
+# past that a low clock is just a low clock.
 BERSERK_MAX_FULLMOVE = 5
 
 
@@ -514,7 +537,7 @@ def await_new_game(timeout=60, expected_time=None):
 
 def set_game(starting_time):
     ''' Once client has found game, sets up game parameters. '''
-    global HOVER_SQUARE, GAME_INFO, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL
+    global HOVER_SQUARE, GAME_INFO, LAST_KNOWN_SELF_RATING, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL
     # POSITION_HISTORY is mutated in place (cleared, not rebound), so no global needed for it
 
     # resetting hover square
@@ -533,14 +556,19 @@ def set_game(starting_time):
     # "(1803)" read as "(1203)" and the game was paced against a rating gap
     # that did not exist). capture_rating_agreed re-reads until the frames
     # agree, and returns None rather than a value it cannot corroborate.
-    opp_rating = capture_rating_agreed(side="opp")
-    own_rating = capture_rating_agreed(side="own")
+    opp_rating = capture_rating_agreed(
+        side="opp", deadline=time.monotonic() + GAME_START_RATING_BUDGET)
+    own_rating = capture_rating_agreed(
+        side="own", deadline=time.monotonic() + GAME_START_RATING_BUDGET)
     GAME_INFO["opp_rating"] = opp_rating
     GAME_INFO["self_rating"] = own_rating
+    if own_rating is not None:
+        LAST_KNOWN_SELF_RATING = own_rating
     LOG += "Detected ratings: Opponent: {}, Self: {} \n".format(opp_rating, own_rating)
     
     GAME_INFO["self_initial_time"] = starting_time
     GAME_INFO["opp_initial_time"] = starting_time
+    GAME_INFO["base_initial_time"] = starting_time
     GAME_INFO["game_start_wall"] = time.time()
 
     # find out our side
@@ -788,7 +816,7 @@ def _detect_berserk(clock_times, initial_time, who):
           - the site has berserk at all. chess.com does not, so no reading
             there can mean anything but a misread;
           - BERSERK_CONFIRM_SCANS consecutive readings of that clock sit
-            below half the initial time, so one bad frame cannot do it;
+            at or below half the initial time, so one bad frame cannot do it;
           - the reading is reachable from a halved clock in the wall-clock
             time the game has actually been running.
 
@@ -804,20 +832,148 @@ def _detect_berserk(clock_times, initial_time, who):
     recent = clock_times[-BERSERK_CONFIRM_SCANS:]
     if len(recent) < BERSERK_CONFIRM_SCANS:
         return False
-    if any(t is None or t >= threshold for t in recent):
+    if any(t is None or t > threshold for t in recent):
         return False
 
     started = GAME_INFO.get("game_start_wall")
     if started is not None:
         elapsed = time.time() - started
         if recent[-1] < threshold - elapsed - BERSERK_WALL_SLACK:
-            LOG += ("{} clock read {}s, under half of {}s, but only {:.1f}s of the game "
+            LOG += ("{} clock read {}s, at/below half of {}s, but only {:.1f}s of the game "
                     "have elapsed - too little for a berserked clock to have burnt that "
                     "much. Treating as a clock misread, not a berserk. \n").format(
                         who, recent[-1], initial_time, elapsed)
             return False
 
     return True
+
+
+def _berserk_move_window_open(fullmove_number):
+    """Whether a low clock reading is still early enough to be a berserk."""
+    return fullmove_number <= BERSERK_MAX_FULLMOVE
+
+
+def _clock_content_vertical_error(clock_img):
+    """How far off-centre the ink in a clock crop sits, as a fraction of crop
+    height. Used to pick the right Lichess clock-state crop (start1/start2/play)
+    when reading a clock before the game has settled into a single state."""
+    if clock_img is None or clock_img.size == 0:
+        return None
+    try:
+        gray = (
+            cv2.cvtColor(clock_img, cv2.COLOR_BGR2GRAY)
+            if clock_img.ndim == 3
+            else clock_img
+        )
+        blur = cv2.GaussianBlur(gray, (3, 3), 0)
+        _, binary = cv2.threshold(
+            blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+        )
+        if np.mean(binary) > 127:
+            binary = 255 - binary
+        rows = np.where(np.max(binary, axis=1) > 0)[0]
+        if rows.size == 0:
+            return None
+        y_center = (float(rows.min()) + float(rows.max())) / 2.0
+        return abs(y_center - binary.shape[0] / 2.0) / max(1, binary.shape[0])
+    except Exception:
+        return None
+
+
+def _read_opponent_start_clock(starting_time):
+    """Read the opponent's (top) clock once at game start across the site's
+    live clock-state crops, choosing the crop whose ink is vertically centred.
+
+    Returns an integer seconds reading, or None if nothing plausible was read.
+    """
+    if not starting_time or starting_time <= 0:
+        return None
+    started = GAME_INFO.get("game_start_wall")
+    elapsed = max(0.0, time.time() - started) if started is not None else 0.0
+    threshold = starting_time / 2.0
+    # Reject implausibly low readings (e.g. a truncated wrong-state crop):
+    # a halved clock cannot have burnt more than `elapsed` plus slack.
+    lower = max(1.0, threshold - elapsed - BERSERK_WALL_SLACK)
+    candidates = []
+    for state in getattr(SITE, "live_clock_states", ("play",)):
+        try:
+            img = capture_top_clock(state=state)
+        except Exception:
+            continue
+        if img is None or img.size == 0:
+            continue
+        try:
+            value = read_clock(img)
+        except Exception:
+            value = None
+        if value is None or value <= 0 or value > starting_time + 2:
+            continue
+        if value < lower:
+            continue
+        verr = _clock_content_vertical_error(img)
+        if verr is None:
+            continue
+        candidates.append((verr, -value, value))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return int(round(candidates[0][2]))
+
+
+def _gather_opponent_start_clock_readings(starting_time, samples=BERSERK_CONFIRM_SCANS):
+    readings = []
+    attempts = 0
+    max_attempts = max(1, samples) + 2
+    while len(readings) < samples and attempts < max_attempts:
+        if attempts:
+            time.sleep(0.08)
+        attempts += 1
+        value = _read_opponent_start_clock(starting_time)
+        if value is not None:
+            readings.append(value)
+    return readings
+
+
+def _classify_opponent_start_berserk(readings, starting_time, elapsed):
+    """Whether the opponent's starting-clock readings show a halved clock."""
+    if not starting_time or starting_time <= 0:
+        return False
+    recent = readings[-BERSERK_CONFIRM_SCANS:]
+    if len(recent) < BERSERK_CONFIRM_SCANS:
+        return False
+    threshold = starting_time / 2.0
+    if any(r is None or r <= 0 or r > threshold for r in recent):
+        return False
+    if any(r < threshold - elapsed - BERSERK_WALL_SLACK for r in recent):
+        return False
+    return True
+
+
+def detect_opponent_berserked_at_start(starting_time):
+    """Detect whether the opponent has already berserked when the game starts.
+
+    Lichess shows a berserked player's clock at half the starting time. We
+    sample the opponent's (top) clock across the live clock-state crops and
+    require two consecutive sub-half readings (with the same wall-clock
+    sanity check as _detect_berserk) so a single wrong-state/OCR frame cannot
+    misclassify them.
+    """
+    global LOG
+    if not starting_time or starting_time <= 0:
+        return False
+    if not getattr(SITE, "supports_berserk", False):
+        return False
+    started = GAME_INFO.get("game_start_wall")
+    readings = _gather_opponent_start_clock_readings(starting_time)
+    elapsed = max(0.0, time.time() - started) if started is not None else 0.0
+    result = _classify_opponent_start_berserk(readings, starting_time, elapsed)
+    LOG += (
+        "Rule-based berserk: opponent starting-clock readings {} vs initial {}s "
+        "(elapsed {:.1f}s) -> opponent {}berserked. \n".format(
+            readings, starting_time, elapsed, "" if result else "not "
+        )
+    )
+    return result
 
 
 def _confirm_board_stable(board_fen, bottom, delay=0.15):
@@ -1119,7 +1275,7 @@ def update_dynamic_info_from_fullimage():
         # check if opponent has beserked - see _detect_berserk for why one
         # sub-threshold reading is not enough to act on
         curr_move_no = chess.Board(DYNAMIC_INFO["fens"][-1]).fullmove_number
-        if curr_move_no < BERSERK_MAX_FULLMOVE and _detect_berserk(
+        if _berserk_move_window_open(curr_move_no) and _detect_berserk(
                 DYNAMIC_INFO["opp_clock_times"], GAME_INFO["opp_initial_time"], "Opponent"):
             # correct opp initial time
             LOG += "Opponent detected to have BESERKED, reducting opp initial time from {} to {} \n".format(GAME_INFO["opp_initial_time"], GAME_INFO["opp_initial_time"]/2)
@@ -1168,7 +1324,7 @@ def update_dynamic_info_from_fullimage():
         # check if we have beserked - see _detect_berserk for why one
         # sub-threshold reading is not enough to act on
         curr_move_no = chess.Board(DYNAMIC_INFO["fens"][-1]).fullmove_number
-        if curr_move_no < BERSERK_MAX_FULLMOVE and _detect_berserk(
+        if _berserk_move_window_open(curr_move_no) and _detect_berserk(
                 DYNAMIC_INFO["self_clock_times"], GAME_INFO["self_initial_time"], "Own"):
             # correct opp initial time
             LOG += "Detected to have BESERKED, reducting self initial time from {} to {} \n".format(GAME_INFO["self_initial_time"], GAME_INFO["self_initial_time"]/2)
@@ -1204,7 +1360,11 @@ def check_game_end(arena=False):
     """
     global LOG, LAST_GAME_END_SIGNAL
 
-    signal = SITE.detect_game_end(fens=DYNAMIC_INFO["fens"], arena=arena)
+    signal = SITE.detect_game_end(
+        fens=DYNAMIC_INFO["fens"],
+        arena=arena,
+        position_counts=position_counts(),
+    )
     if signal is None:
         return False
     LAST_GAME_END_SIGNAL = signal
@@ -1645,6 +1805,141 @@ def berserk():
         return False
     return SITE.berserk(_site_actions())
 
+
+def _opponent_has_played_first_move():
+    """Whether the opponent has already made a move (their berserk window is
+    effectively closed once they move without berserking)."""
+    fens = DYNAMIC_INFO.get("fens") or []
+    if DYNAMIC_INFO.get("last_moves"):
+        return True
+    if not fens:
+        return False
+    try:
+        board = chess.Board(fens[-1])
+        return board.board_fen() != chess.STARTING_BOARD_FEN
+    except Exception:
+        return False
+
+
+def _retry_missing_ratings_for_rule(rounds=2, delay=0.12,
+                                    budget_seconds=RULE_BERSERK_RATING_RETRY_BUDGET):
+    """Retry rating OCR briefly when set_game left one side as None.
+
+    Rule-based berserk cannot decide without both ratings, but this runs
+    before move 1 while the clock is ticking: keep the retry on a hard
+    wall-clock budget so an unreadable row cannot turn into a Lichess
+    "didn't move" noStart forfeit.
+    """
+    global LOG
+    deadline = time.monotonic() + budget_seconds
+    for round_idx in range(max(1, rounds)):
+        missing = [
+            (side, key)
+            for side, key in (("own", "self_rating"), ("opp", "opp_rating"))
+            if GAME_INFO.get(key) is None
+        ]
+        if not missing or time.monotonic() >= deadline:
+            return
+        if round_idx:
+            time.sleep(delay)
+        for side, key in missing:
+            if time.monotonic() >= deadline:
+                return
+            value = capture_rating_agreed(side=side, deadline=deadline)
+            if value is not None:
+                GAME_INFO[key] = value
+                if key == "self_rating":
+                    global LAST_KNOWN_SELF_RATING
+                    LAST_KNOWN_SELF_RATING = value
+                LOG += "Rule-based berserk: rating retry recovered {}={}. \n".format(key, value)
+
+
+def maybe_rule_berserk(
+    rating_gap=200,
+    opp_factor_pct=80.0,
+    arena=True,
+):
+    """Evaluate rule-based berserk for an arena game and click it if qualified.
+
+    Requires the caller to have run set_game() already (ratings, side, initial
+    time populated). If we are Black and the opponent has not moved yet, waits
+    until their first move so their berserk status is knowable; a player who
+    moves without berserking can no longer berserk. Returns True if berserk was
+    attempted.
+    """
+    global LOG
+    from common.berserk_rule import opponent_effective_rating, should_rule_berserk
+
+    if GAME_INFO.get("playing_side") == chess.BLACK and not _opponent_has_played_first_move():
+        LOG += (
+            "Rule-based berserk: waiting for opponent's first move before "
+            "deciding (their berserk window closes when they move without berserking). \n"
+        )
+        write_log()
+        if not await_move(arena=arena):
+            LOG += "Rule-based berserk: game ended while waiting for opponent's first move. \n"
+            write_log()
+            return False
+
+    _retry_missing_ratings_for_rule()
+
+    starting_time = GAME_INFO.get("opp_initial_time") or GAME_INFO.get("self_initial_time")
+    opp_berserked = detect_opponent_berserked_at_start(starting_time)
+    if opp_berserked and GAME_INFO.get("opp_initial_time"):
+        GAME_INFO["opp_initial_time"] = GAME_INFO["opp_initial_time"] / 2.0
+        LOG += "Rule-based berserk: opponent berserked at start; opp initial time -> {}s. \n".format(
+            GAME_INFO["opp_initial_time"]
+        )
+
+    self_rating = GAME_INFO.get("self_rating")
+    if self_rating is None and LAST_KNOWN_SELF_RATING is not None:
+        self_rating = LAST_KNOWN_SELF_RATING
+        GAME_INFO["self_rating"] = self_rating
+        LOG += "Rule-based berserk: self_rating OCR missed; falling back to last known self rating {}. \n".format(
+            self_rating
+        )
+    opp_rating = GAME_INFO.get("opp_rating")
+    effective = opponent_effective_rating(opp_rating, opp_berserked, opp_factor_pct)
+    if self_rating is None or effective is None:
+        LOG += (
+            "Rule-based berserk: missing rating (self={}, opp={}, opp_berserked={}); "
+            "not berserking. \n".format(self_rating, opp_rating, opp_berserked)
+        )
+        write_log()
+        return False
+
+    qualifies = should_rule_berserk(
+        self_rating, opp_rating, opp_berserked, rating_gap, opp_factor_pct
+    )
+    needed = effective + float(rating_gap)
+    LOG += (
+        "Rule-based berserk: self {} vs opp {} -> effective {:.1f} "
+        "(opp_berserked={}, factor {:.0f}%); need self > {:.1f} -> {}. \n".format(
+            self_rating,
+            opp_rating,
+            effective,
+            opp_berserked,
+            opp_factor_pct,
+            needed,
+            "BERSERKING" if qualifies else "not berserking",
+        )
+    )
+    print(
+        "Rule-based berserk: self {} vs effective {} (gap {} needed) -> {}".format(
+            self_rating,
+            round(effective, 1),
+            rating_gap,
+            "berserking" if qualifies else "not berserking",
+        )
+    )
+    if not qualifies:
+        write_log()
+        return False
+    write_log()
+    result = berserk()
+    time.sleep(0.5)
+    return bool(result)
+
 def back_to_lobby():
     """ Click button to go back to lobby after tournament game has finished. """
     global LOG
@@ -1958,8 +2253,9 @@ def run_game(arena=False):
                 #switch the trun
                 dummy_board = curr_board.copy()
                 dummy_board.turn = GAME_INFO["playing_side"]
-                if last_pondered_move_obj in dummy_board.legal_moves:                        
-                    if check_safe_premove(last_board, last_pondered_move_obj.uci()):
+                if last_pondered_move_obj in dummy_board.legal_moves:
+                    if (check_safe_premove(last_board, last_pondered_move_obj.uci())
+                            and not scramble_fire_veto(dummy_board, last_pondered_move_obj.uci())):
                         # then with some probability play it
                         # the lower the time control the more likely we do this
                         initial_time = GAME_INFO["self_initial_time"]
@@ -2082,6 +2378,9 @@ def run_game(arena=False):
         input_dic["side"] = GAME_INFO["playing_side"]
         input_dic["self_initial_time"] = GAME_INFO["self_initial_time"]
         input_dic["opp_initial_time"] = GAME_INFO["opp_initial_time"]
+        input_dic["base_initial_time"] = (
+            GAME_INFO.get("base_initial_time") or GAME_INFO["self_initial_time"]
+        )
         input_dic["opp_rating"] = GAME_INFO["opp_rating"]
         input_dic["self_rating"] = GAME_INFO["self_rating"]
         

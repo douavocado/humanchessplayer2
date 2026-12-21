@@ -1619,10 +1619,16 @@ RATING_UPSCALE = 3
 RATING_BORDER = 12
 
 
-def rating_from_words(words):
+def rating_from_words(words, allow_extra_words=False):
     """ Pick the rating out of one OCR'd line of player info.
 
         words: iterable of (text, confidence) as tesseract reports them.
+        allow_extra_words: Lichess keeps the rating in its own right-aligned
+            column, but the crop can also contain the post-game rating delta
+            ("2404 +7") or stray OCR debris (a rank icon, punctuation). With
+            this flag a single high-confidence bare 3-4 digit number is
+            trusted even when other non-numeric tokens share the line;
+            multiple bare numbers still abstain.
 
         Lichess puts the rating alone in its own element, so the whole crop
         is the number. chess.com writes it inline after a username of
@@ -1631,7 +1637,7 @@ def rating_from_words(words):
         to be picked out of it.
     """
     bracketed = None
-    bare = None
+    bare_candidates = []
     n_words = 0
     for text, confidence in words:
         text = text.strip().rstrip('?')
@@ -1650,19 +1656,24 @@ def rating_from_words(words):
             # trophy rank, so the digits themselves carry less of the burden.
             if bracketed is None and confidence >= RATING_BRACKETED_MIN_CONFIDENCE:
                 bracketed = rating
-        elif bare is None:
-            bare = (rating, confidence)
+        else:
+            bare_candidates.append((rating, confidence))
 
     if bracketed is not None:
         return bracketed
 
     # Nothing bracketed. The only layout that legitimately shows a bare
-    # rating is one that crops the number on its own, so require the line to
-    # be that single word - otherwise a username split off its digits
-    # ("analysis" "2013"), or the pre/post-game layout put the rating on a
-    # line with the trophy rank, and the number means nothing. Every wrong
-    # value in the 2026-07-25 frames arrived this way.
-    if n_words == 1 and bare is not None and bare[1] >= RATING_MIN_CONFIDENCE:
+    # rating is one that crops the number on its own (or a Lichess column
+    # with a rating delta next to it). Otherwise a username split off its
+    # digits ("analysis" "2013"), or the pre/post-game layout put the rating
+    # on a line with the trophy rank, and the number means nothing. Every
+    # wrong value in the 2026-07-25 frames arrived this way.
+    if len(bare_candidates) != 1:
+        return None
+    bare = bare_candidates[0]
+    if bare[1] < RATING_MIN_CONFIDENCE:
+        return None
+    if n_words == 1 or allow_extra_words:
         return bare[0]
     return None
 
@@ -1766,6 +1777,19 @@ def combine_rating_votes(values, min_votes=RATING_MIN_VOTES):
     return ranked[0][0]
 
 
+def _rating_column_is_solo():
+    """Whether the profile's rating crop is a Lichess-style rating column
+    (rather than chess.com's whole username+rating row), so stray tokens next
+    to the rating don't disqualify a single bare number."""
+    if USE_CONFIG and chess_config is not None:
+        try:
+            return chess_config.get_site() == "lichess"
+        except Exception:
+            pass
+    # Fallback coordinates are the original Lichess 1080p layout.
+    return True
+
+
 def _ocr_rating(processed_img):
     """ One tesseract pass over one prepared crop. """
     # Read word by word rather than treating the crop as one number:
@@ -1779,7 +1803,10 @@ def _ocr_rating(processed_img):
         print("Tesseract Error in capture_rating: {} \n".format(e))
         _save_rating_error_image(processed_img)
         return None
-    return rating_from_words(zip(data['text'], (int(c) for c in data['conf'])))
+    return rating_from_words(
+        zip(data['text'], (int(c) for c in data['conf'])),
+        allow_extra_words=_rating_column_is_solo(),
+    )
 
 
 def _save_rating_error_image(processed_img):
@@ -1828,7 +1855,154 @@ def read_rating_once(gray):
     return None
 
 
-def capture_rating(side, position, single_pass=False):
+def _crop_has_ink(gray):
+    """Fast blank-crop guard: skip tesseract when a crop has no visible text."""
+    if gray is None or gray.size == 0:
+        return False
+    background = float(np.median(gray))
+    ink = np.abs(gray.astype(np.float32) - background) > 35.0
+    return int(ink.sum()) >= 8
+
+
+def _read_rating_crop(gray, single_pass=False):
+    if not _crop_has_ink(gray):
+        return None
+    if single_pass:
+        return read_rating_once(gray)
+    # Run each binarisation at most once. If two agree, return immediately;
+    # otherwise fall back to the first non-None candidate we already computed
+    # (some tight Lichess rows only read on the upscaled pass, and
+    # capture_rating_agreed still requires a second frame to confirm it).
+    votes = []
+    for binary in _rating_binarisations(gray):
+        votes.append(_ocr_rating(binary))
+        decided = combine_rating_votes(votes, min_votes=RATING_MIN_VOTES)
+        if decided is not None:
+            return decided
+    return next((v for v in votes if v is not None), None)
+
+
+def _rating_band_geometry(side):
+    """Return (x, width, height, y_lo, y_hi) spanning the rating row's
+    possible vertical positions for `side` across game states."""
+    if USE_CONFIG and chess_config is not None:
+        try:
+            k1, k2 = (f"{side}_white", f"{side}_black")
+            x1, y1, w1, h1 = chess_config.get_rating_position(k1)
+            x2, y2, w2, h2 = chess_config.get_rating_position(k2)
+            x = int(min(x1, x2))
+            width = int(max(x1 + w1, x2 + w2) - x)
+            height = int(max(h1, h2))
+            y_lo = min(y1, y2)
+            y_hi = max(y1 + h1, y2 + h2)
+            if _rating_column_is_solo():
+                # Lichess right-aligns the rating, so a rating delta or a
+                # slightly different render can shift the digits left of the
+                # narrow calibrated box (2404 +7 on the post-game panel sat
+                # 13px left of it and was cut mid-number). Widen horizontally
+                # and allow the full game-over row migration vertically; the
+                # tight calibrated crop missed both.
+                pad_left = int(round(width * 0.55))
+                x = max(0, x - pad_left)
+                width = width + pad_left
+                margin = int(height * 2.5)
+            else:
+                margin = int(height * 1.2)
+            return x, width, height, max(0, y_lo - margin), y_hi + margin
+        except Exception:
+            pass
+    if side == 'own':
+        y1, y2 = OWN_RATING_Y_WHITE, OWN_RATING_Y_BLACK
+    else:
+        y1, y2 = OPP_RATING_Y_WHITE, OPP_RATING_Y_BLACK
+    height = RATING_HEIGHT
+    margin = int(height * 1.2)
+    y_lo = min(y1, y2) - margin
+    return RATING_X, RATING_WIDTH, height, max(0, y_lo), max(y1, y2) + height + margin
+
+
+_LAST_BAND_RECT = {}
+
+
+def _capture_rating_rect(rect, single_pass=False):
+    x, y, w, h = rect
+    try:
+        img = SCREEN_CAPTURE.capture((x, y, w, h)).copy()
+    except Exception:
+        return None
+    if img is None or img.size == 0:
+        return None
+    gray = cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2GRAY)
+    return _read_rating_crop(gray, single_pass=single_pass)
+
+
+def _scan_rating_band(side, single_pass=False, deadline=None):
+    """Locate the rating line anywhere in its vertical band and OCR it.
+
+    Lichess shifts the player/rating row between start1, start2 and play
+    layouts; a profile only stores two Y anchors, so one of the three states
+    can sit between them (e.g. bottom rating y~624 when anchors are 638 and
+    666). Find the text line from ink rows in the narrow rating column, centre
+    a normal-height crop on it, and read that.
+
+    `deadline` (time.monotonic()) bounds the scan so a missing/unreadable row
+    cannot hold up the first move while the clock is running.
+    """
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    x, width, height, y_lo, y_hi = _rating_band_geometry(side)
+    band_h = max(1, int(y_hi - y_lo))
+    try:
+        band_img = SCREEN_CAPTURE.capture((x, y_lo, width, band_h)).copy()
+    except Exception:
+        return None
+    if band_img is None or band_img.size == 0:
+        return None
+    band = band_img[:, :, :3]
+    gray = cv2.cvtColor(band, cv2.COLOR_BGR2GRAY)
+    background = float(np.median(gray))
+    ink = np.abs(gray.astype(np.float32) - background) > 35.0
+    # Require more than a single dark pixel in a row: the right-panel border
+    # is a 1px vertical line that spans the whole band and otherwise merges
+    # every row into one giant "text" cluster.
+    row_has_ink = ink.sum(axis=1) > 2
+    rows = np.where(row_has_ink)[0]
+    if rows.size == 0:
+        return None
+    clusters = []
+    start = prev = int(rows[0])
+    for r in rows[1:]:
+        r = int(r)
+        if r > prev + 3:
+            clusters.append((start, prev))
+            start = r
+        prev = r
+    clusters.append((start, prev))
+
+    min_h = max(4, int(height * 0.2))
+    max_h = max(min_h, int(height * 0.8))
+    for a, b in clusters:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        ch = b - a + 1
+        if ch < min_h or ch > max_h:
+            continue
+        center = (y_lo + a + y_lo + b) / 2.0
+        local_y = int(round(center - height / 2.0 - y_lo))
+        local_y = max(0, min(band_img.shape[0] - height, local_y))
+        crop = band_img[local_y:local_y + height, :, :3]
+        if crop.size == 0:
+            continue
+        crop_gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+        value = _read_rating_crop(crop_gray, single_pass=single_pass)
+        if value is not None:
+            _LAST_BAND_RECT[side] = (x, int(y_lo + local_y), width, height)
+            return value
+    return None
+
+
+def capture_rating(side, position, single_pass=False, deadline=None,
+                   band_fallback=True):
     """
     Capture and recognize a chess rating from the screen using pytesseract
 
@@ -1837,6 +2011,11 @@ def capture_rating(side, position, single_pass=False):
         position (str): Either 'start' or 'playing'
         single_pass (bool): read the crop one way only, for a caller that is
             confirming a rating it already has (see capture_rating_agreed)
+        deadline (float): optional time.monotonic() deadline for the slower
+            band-scan fallback; the fixed crop is always tried first.
+        band_fallback (bool): whether to run the dynamic vertical-band scan
+            when the fixed crop misses; capture_rating_agreed turns this off
+            for its individual fixed-layout tries and runs the band scan once.
 
     Returns:
         int: The recognized rating, or None if confidence is too low
@@ -1859,18 +2038,28 @@ def capture_rating(side, position, single_pass=False):
     else:
         raise ValueError("side must be 'own' or 'opp'")
     
-    # Capture screenshot
-    rating_img = SCREEN_CAPTURE.capture((RATING_X, y_coord, RATING_WIDTH, RATING_HEIGHT)).copy()
+    # Capture screenshot. Use the widened horizontal portion of the band for
+    # Lichess profiles so right-alignment shifts (rating delta appended,
+    # slightly different render) don't clip the first digit.
+    gx, gw, gh, _, _ = _rating_band_geometry(side)
+    rating_img = SCREEN_CAPTURE.capture((gx, y_coord, gw, gh)).copy()
 
     img = rating_img[:,:,:3]
 
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
 
-    return read_rating_once(gray) if single_pass else read_rating(gray)
+    value = _read_rating_crop(gray, single_pass=single_pass)
+    if value is not None:
+        return value
+    if not band_fallback:
+        return None
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
+    return _scan_rating_band(side, single_pass=single_pass, deadline=deadline)
 
 
 def capture_rating_agreed(side, attempts=RATING_AGREEMENT_ATTEMPTS,
-                          delay=RATING_AGREEMENT_DELAY):
+                          delay=RATING_AGREEMENT_DELAY, deadline=None):
     """ A rating trusted enough to pace a whole game by.
 
         The rating is read once, at game start, and cached for the rest of the
@@ -1883,7 +2072,13 @@ def capture_rating_agreed(side, attempts=RATING_AGREEMENT_ATTEMPTS,
         the safe outcome: the engine skips the rating factor without it.
     """
     values = []
+    # Remember which layout/rect produced the first read so confirmation frames
+    # re-read that exact spot first instead of paying for missed crops again.
+    winning_pos = None
+    winning_band_rect = None
     for attempt in range(attempts):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         if attempt:
             # a fresh frame, in case the first caught the row mid-render
             time.sleep(delay)
@@ -1892,11 +2087,34 @@ def capture_rating_agreed(side, attempts=RATING_AGREEMENT_ATTEMPTS,
         # A clean game start therefore costs three tesseract calls per side,
         # which matters because our clock is already running here.
         single_pass = bool(values) and values[-1] is not None
-        value = capture_rating(side, "start", single_pass=single_pass)
+        value = None
+        if winning_band_rect is not None:
+            value = _capture_rating_rect(winning_band_rect, single_pass=single_pass)
         if value is None:
-            # the two layouts differ on Lichess (the panels follow the board
-            # orientation); on chess.com they are the same crop
-            value = capture_rating(side, "playing", single_pass=single_pass)
+            pos_order = (
+                (winning_pos, "playing" if winning_pos == "start" else "start")
+                if winning_pos is not None
+                else ("start", "playing")
+            )
+            for pos in pos_order:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                value = capture_rating(side, pos, single_pass=single_pass,
+                                       deadline=deadline, band_fallback=False)
+                if value is not None:
+                    winning_pos = pos
+                    winning_band_rect = None
+                    break
+        if value is None:
+            # Both fixed-layout crops missed; scan the vertical band once
+            # (not twice, once per position) to find the shifted row.
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            _LAST_BAND_RECT.pop(side, None)
+            value = _scan_rating_band(side, single_pass=single_pass,
+                                      deadline=deadline)
+            if value is not None and side in _LAST_BAND_RECT:
+                winning_band_rect = _LAST_BAND_RECT[side]
         values.append(value)
         decided = combine_rating_votes(values)
         if decided is not None:

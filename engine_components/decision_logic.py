@@ -153,8 +153,16 @@ def move_time_budget_multiple(engine):
         (180s, where it was fitted), and scales up sublinearly at shorter
         clocks (~10.2x at 60+0) so 1+0 bullet keeps its human 8-14s single-move
         deep-think tail instead of shearing off at ~5s.
+
+        Uses the pre-berserk base clock when known: a berserked 3+0 has a 90s
+        effective clock, but it is still a 180s control and must keep the 4x
+        cap rather than being treated like a short bullet control (which gave
+        a 6.87x cap and let single moves eat 12-14s of a 90s clock).
     """
-    initial_time = max(float(engine.input_info["self_initial_time"]), 1.0)
+    base_time = engine.input_info.get("base_initial_time")
+    if not base_time:
+        base_time = engine.input_info["self_initial_time"]
+    initial_time = max(float(base_time), 1.0)
     scale = max(1.0, (CLOCK_BUDGET_REFERENCE_TIME / initial_time) ** CLOCK_BUDGET_SHORT_TC_EXPONENT)
     return CLOCK_BUDGET_MAX_MULTIPLE * scale
 

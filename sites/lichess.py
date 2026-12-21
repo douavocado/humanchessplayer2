@@ -62,12 +62,23 @@ GAME_OVER_OCR_START_INTERVAL = 1.0
 GAME_OVER_OCR_STALL_DELAY = 5.0
 GAME_OVER_OCR_STALL_INTERVAL = 3.0
 
+# Human-like pause after clicking the Berserk button before starting move 1:
+# gives time to visually register the halved clock and shift focus back to the
+# board (runs once at game start, zero impact on gameplay latency).
+BERSERK_POST_CLICK_DELAY_RANGE = (0.45, 1.05)
+
 _GAME_OVER_PANEL_PATTERNS = (
     ('didnt_move', re.compile(r"didn['’`]?t\s+move", re.IGNORECASE)),
     ('aborted', re.compile(r"\baborted\b", re.IGNORECASE)),
     ('new_opponent', re.compile(r"\bnew\s+opponent\b", re.IGNORECASE)),
     ('back_to_tournament', re.compile(r"\bback\s+to\s+tournament\b", re.IGNORECASE)),
     ('rematch', re.compile(r"\brematch\b", re.IGNORECASE)),
+    ('draw_repetition', re.compile(r"\b(?:threefold|fivefold)\s+repetition\b", re.IGNORECASE)),
+    ('draw_agreed', re.compile(r"\bdraw\s+by\s+agreement\b", re.IGNORECASE)),
+    ('draw_insufficient', re.compile(r"\binsufficient\s+material\b", re.IGNORECASE)),
+    ('draw_stalemate', re.compile(r"\bstalemate\b", re.IGNORECASE)),
+    ('draw_50_move', re.compile(r"\bfifty[- ]move\s+rule\b", re.IGNORECASE)),
+    ('draw_result', re.compile(r"(?:½\s*[-–]\s*½|1/2\s*[-–]\s*1/2)")),
 )
 
 
@@ -245,15 +256,69 @@ class LichessSite(Site):
         """Bounding box (x, y, w, h) covering the right-hand game/arena panel."""
         return (int(START_X + 8 * STEP), max(0, int(START_Y)), int(6 * STEP), int(8.5 * STEP))
 
+    def _berserk_search_region(self):
+        """Return (search_region, fallback_point) around the player's clock row.
+
+        Lichess renders the icon-only "Go berserk" button in the same flex row
+        as the player's own clock (``div.rclock-bottom``): the clock box is on
+        the left, then the icon (and, in a tournament, the rank badge) on the
+        right. The calibrated clock boxes tell us the row's vertical band for
+        every start/play state, and the rating box's right edge anchors the
+        right side of the panel.
+        """
+        from auto_calibration.config import get_config
+
+        cfg = get_config()
+        clock_boxes = [
+            cfg.get_clock_position("bottom_clock", state)
+            for state in ("start1", "start2", "play")
+        ]
+        clock_h = max(box[3] for box in clock_boxes)
+        pad_y = int(round(clock_h * 0.35))
+        x1 = max(box[0] + box[2] for box in clock_boxes)
+        y1 = max(0, min(box[1] for box in clock_boxes) - pad_y)
+        y2 = max(box[1] + box[3] for box in clock_boxes) + pad_y
+
+        rating_rights = []
+        for key in ("own_white", "own_black", "opp_white", "opp_black"):
+            try:
+                rx, _ry, rw, _rh = cfg.get_rating_position(key)
+            except Exception:
+                continue
+            if rw > 0:
+                rating_rights.append(rx + rw)
+        if rating_rights:
+            panel_right = max(rating_rights) + max(2, int(round(clock_h * 0.15)))
+        else:
+            panel_right = x1 + int(round(clock_boxes[-1][2] * 0.85))
+        if panel_right <= x1 + 4:
+            panel_right = x1 + max(60, int(round(clock_boxes[-1][2] * 0.85)))
+
+        region = (int(x1), int(y1), int(panel_right - x1), int(y2 - y1))
+        # If the icon cannot be detected (e.g. a theme/zoom edge case), aim
+        # at the free space to the right of the clock where Lichess puts it.
+        fallback = (
+            int(x1 + 0.38 * (panel_right - x1)),
+            int(y1 + (y2 - y1) / 2),
+        )
+        return region, fallback
+
     def berserk(self, actions):
         pos = None
         try:
             from auto_calibration.button_detector import find_berserk_button
+            search_region, fallback = self._berserk_search_region()
+        except Exception:
+            search_region, fallback = self._right_panel_bbox(), (
+                START_X + 10.2 * STEP,
+                START_Y + 6.4 * STEP,
+            )
+        try:
             full_img = SCREEN_CAPTURE.capture()
             if full_img is not None and full_img.size > 0:
                 pos = find_berserk_button(
                     image=full_img[:, :, :3],
-                    search_region=self._right_panel_bbox(),
+                    search_region=search_region,
                 )
         except Exception:
             pos = None
@@ -262,9 +327,12 @@ class LichessSite(Site):
             x, y = pos
             actions.log(f"Found Berserk button dynamically at ({x}, {y})\n")
         else:
-            x, y = START_X + 10.2 * STEP, START_Y + 6.4 * STEP
+            x, y = fallback
             actions.log(f"Berserk button not found dynamically, using fallback position: ({x:.0f}, {y:.0f})\n")
         actions.click(x, y, tolerance=10, clicks=1, duration=np.random.uniform(0.3, 0.7))
+        pause = float(np.random.uniform(*BERSERK_POST_CLICK_DELAY_RANGE))
+        actions.log(f"Post-berserk pause: {pause:.2f}s\n")
+        time.sleep(pause)
         return True
 
     def back_to_lobby(self, actions):
@@ -287,6 +355,9 @@ class LichessSite(Site):
             x, y = START_X + 10.5 * STEP, START_Y + 4.1 * STEP
             actions.log(f"BACK TO TOURNAMENT button not found dynamically, using fallback position: ({x:.0f}, {y:.0f})\n")
         actions.click(x, y, tolerance=10, clicks=1, duration=np.random.uniform(0.3, 0.7))
+        pause = float(np.random.uniform(*BERSERK_POST_CLICK_DELAY_RANGE))
+        actions.log(f"Post-berserk pause: {pause:.2f}s\n")
+        time.sleep(pause)
         return True
 
     def join_tournament(self, actions, tournament_name=None, tournament_url=None):
@@ -312,26 +383,51 @@ class LichessSite(Site):
                 return None
             return full[:, :, :3]
 
+        def _find_join_with_scroll(initial_img, max_scrolls=2):
+            pos = find_join_tournament_button(image=initial_img)
+            if pos is not None:
+                return pos
+            scroll_fn = getattr(actions, "scroll", None)
+            if scroll_fn is None or initial_img is None:
+                return None
+            h, w = initial_img.shape[:2]
+            # Team Battles place a tall team leaderboard above the JOIN button,
+            # pushing it to or below the bottom edge of the viewport.
+            for _ in range(max_scrolls):
+                scroll_fn(-5, int(w * 0.50), int(h * 0.50))
+                actions.sleep(0.4)
+                scrolled_img = _capture_bgr()
+                if scrolled_img is None:
+                    break
+                pos = find_join_tournament_button(image=scrolled_img)
+                if pos is not None:
+                    return pos
+            return None
+
         # 1. If already on the tournament page, click JOIN right away.
+        #    Only scroll here when no tournament_url was given (if a URL was
+        #    supplied and JOIN isn't visible yet, navigate to the URL first,
+        #    then scroll there if a Team Battle leaderboard pushes JOIN down).
+        clean_url = str(tournament_url or "").strip()
         img = _capture_bgr()
         if img is None:
             return False
-        pos = find_join_tournament_button(image=img)
+        pos = _find_join_with_scroll(img, max_scrolls=(0 if clean_url else 2))
         if pos is not None:
             x, y = pos
             actions.log(f"Found JOIN tournament button at ({x}, {y})\n")
             actions.click(x, y, tolerance=8, clicks=1, duration=np.random.uniform(0.3, 0.7))
             return True
 
-        clean_url = str(tournament_url or "").strip()
         if clean_url and getattr(actions, "navigate_url", None) is not None:
             actions.log(f"Navigating to tournament URL via address bar: {clean_url}\n")
             actions.navigate_url(clean_url)
             actions.sleep(2.5)
-            for _ in range(4):
+            for attempt in range(4):
                 t_img = _capture_bgr()
                 if t_img is not None:
-                    pos = find_join_tournament_button(image=t_img)
+                    # Try scrolling on the 2nd+ attempt once the page has rendered.
+                    pos = _find_join_with_scroll(t_img, max_scrolls=(2 if attempt >= 1 else 0))
                     if pos is not None:
                         x, y = pos
                         actions.log(f"Found JOIN tournament button at ({x}, {y})\n")
@@ -628,18 +724,35 @@ class LichessSite(Site):
             pass
         return False
 
-    def detect_game_end(self, fens=None, arena=False):
+    def detect_game_end(self, fens=None, arena=False, position_counts=None):
         fens = fens or []
 
-        # Method 1: board outcome (checkmate/stalemate) - most reliable
+        # Method 1: board outcome (checkmate/stalemate/insufficient material)
+        # plus automatic Lichess threefold repetition from whole-game
+        # position_counts (Board(fens[-1]) alone has no move_stack).
         if len(fens) > 0:
             board = chess.Board(fens[-1])
             outcome = board.outcome()
             if outcome is not None:
                 self._reset_ocr_throttle()
+                res_name = (
+                    "draw" if outcome.winner is None
+                    else ("white_win" if outcome.winner == chess.WHITE else "black_win")
+                )
                 return GameEndSignal(
                     method="board_outcome",
+                    result=res_name,
                     detail={'termination': outcome.termination, 'fen': fens[-1]},
+                )
+            if position_counts and position_counts.get(board.epd(), 0) >= 3:
+                self._reset_ocr_throttle()
+                return GameEndSignal(
+                    method="board_outcome",
+                    result="draw",
+                    detail={
+                        'termination': chess.Termination.THREEFOLD_REPETITION,
+                        'fen': fens[-1],
+                    },
                 )
 
         # Method 2: result image comparison, using calibrated coordinates
@@ -713,6 +826,11 @@ class LichessSite(Site):
             message = self._ocr_status_panel()
             if message:
                 self._reset_ocr_throttle()
-                return GameEndSignal(method="message", detail={'message': message})
+                res_name = "draw" if message.startswith("draw_") else None
+                return GameEndSignal(
+                    method="message",
+                    result=res_name,
+                    detail={'message': message},
+                )
 
         return None

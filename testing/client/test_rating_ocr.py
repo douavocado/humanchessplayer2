@@ -27,6 +27,7 @@ value was cached for the whole game, and every move was then paced against a
 TestDeclutter and TestRatingFrameRegression below.
 """
 import os
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 import sys
@@ -103,6 +104,26 @@ class TestRatingFromWords(unittest.TestCase):
         """The post-game layout puts rating and trophy rank on one line; with
         no brackets there is nothing to choose between them."""
         self.assertIsNone(rating_from_words([("2348", 90), ("1234", 90)]))
+
+    def test_lichess_rating_with_delta_or_debris_allowed(self):
+        """The widened Lichess column can also contain the post-game rating
+        delta ("2404 +7") or OCR punctuation; one clean bare number is still
+        the rating."""
+        self.assertEqual(
+            rating_from_words([("2404", 84), ("+7", 51)],
+                              allow_extra_words=True),
+            2404,
+        )
+        self.assertEqual(
+            rating_from_words([("2404", 90), ("+", 40)],
+                              allow_extra_words=True),
+            2404,
+        )
+
+    def test_allow_extra_words_still_refuses_two_bare_numbers(self):
+        self.assertIsNone(
+            rating_from_words([("2348", 90), ("1234", 90)],
+                              allow_extra_words=True))
 
     def test_debris_out_of_range_is_ignored(self):
         """Real misreads that used to get through: '111', '400', '198'."""
@@ -258,7 +279,8 @@ class TestRatingAgreement(unittest.TestCase):
         frames = iter(sequence)
         current = {}
 
-        def fake(side, position, single_pass=False):
+        def fake(side, position, single_pass=False, deadline=None,
+                 band_fallback=True):
             if position == "start":
                 current["value"] = next(frames)
             return current["value"]
@@ -270,7 +292,8 @@ class TestRatingAgreement(unittest.TestCase):
         because our clock is running while set_game does this."""
         passes = []
 
-        def fake(side, position, single_pass=False):
+        def fake(side, position, single_pass=False, deadline=None,
+                 band_fallback=True):
             passes.append(single_pass)
             return 1803
 
@@ -297,20 +320,105 @@ class TestRatingAgreement(unittest.TestCase):
 
     def test_an_unreadable_row_returns_none(self):
         with patch.object(image_scrape_utils, "capture_rating",
-                          side_effect=self._reads([None, None, None])):
+                          side_effect=self._reads([None, None, None])), \
+             patch.object(image_scrape_utils, "_scan_rating_band",
+                          return_value=None) as mock_scan:
             self.assertIsNone(capture_rating_agreed("own"))
+        # The band scan is shared across both fixed layouts; it must not be
+        # repeated once per position/attempt.
+        self.assertLessEqual(mock_scan.call_count, 3)
 
     def test_the_playing_layout_is_still_the_fallback(self):
         """Lichess moves the player panels with the board orientation."""
         asked = []
 
-        def fake(side, position, single_pass=False):
+        def fake(side, position, single_pass=False, deadline=None,
+                 band_fallback=True):
             asked.append(position)
             return 2427 if position == "playing" else None
 
         with patch.object(image_scrape_utils, "capture_rating", side_effect=fake):
             self.assertEqual(capture_rating_agreed("own"), 2427)
         self.assertIn("playing", asked)
+
+    def test_expired_deadline_skips_further_rating_reads(self):
+        with patch.object(image_scrape_utils, "capture_rating",
+                          return_value=1803) as mock_read:
+            self.assertIsNone(capture_rating_agreed(
+                "own", deadline=time.monotonic() - 1.0))
+        mock_read.assert_not_called()
+
+    def test_capture_rating_falls_back_to_single_pass_when_frame_has_no_majority(self):
+        """Tight Lichess rows can read only from the upscaled pass; frame
+        agreement in capture_rating_agreed still provides the second vote.
+        Each binarisation must run only once (3 OCR calls, not 6)."""
+        from chessimage.image_scrape_utils import capture_rating
+        dummy = np.full((24, 40, 3), 240, dtype=np.uint8)
+        dummy[6:18, 8:32] = 30  # visible ink so the blank-crop guard passes
+        with patch.object(image_scrape_utils, "SCREEN_CAPTURE") as mock_cap, \
+             patch.object(image_scrape_utils, "_ocr_rating",
+                          side_effect=[None, None, 2612]) as mock_ocr:
+            mock_cap.capture.return_value = dummy
+            self.assertEqual(capture_rating("own", "start"), 2612)
+        self.assertEqual(mock_ocr.call_count, 3)
+
+    def test_blank_crop_skips_tesseract_entirely(self):
+        from chessimage.image_scrape_utils import _read_rating_crop
+        blank = np.full((24, 40), 240, dtype=np.uint8)
+        with patch.object(image_scrape_utils, "_ocr_rating") as mock_ocr:
+            self.assertIsNone(_read_rating_crop(blank, single_pass=False))
+        mock_ocr.assert_not_called()
+
+    def test_scan_rating_band_finds_row_between_fixed_anchors(self):
+        """Lichess start2 places the rating row between the two configured Y
+        anchors; the band scanner finds the text line and centres a crop."""
+        from chessimage.image_scrape_utils import _scan_rating_band
+        band = np.full((80, 40, 3), 240, dtype=np.uint8)
+        band[40:52, 5:35] = 30  # rating ink shifted between anchors
+
+        class _Cap:
+            def capture(self, region=None):
+                if region is None:
+                    return band
+                x, y, w, h = region
+                return band[y:y + h, x:x + w]
+
+        with patch.object(image_scrape_utils, "SCREEN_CAPTURE", _Cap()), \
+             patch.object(image_scrape_utils, "_rating_band_geometry",
+                          return_value=(0, 40, 24, 0, 80)), \
+             patch.object(image_scrape_utils, "_read_rating_crop",
+                          return_value=2412) as mock_read:
+            self.assertEqual(_scan_rating_band("own"), 2412)
+        mock_read.assert_called_once()
+
+    def test_scan_rating_band_ignores_panel_border_line(self):
+        """A 1px vertical panel border crosses every row of the wider Lichess
+        band; it must not merge all rows into one giant non-text cluster."""
+        from chessimage.image_scrape_utils import _scan_rating_band
+        band = np.full((100, 80, 3), 240, dtype=np.uint8)
+        band[:, 70] = 20  # panel border: 1 dark pixel on every row
+        band[40:52, 5:35] = 30  # rating text line
+        calls = []
+
+        class _Cap:
+            def capture(self, region=None):
+                if region is None:
+                    return band
+                x, y, w, h = region
+                return band[y:y + h, x:x + w]
+
+        def fake_read(gray, single_pass=False):
+            calls.append(gray.shape)
+            # Only the crop centred on the text row should be attempted first.
+            return 2612 if gray.shape[0] == 24 else None
+
+        with patch.object(image_scrape_utils, "SCREEN_CAPTURE", _Cap()), \
+             patch.object(image_scrape_utils, "_rating_band_geometry",
+                          return_value=(0, 80, 24, 0, 100)), \
+             patch.object(image_scrape_utils, "_read_rating_crop",
+                          side_effect=fake_read) as mock_read:
+            self.assertEqual(_scan_rating_band("opp"), 2612)
+        mock_read.assert_called_once()
 
 
 @unittest.skipUnless(HAVE_TESSERACT, "needs a real tesseract binary")

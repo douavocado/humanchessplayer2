@@ -1,6 +1,7 @@
 """Tkinter desktop Control Center for HumanChessPlayer."""
 from __future__ import annotations
 
+import json
 import os
 import queue
 import subprocess
@@ -9,7 +10,7 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from common.lichess_tournaments import LichessTournament, fetch_public_tournaments
 
@@ -303,6 +304,9 @@ class HumanChessLauncherApp(tk.Tk):
         self.var_games = tk.StringVar(value=str(c.games))
         self.var_arena = tk.BooleanVar(value=c.arena)
         self.var_berserk = tk.BooleanVar(value=c.berserk)
+        self.var_rule_berserk = tk.BooleanVar(value=c.rule_berserk)
+        self.var_rule_berserk_gap = tk.StringVar(value=c.rule_berserk_rating_gap)
+        self.var_rule_berserk_opp_factor = tk.StringVar(value=c.rule_berserk_opp_factor)
         self.var_arena_auto_join = tk.BooleanVar(value=c.arena_auto_join)
         self.var_arena_join_at = tk.StringVar(value=c.arena_join_at)
         self.var_arena_max_games = tk.StringVar(value=str(c.arena_max_games))
@@ -320,6 +324,7 @@ class HumanChessLauncherApp(tk.Tk):
         self.var_breadth_bonus = tk.StringVar(value=c.midgame_breadth_bonus)
         self.var_log_level = tk.StringVar(value=c.log_level or "PERF")
         self.var_verbose = tk.BooleanVar(value=c.verbose)
+        self.var_sounds_enabled = tk.BooleanVar(value=c.sounds_enabled)
 
         # Calibration & Debug
         self.var_calib_profile = tk.StringVar(value=c.calib_profile)
@@ -503,8 +508,16 @@ class HumanChessLauncherApp(tk.Tk):
             mode_row,
             text="Always Berserk (-b)",
             variable=self.var_berserk,
+            command=self._on_always_berserk_toggle,
         )
-        self.chk_berserk.pack(side=tk.LEFT)
+        self.chk_berserk.pack(side=tk.LEFT, padx=(0, 12))
+        self.chk_rule_berserk = ttk.Checkbutton(
+            mode_row,
+            text="Rule-based Berserk",
+            variable=self.var_rule_berserk,
+            command=self._on_rule_berserk_toggle,
+        )
+        self.chk_rule_berserk.pack(side=tk.LEFT)
 
         self.chk_auto_start = ttk.Checkbutton(
             left_card,
@@ -572,7 +585,19 @@ class HumanChessLauncherApp(tk.Tk):
             state="readonly",
             width=8,
         ).pack(side=tk.LEFT, padx=(6, 14))
-        ttk.Checkbutton(log_row, text="Verbose console (-v)", variable=self.var_verbose).pack(side=tk.LEFT)
+        ttk.Checkbutton(log_row, text="Verbose console (-v)", variable=self.var_verbose).pack(side=tk.LEFT, padx=(0, 12))
+        ttk.Checkbutton(log_row, text="Sounds", variable=self.var_sounds_enabled).pack(side=tk.LEFT)
+
+        self.lbl_live_params = tk.Label(
+            right_card,
+            text="Edits here apply live once Play (main.py) is running",
+            bg=COLORS["panel"],
+            fg=COLORS["muted"],
+            font=("TkDefaultFont", 8),
+            anchor="w",
+        )
+        self.lbl_live_params.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(6, 0))
+        self._live_push_after_id: Optional[str] = None
 
         # ---- Arena Tournament Card (shown only when Arena Mode is checked) ----
         self.arena_card = ttk.LabelFrame(body, text=" Lichess Arena Tournament (Opt-in Public Picker & Auto-Join) ", padding=10)
@@ -633,6 +658,22 @@ class HumanChessLauncherApp(tk.Tk):
         ttk.Spinbox(arena_opts, from_=0, to=200, increment=1, textvariable=self.var_arena_max_games, width=5).pack(
             side=tk.LEFT, padx=(6, 0)
         )
+
+        rule_opts = ttk.Frame(self.arena_card, style="Card.TFrame")
+        rule_opts.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(5, 0))
+        ttk.Label(rule_opts, text="Rule-based berserk: rating edge >", style="Card.TLabel").pack(side=tk.LEFT)
+        self.spn_rule_berserk_gap = ttk.Spinbox(
+            rule_opts, from_=0, to=1000, increment=10,
+            textvariable=self.var_rule_berserk_gap, width=5,
+        )
+        self.spn_rule_berserk_gap.pack(side=tk.LEFT, padx=(6, 4))
+        ttk.Label(rule_opts, text="Elo; opponent effective if berserked:", style="Card.TLabel").pack(side=tk.LEFT)
+        self.spn_rule_berserk_opp_factor = ttk.Spinbox(
+            rule_opts, from_=1, to=100, increment=1,
+            textvariable=self.var_rule_berserk_opp_factor, width=4,
+        )
+        self.spn_rule_berserk_opp_factor.pack(side=tk.LEFT, padx=(6, 4))
+        ttk.Label(rule_opts, text="% of rating", style="Card.TLabel").pack(side=tk.LEFT)
 
         # ---- Bottom Action Bar ----
         actions = ttk.Frame(body)
@@ -947,6 +988,9 @@ class HumanChessLauncherApp(tk.Tk):
             games=_safe_int(self.var_games.get(), 5),
             arena=self.var_arena.get(),
             berserk=self.var_berserk.get(),
+            rule_berserk=self.var_rule_berserk.get(),
+            rule_berserk_rating_gap=self.var_rule_berserk_gap.get().strip(),
+            rule_berserk_opp_factor=self.var_rule_berserk_opp_factor.get().strip(),
             arena_auto_join=self.var_arena_auto_join.get(),
             arena_join_at=self.var_arena_join_at.get().strip(),
             arena_max_games=_safe_int(self.var_arena_max_games.get(), 0),
@@ -962,6 +1006,7 @@ class HumanChessLauncherApp(tk.Tk):
             midgame_breadth_bonus=self.var_breadth_bonus.get().strip(),
             log_level=self.var_log_level.get().strip() or "PERF",
             verbose=self.var_verbose.get(),
+            sounds_enabled=self.var_sounds_enabled.get(),
             calib_profile=self.var_calib_profile.get().strip(),
             calib_site=self.var_calib_site.get().strip() or "lichess",
             calib_interval=self.var_calib_interval.get().strip() or "0.4",
@@ -1027,15 +1072,34 @@ class HumanChessLauncherApp(tk.Tk):
     def _sync_arena_state(self) -> None:
         if self.var_arena.get():
             self.chk_berserk.configure(state=tk.NORMAL)
+            self.chk_rule_berserk.configure(state=tk.NORMAL)
+            if hasattr(self, "spn_rule_berserk_gap"):
+                self.spn_rule_berserk_gap.configure(state=tk.NORMAL)
+                self.spn_rule_berserk_opp_factor.configure(state=tk.NORMAL)
             self.chk_auto_start.configure(state=tk.DISABLED)
             if hasattr(self, "arena_card"):
                 self.arena_card.grid()
         else:
             self.var_berserk.set(False)
+            self.var_rule_berserk.set(False)
             self.chk_berserk.configure(state=tk.DISABLED)
+            self.chk_rule_berserk.configure(state=tk.DISABLED)
+            if hasattr(self, "spn_rule_berserk_gap"):
+                self.spn_rule_berserk_gap.configure(state=tk.DISABLED)
+                self.spn_rule_berserk_opp_factor.configure(state=tk.DISABLED)
             self.chk_auto_start.configure(state=tk.NORMAL)
             if hasattr(self, "arena_card"):
                 self.arena_card.grid_remove()
+        self._update_command_preview()
+
+    def _on_always_berserk_toggle(self) -> None:
+        if self.var_berserk.get():
+            self.var_rule_berserk.set(False)
+        self._update_command_preview()
+
+    def _on_rule_berserk_toggle(self) -> None:
+        if self.var_rule_berserk.get():
+            self.var_berserk.set(False)
         self._update_command_preview()
 
     def _fetch_public_arenas(self) -> None:
@@ -1137,6 +1201,9 @@ class HumanChessLauncherApp(tk.Tk):
             self.var_games,
             self.var_arena,
             self.var_berserk,
+            self.var_rule_berserk,
+            self.var_rule_berserk_gap,
+            self.var_rule_berserk_opp_factor,
             self.var_arena_auto_join,
             self.var_arena_join_at,
             self.var_arena_max_games,
@@ -1152,6 +1219,7 @@ class HumanChessLauncherApp(tk.Tk):
             self.var_breadth_bonus,
             self.var_log_level,
             self.var_verbose,
+            self.var_sounds_enabled,
             self.var_calib_profile,
             self.var_calib_site,
             self.var_calib_interval,
@@ -1167,6 +1235,92 @@ class HumanChessLauncherApp(tk.Tk):
         ]
         for v in tracked:
             v.trace_add("write", lambda *_args: self._update_command_preview())
+
+        # Live parameter sync while Play (main.py) is running: immediate for
+        # toggles/dropdowns, lightly debounced for numeric entry fields.
+        for v in (
+            self.var_target_rating,
+            self.var_reeval_order,
+            self.var_opening_fast_path,
+            self.var_log_level,
+            self.var_verbose,
+            self.var_sounds_enabled,
+        ):
+            v.trace_add("write", lambda *_args: self._schedule_live_param_push(delay_ms=0))
+        for v in (
+            self.var_difficulty,
+            self.var_quickness,
+            self.var_mouse_quickness,
+            self.var_breadth_bonus,
+        ):
+            v.trace_add("write", lambda *_args: self._schedule_live_param_push(delay_ms=250))
+
+    def _schedule_live_param_push(self, delay_ms: int = 250) -> None:
+        if not (self.proc.is_running and self.proc.task_name == "Play (main.py)"):
+            return
+        if self._live_push_after_id is not None:
+            try:
+                self.after_cancel(self._live_push_after_id)
+            except Exception:
+                pass
+            self._live_push_after_id = None
+        if delay_ms <= 0:
+            self._push_live_params()
+        else:
+            self._live_push_after_id = self.after(delay_ms, self._push_live_params)
+
+    def _build_live_params_payload(self) -> Dict[str, Any]:
+        def _opt_int(raw: str, name: str, positive: bool = False) -> Optional[int]:
+            s = raw.strip()
+            if not s:
+                return None
+            val = int(s)
+            if positive and val <= 0:
+                raise ValueError(f"{name} must be > 0")
+            return val
+
+        def _opt_float(raw: str, name: str, positive: bool = False) -> Optional[float]:
+            s = raw.strip()
+            if not s:
+                return None
+            val = float(s)
+            if positive and val <= 0:
+                raise ValueError(f"{name} must be > 0")
+            return val
+
+        rating_raw = self.var_target_rating.get().strip()
+        target_rating = None if (not rating_raw or rating_raw == "Default") else int(rating_raw)
+        return {
+            "difficulty": _opt_int(self.var_difficulty.get(), "Difficulty", positive=True),
+            "quickness": _opt_float(self.var_quickness.get(), "Quickness", positive=True),
+            "mouse_quickness": _opt_float(self.var_mouse_quickness.get(), "Mouse quickness", positive=True),
+            "target_rating": target_rating,
+            "reeval_order": self.var_reeval_order.get().strip() or None,
+            "midgame_breadth_bonus": _opt_int(self.var_breadth_bonus.get(), "Breadth bonus"),
+            "opening_book_fast_path": bool(self.var_opening_fast_path.get()),
+            "log_level": self.var_log_level.get().strip() or None,
+            "verbose": bool(self.var_verbose.get()),
+            "sounds_enabled": bool(self.var_sounds_enabled.get()),
+        }
+
+    def _push_live_params(self) -> None:
+        self._live_push_after_id = None
+        if not (self.proc.is_running and self.proc.task_name == "Play (main.py)"):
+            return
+        try:
+            payload = self._build_live_params_payload()
+        except ValueError as exc:
+            self.lbl_live_params.configure(
+                text=f"⚠ Live sync paused ({exc})",
+                fg=COLORS["amber"],
+            )
+            return
+        line = json.dumps({"type": "update_params", "params": payload})
+        if self.proc.send_line(line):
+            self.lbl_live_params.configure(
+                text="● Live sync active — changes sent to running engine",
+                fg=COLORS["green"],
+            )
 
     def _get_chrome_profile_dirs(self) -> List[str]:
         pdir = self.var_xephyr_profile_dir.get().strip()
@@ -1214,7 +1368,14 @@ class HumanChessLauncherApp(tk.Tk):
             on_done=lambda: self.after(200, self._refresh_xephyr_badge),
         )
 
-    def _launch_managed_task(self, task_name: str, cmd: List[str], env: Dict[str, str], warn_xephyr: bool = False) -> None:
+    def _launch_managed_task(
+        self,
+        task_name: str,
+        cmd: List[str],
+        env: Dict[str, str],
+        warn_xephyr: bool = False,
+        stdin_pipe: bool = False,
+    ) -> None:
         if self.proc.is_running:
             messagebox.showwarning("Task Already Running", f"Stop '{self.proc.task_name}' before starting '{task_name}'.")
             return
@@ -1232,7 +1393,7 @@ class HumanChessLauncherApp(tk.Tk):
         self._collect_config().save()
         self._append_log("system", f"\n=== Starting {task_name} ===\n$ {format_command(cmd, env)}\n")
         try:
-            self.proc.start(cmd=cmd, task_name=task_name, env_overrides=env)
+            self.proc.start(cmd=cmd, task_name=task_name, env_overrides=env, stdin_pipe=stdin_pipe)
         except Exception as exc:
             self._append_log("error", f"[GUI] Could not start {task_name}: {exc}\n")
             messagebox.showerror("Launch Failed", str(exc))
@@ -1246,7 +1407,9 @@ class HumanChessLauncherApp(tk.Tk):
         except ValueError as exc:
             messagebox.showerror("Invalid Configuration", str(exc))
             return
-        self._launch_managed_task("Play (main.py)", cmd, env, warn_xephyr=True)
+        env = dict(env)
+        env["HCP_LIVE_CONTROL"] = "1"
+        self._launch_managed_task("Play (main.py)", cmd, env, warn_xephyr=True, stdin_pipe=True)
 
     def _start_live_calibrator(self) -> None:
         try:
@@ -1307,8 +1470,22 @@ class HumanChessLauncherApp(tk.Tk):
 
         if running:
             self.lbl_task_status.configure(text=f"● Running: {task_name}", fg=COLORS["green"])
+            if task_name == "Play (main.py)":
+                self.lbl_live_params.configure(
+                    text="● Live sync active — edits here apply immediately",
+                    fg=COLORS["green"],
+                )
+            else:
+                self.lbl_live_params.configure(
+                    text="Edits here apply live once Play (main.py) is running",
+                    fg=COLORS["muted"],
+                )
         else:
             self.lbl_task_status.configure(text="○ Idle", fg=COLORS["muted"])
+            self.lbl_live_params.configure(
+                text="Edits here apply live once Play (main.py) is running",
+                fg=COLORS["muted"],
+            )
 
     # ------------------------------------------------------------------
     # Polling, Console & File Dialogs

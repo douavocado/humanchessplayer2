@@ -251,5 +251,51 @@ class OcrThrottleTest(unittest.TestCase):
         self.assertEqual(calls[0], 1)
 
 
+class TestThreefoldRepetitionAndBerserkPause(unittest.TestCase):
+    def test_detect_game_end_catches_threefold_repetition_from_position_counts(self):
+        from unittest.mock import patch
+        site = LichessSite()
+        fen = _fen_after("Nf3", "Nf6", "Ng1", "Ng8")
+        epd = chess.Board(fen).epd()
+
+        # Count 2 is NOT yet a threefold repetition.
+        with patch.object(lichess_mod, "capture_result", return_value=None), \
+             patch.object(lichess_mod, "capture_bottom_clock", return_value=None), \
+             patch.object(lichess_mod, "read_clock", return_value=120), \
+             patch.object(site, "find_game_over_message", return_value=None), \
+             patch.object(site, "clock_readable_at_end_positions", return_value=False), \
+             patch.object(site, "_ocr_status_panel", return_value=None):
+            self.assertIsNone(site.detect_game_end(fens=[fen], position_counts={epd: 2}))
+
+        # Count 3 triggers immediate board_outcome draw.
+        sig = site.detect_game_end(fens=[fen], position_counts={epd: 3})
+        self.assertIsNotNone(sig)
+        self.assertEqual(sig.method, "board_outcome")
+        self.assertEqual(sig.result, "draw")
+        self.assertEqual(sig.detail.get("termination"), chess.Termination.THREEFOLD_REPETITION)
+
+    def test_parse_game_over_panel_text_matches_draw_banners(self):
+        self.assertEqual(_parse_game_over_panel_text("½-½\nDraw • Threefold repetition"), "draw_repetition")
+        self.assertEqual(_parse_game_over_panel_text("1/2-1/2"), "draw_result")
+        self.assertEqual(_parse_game_over_panel_text("Draw by agreement"), "draw_agreed")
+        self.assertEqual(_parse_game_over_panel_text("Insufficient material"), "draw_insufficient")
+        self.assertEqual(_parse_game_over_panel_text("Stalemate"), "draw_stalemate")
+        self.assertEqual(_parse_game_over_panel_text("Fifty-move rule"), "draw_50_move")
+
+    def test_berserk_pauses_naturally_after_clicking(self):
+        from unittest.mock import MagicMock, patch
+        site = LichessSite()
+        actions = MagicMock()
+        lo, hi = lichess_mod.BERSERK_POST_CLICK_DELAY_RANGE
+        with patch.object(lichess_mod.SCREEN_CAPTURE, "capture", return_value=None), \
+             patch.object(lichess_mod.time, "sleep") as mock_sleep:
+            self.assertTrue(site.berserk(actions))
+        actions.click.assert_called_once()
+        mock_sleep.assert_called_once()
+        slept = mock_sleep.call_args[0][0]
+        self.assertGreaterEqual(slept, lo)
+        self.assertLessEqual(slept, hi)
+
+
 if __name__ == "__main__":
     unittest.main()

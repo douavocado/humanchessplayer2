@@ -89,6 +89,8 @@ def update_info(engine, info_dic, auto_update_analytics=True):
     # previous position's -- or the previous game's -- counts.
     if "position_counts" not in info_dic:
         engine.input_info["position_counts"] = None
+    if "base_initial_time" not in info_dic:
+        engine.input_info["base_initial_time"] = None
 
     # if more than one historic fen and moves are given, then use this movestack to
     # also account for repetition
