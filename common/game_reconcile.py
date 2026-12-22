@@ -1136,7 +1136,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="session directory (default: logs/latest)")
     ap.add_argument("--history", default=str(DEFAULT_HISTORY_FILE))
     ap.add_argument("--account", default=None,
-                    help="chess.com username for the archive lookup (default: $HCP_ACCOUNT)")
+                    help="Chess.com username for the archive lookup; Lichess games "
+                         "don't need it (default: $HCP_ACCOUNT)")
     ap.add_argument("--json", dest="json_out", default=None, help="write the full report JSON here")
     args = ap.parse_args(argv)
 

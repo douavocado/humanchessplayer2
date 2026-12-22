@@ -101,11 +101,16 @@ class ReconcileTab(QWidget):
         self.cmb_session.currentTextChanged.connect(self._on_session_changed)
         bar.addWidget(self.cmb_session)
 
-        lbl_acct = QLabel("Chess.com account")
+        lbl_acct = QLabel("Chess.com username")
         lbl_acct.setObjectName("FieldLabel")
+        lbl_acct.setToolTip(
+            "Only needed for Chess.com games: their PGNs are looked up in the "
+            "public monthly archive by this username. Lichess games use the "
+            "game IDs in the logged URLs and need no username."
+        )
         bar.addWidget(lbl_acct)
         self.edt_account = QLineEdit()
-        self.edt_account.setPlaceholderText("username for archive lookup")
+        self.edt_account.setPlaceholderText("for Chess.com archive lookup")
         self.edt_account.setFixedWidth(180)
         bar.addWidget(self.edt_account)
 
