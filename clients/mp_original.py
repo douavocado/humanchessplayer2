@@ -289,6 +289,19 @@ PREMOVE_RENDER_PLACEMENT = None
 # changing.
 PREMOVE_FRAME_LOGGED = False
 
+# A board crop whose bright-pixel share is below this is not a chessboard at
+# all - the browser is on a blank/loading page or another page/tab entirely.
+# Real chess.com/Lichess boards read 0.40-0.51 bright (half the squares are
+# light); a dark page reads 0.0. While the frame is not a board the scan loop
+# must not act on the stale position (nor save debug screenshots every scan),
+# so it skips the scan, backs off, and resumes as soon as the board is back.
+BOARD_BLANK_BRIGHT_FRACTION = 0.10
+BLANK_BOARD_BACKOFF = 0.25
+# Whether the last captured board frame was blank (not a chessboard). Set by
+# update_dynamic_info_from_fullimage; while set, await_move keeps waiting
+# instead of offering the stale position to the engine.
+BOARD_NOT_VISIBLE = False
+
 # Below this much time on our own clock, skip the confirmation re-capture
 # for unlinkable scans and act on the first reading - a human under time
 # pressure is also prone to misreading the board.
@@ -554,12 +567,13 @@ def await_new_game(timeout=60, expected_time=None, stop_check=None, stop_check_i
 
 def set_game(starting_time):
     ''' Once client has found game, sets up game parameters. '''
-    global HOVER_SQUARE, GAME_INFO, LAST_KNOWN_SELF_RATING, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL
+    global HOVER_SQUARE, GAME_INFO, LAST_KNOWN_SELF_RATING, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL, BOARD_NOT_VISIBLE
     # POSITION_HISTORY is mutated in place (cleared, not rebound), so no global needed for it
 
     # resetting hover square
     HOVER_SQUARE = None
     AWAITING_FRESH_SCAN = False
+    BOARD_NOT_VISIBLE = False
     PREMOVE_RENDER_PLACEMENT = None
     LAST_GAME_END_SIGNAL = None
     GAME_INFO["caps_lock_used"] = False
@@ -761,7 +775,7 @@ def update_dynamic_info_from_screenshot(move_obj: chess.Move):
     """ The second way we can update the dynamic information, from screenshots
         and change detection. 
     """
-    global DYNAMIC_INFO, LOG, GAME_INFO, AWAITING_FRESH_SCAN
+    global DYNAMIC_INFO, LOG, GAME_INFO, AWAITING_FRESH_SCAN, BOARD_NOT_VISIBLE
     # update fen list
     last_board = chess.Board(DYNAMIC_INFO["fens"][-1])
     last_board.push(move_obj)
@@ -814,6 +828,7 @@ def update_dynamic_info_from_screenshot(move_obj: chess.Move):
     LOG += "{} \n".format(DYNAMIC_INFO)
     # A move was adopted - the move loop may act on the position again.
     AWAITING_FRESH_SCAN = False
+    BOARD_NOT_VISIBLE = False
     
 def _under_time_pressure():
     """ Whether our own clock is low enough that we accept first readings
@@ -1038,15 +1053,38 @@ def _link_candidates_for_unreadable_turn(fen_before, scraped_fen):
     return candidates
 
 
+def _board_is_blank(board_img):
+    """True if the board crop is not a chessboard at all (uniformly dark).
+
+    A blank/loading page or another page/tab has no light squares, so the
+    bright-pixel share collapses to ~0 (real boards measure 0.40-0.51).
+    """
+    if board_img is None or board_img.size == 0:
+        return True
+    bright = (board_img.max(axis=2) > 150).mean()
+    return bright < BOARD_BLANK_BRIGHT_FRACTION
+
+
 def update_dynamic_info_from_fullimage():
     """ Scrape image information from screenshot and update info dic. """
-    global LOG, DYNAMIC_INFO, GAME_INFO, MOVE_TIMING, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, PREMOVE_FRAME_LOGGED
+    global LOG, DYNAMIC_INFO, GAME_INFO, MOVE_TIMING, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, PREMOVE_FRAME_LOGGED, BOARD_NOT_VISIBLE
     
     scan_start = time.time()
     
     # Use single-capture optimization: one screenshot, crop all regions
     board_img, top_clock_img, bot_clock_img = capture_all_regions()
     capture_time = time.time()
+
+    # The browser is not showing a board (blank/loading page, tab switched to
+    # another page). Skip the scan and wait: acting on the stale position, or
+    # saving an error screenshot every scan of a black page, are both wrong.
+    if _board_is_blank(board_img):
+        if not BOARD_NOT_VISIBLE:
+            LOG += "Board frame is blank/dark - the game page is not on screen; waiting. \n"
+            BOARD_NOT_VISIBLE = True
+        time.sleep(BLANK_BOARD_BACKOFF)
+        return
+    BOARD_NOT_VISIBLE = False
 
     bottom = "w" if GAME_INFO["playing_side"] == chess.WHITE else "b"
 
@@ -1429,6 +1467,11 @@ def await_move(arena=False):
             continue
         # Next try full body scan
         update_dynamic_info_from_fullimage()
+        if BOARD_NOT_VISIBLE:
+            # No board on screen (blank page / tab switched away): the fen is
+            # stale, so don't offer it to the engine - keep waiting for the
+            # board to come back.
+            continue
         
         # See if it is our turn. While AWAITING_FRESH_SCAN is set we have
         # already clicked a move off this position and no scan has been

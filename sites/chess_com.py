@@ -51,6 +51,14 @@ MODAL_DARK_MAX_CHANNEL = 70
 # a 6x gap, so it is not finely tuned and should not need to be.
 MODAL_DARK_FRACTION = 0.20
 
+# A dark centre band is only a result modal if the board OUTSIDE the band is
+# still on screen: any black frame (blank/loading page, another tab or window,
+# a browser that navigated away mid-game) is dark *everywhere*, and the band
+# test alone calls that a game over. Measured: real end-state frames 0.01-0.28
+# dark outside the band (board squares made up of light and dark colours), a
+# blank black page 1.0. This threshold sits in the middle of that gap.
+MODAL_OUTSIDE_MAX_DARK_FRACTION = 0.60
+
 # Confidence needed to name which ending the modal shows.
 TITLE_MATCH_THRESHOLD = 0.75
 
@@ -263,6 +271,50 @@ class ChessComSite(Site):
     @staticmethod
     def _dark_fraction(band):
         return float((band.max(axis=2) < MODAL_DARK_MAX_CHANNEL).mean())
+
+    def _modal_band_scores(self):
+        """(band, band_dark_fraction, outside_dark_fraction) for the centre
+        crop, or None when the board cannot be captured.
+
+        ``outside_dark_fraction`` is the dark fraction of the rest of the board
+        crop after removing the band: a real result modal sits on a still
+        visible chessboard, while a dark/broken page is dark everywhere.
+        """
+        board = capture_board()
+        if board is None or board.size == 0:
+            return None
+        h, w = board.shape[:2]
+        half_w = int(w * MODAL_HALF_WIDTH_RATIO)
+        half_h = int(h * MODAL_HALF_HEIGHT_RATIO)
+        cx, cy = w // 2, h // 2
+        y0, y1 = cy - half_h, cy + half_h
+        x0, x1 = cx - half_w, cx + half_w
+        dark = board.max(axis=2) < MODAL_DARK_MAX_CHANNEL
+        band = board[y0:y1, x0:x1]
+        band_dark = float(dark[y0:y1, x0:x1].mean())
+        outside = np.ones((h, w), dtype=bool)
+        outside[y0:y1, x0:x1] = False
+        outside_dark = float(dark[outside].mean())
+        return band, band_dark, outside_dark
+
+    def _result_modal_band(self):
+        """The centre band when a result modal is genuinely on screen, else None.
+
+        Requires both a modal-dark centre band and a still-visible board around
+        it. The band test alone also fires on a completely dark frame (blank
+        page, loading screen, tab switched to another page), which used to end
+        the game in the bot's view while the real game carried on (2026-12-22
+        Game 1: an extension onboarding tab replaced the game page mid-game).
+        """
+        scores = self._modal_band_scores()
+        if scores is None:
+            return None
+        band, band_dark, outside_dark = scores
+        if band_dark < MODAL_DARK_FRACTION:
+            return None
+        if outside_dark >= MODAL_OUTSIDE_MAX_DARK_FRACTION:
+            return None
+        return band
 
     def _identify_ending(self, band):
         """Best-matching modal title within the band, or None."""
@@ -829,8 +881,7 @@ class ChessComSite(Site):
         """Locate the green 'Next Arena Game' button (in the result modal or right panel)."""
         if prefer_modal:
             try:
-                band = self._centre_band()
-                if band is not None and band.size > 0 and self._dark_fraction(band) >= MODAL_DARK_FRACTION:
+                if self._result_modal_band() is not None:
                     modal_btn = self._find_green_button_matching(
                         int(START_X), int(START_Y), int(8 * STEP), int(8 * STEP),
                         _NEXT_ARENA_RE,
@@ -1151,8 +1202,7 @@ class ChessComSite(Site):
 
     def game_over_screen_visible(self):
         try:
-            band = self._centre_band()
-            if band is not None and band.size > 0 and self._dark_fraction(band) >= MODAL_DARK_FRACTION:
+            if self._result_modal_band() is not None:
                 return True
         except Exception:
             pass
@@ -1193,17 +1243,24 @@ class ChessComSite(Site):
         # The result modal covering the board centre. Presence answers whether
         # the game ended; the title only names which ending it was, so an
         # unrecognised or missing title still ends the game rather than
-        # leaving the bot playing on into a dead board.
+        # leaving the bot playing on into a dead board. A modal must still be
+        # a modal *on the board* - a dark frame with no board around it is not
+        # a game over (see _result_modal_band).
         try:
-            band = self._centre_band()
-            if band is not None and band.size > 0:
-                dark = self._dark_fraction(band)
-                if dark >= MODAL_DARK_FRACTION:
+            scores = self._modal_band_scores()
+            if scores is not None:
+                band, dark, outside_dark = scores
+                if (dark >= MODAL_DARK_FRACTION
+                        and outside_dark < MODAL_OUTSIDE_MAX_DARK_FRACTION):
                     name, score = self._identify_ending(band)
                     return GameEndSignal(
                         method="modal",
                         result=name,
-                        detail={'dark_fraction': round(dark, 3), 'title_score': round(score, 3)},
+                        detail={
+                            'dark_fraction': round(dark, 3),
+                            'outside_dark_fraction': round(outside_dark, 3),
+                            'title_score': round(score, 3),
+                        },
                     )
         except Exception:
             pass
