@@ -15,9 +15,10 @@ behavioural gap in the old abandoned tree, which had none of the
 sharpness/intuition-gate/per-game-character pacing added since. Verbatim
 move (self -> engine), no interface redesign.
 """
+import chess
 import numpy as np
 
-from common.board_information import phase_of_game, king_danger
+from common.board_information import phase_of_game, king_danger, min_maj_pieces
 from common.tc_profiles import apply_envelope, resolve_tc
 from common.search_constants import (
     BREADTH_TIME_BONUS_TIERS, EFF_MOB_TACTICAL_CUTOFF, EFF_MOB_FORCED_CUTOFF,
@@ -31,6 +32,8 @@ from common.constants import (
     MISTAKE_HESITATION_WC_LOSS, MISTAKE_HESITATION_PROB,
     MISTAKE_HESITATION_RANGE, MISTAKE_HESITATION_MIN_TIME,
     MISTAKE_SNAP_WC_LOSS, MISTAKE_SNAP_PROB, MISTAKE_SNAP_RANGE,
+    OPENING_PACE_MIDGAME_FRACTION, OPENING_PACE_RAMP_START_PLY,
+    OPENING_PACE_RAMP_END_PLY,
     OPP_BLUNDER_STARTLE_MULTIPLIER, OPP_BLUNDER_STARTLE_MULTIPLIER_LOW_TIME,
     OPP_BLUNDER_STARTLE_LOW_TIME_THRESHOLD,
     CLOCK_BUDGET_TOTAL_MOVES, CLOCK_BUDGET_MIN_MOVES_LEFT,
@@ -236,6 +239,21 @@ def set_target_time(engine, total_time):
     return max(target_time,0.1)
 
 
+def _opening_midgame_ramp_weight(board: chess.Board) -> float:
+    """Smooth [0, 1] opening->midgame pacing weight combining ply and board development."""
+    ply = board.ply()
+    mm = min_maj_pieces(board)
+    if ply >= OPENING_PACE_RAMP_END_PLY or mm < 10:
+        return 1.0
+    span = max(OPENING_PACE_RAMP_END_PLY - OPENING_PACE_RAMP_START_PLY, 1)
+    w_ply = min(1.0, max(0.0, (ply - OPENING_PACE_RAMP_START_PLY) / span))
+    white_br = sum(1 for sq in chess.SquareSet(chess.BB_RANK_1) if board.color_at(sq) == chess.WHITE)
+    black_br = sum(1 for sq in chess.SquareSet(chess.BB_RANK_8) if board.color_at(sq) == chess.BLACK)
+    dev_score = (8 - white_br) + (8 - black_br) + 2 * max(0, 14 - mm)
+    w_board = min(1.0, max(0.0, (dev_score - 2.0) / 8.0))
+    return min(1.0, max(0.0, 0.65 * w_ply + 0.35 * w_board))
+
+
 def get_time_taken(engine, obvious=False, human_filters=True):
     """ Calculates the amount of time in total we should spend on a move.
         obvious is whether we made a quick obvious move.
@@ -274,9 +292,17 @@ def get_time_taken(engine, obvious=False, human_filters=True):
         # An unfitted control resolves to LEGACY, i.e. exactly this file's
         # previous arithmetic.
         _tc = resolve_tc(self_initial_time)
-        base_time = apply_envelope(_tc, base_time, game_phase, self_initial_time)
-        engine.log += "Phase envelope: {} profile ({}) \n".format(
-            game_phase, _tc.label)
+        if game_phase == "endgame" or _tc.fitted_at is not None:
+            base_time = apply_envelope(_tc, base_time, game_phase, self_initial_time)
+            engine.log += "Phase envelope: {} profile ({}) \n".format(
+                game_phase, _tc.label)
+        else:
+            mid_base = apply_envelope(_tc, base_time, "midgame", self_initial_time)
+            w_mid = _opening_midgame_ramp_weight(engine.current_board)
+            open_base = mid_base * OPENING_PACE_MIDGAME_FRACTION
+            base_time = open_base + w_mid * (mid_base - open_base)
+            engine.log += "Phase envelope: {} smooth ramp w_mid={:.2f} ({}) \n".format(
+                game_phase, w_mid, _tc.label)
 
         engine.log += "Base time after game phase analysis: {} \n".format(base_time)
 

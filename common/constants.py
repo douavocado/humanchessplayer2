@@ -310,6 +310,15 @@ MISTAKE_HESITATION_MIN_TIME = 10
 MISTAKE_SNAP_WC_LOSS = 0.02
 MISTAKE_SNAP_PROB = 0.7
 MISTAKE_SNAP_RANGE = (0.65, 0.9)
+# Smooth opening-to-middlegame pacing ramp (decision_logic.get_time_taken):
+# replaces the binary 4.7x-14.8x step cliff when phase_of_game() flips from
+# "opening" to "midgame" around ply 15-17. Early opening base time starts at
+# OPENING_PACE_MIDGAME_FRACTION * midgame_base (~0.59s at 60+0, ~2.0s at 180+0,
+# holding opening/midgame pace ratio invariant across time controls) and ramps
+# smoothly to 1.0 * midgame_base by OPENING_PACE_RAMP_END_PLY.
+OPENING_PACE_MIDGAME_FRACTION = 0.22
+OPENING_PACE_RAMP_START_PLY = 4
+OPENING_PACE_RAMP_END_PLY = 26
 # Opponent-blunder "act startled" reaction (mood_manager.check_opp_blunder,
 # decision_logic.py's opponent_just_blundered doubling of base_time). The
 # absolute eval swing is only a cheap pre-filter to skip the enpris scan on
