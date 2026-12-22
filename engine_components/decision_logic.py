@@ -433,7 +433,14 @@ def get_time_taken(engine, obvious=False, human_filters=True):
     # we also use reflective moving, which is to play faster when opponent has been playing
     # fast over the last few moves (as we feel the pressure to keep up with the pace)
     # we do not move slower if opponents has beserked, because our mood function should take care of that
-    if len(engine.input_info["opp_clock_times"]) >= 4:
+    if engine.opponent_just_blundered:
+        # The startle pause is a reaction to the blunder itself and takes
+        # precedence over matching the opponent's tempo. Letting the blend
+        # run here crushed a startle in the 2026-12-21 game (2.09s -> 0.44s)
+        # because the opponent's integer-second clock had not ticked between
+        # scanned moves, reading as a zero-second tempo.
+        engine.log += "Opponent has just blundered; skipping reflective pace blend. \n"
+    elif len(engine.input_info["opp_clock_times"]) >= 4:
         target_ratio = min(engine.input_info["self_clock_times"][-1] / (engine.input_info["opp_clock_times"][-1] + 1e-6), 1)
         recent_time = (engine.input_info["opp_clock_times"][-4] - engine.input_info["opp_clock_times"][-1])/3 # opponents average move time in last 3 moves
         non_recent_time = (engine.input_info["opp_clock_times"][0] - engine.input_info["opp_clock_times"][-1])/(len(engine.input_info["opp_clock_times"])-1)

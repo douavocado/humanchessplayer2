@@ -41,7 +41,8 @@ def _board_at(fullmove_number):
 
 
 def _engine(own_time, opp_times=None, fullmove_number=1, initial_time=180,
-            mood="confident", pace_sf=None, base_initial_time=None):
+            mood="confident", pace_sf=None, base_initial_time=None,
+            opponent_just_blundered=False):
     return types.SimpleNamespace(
         log="",
         quickness=1.8,
@@ -62,7 +63,7 @@ def _engine(own_time, opp_times=None, fullmove_number=1, initial_time=180,
         ambiguity_messy_snap_delta=0.2,
         game_snap_gate=0.65,
         game_pace_sf=pace_sf,
-        opponent_just_blundered=False,
+        opponent_just_blundered=opponent_just_blundered,
         just_blundered=False,
         mood=mood,
     )
@@ -226,3 +227,41 @@ class TestReflectivePacingGate(unittest.TestCase):
                                 fullmove_number=25, mood="cautious")[0]
                   for seed in range(200)]
         self.assertLess(np.mean(fast), np.mean(steady))
+
+
+class TestStartleNotOverriddenByReflectivePacing(unittest.TestCase):
+    """A just-blundered opponent must keep the startle pause.
+
+    Regression from the 2026-12-21 game: opponent moved fast, their integer
+    second clock read [.., 71, 71, 70, 71] so recent_time was 0, and the
+    reflective blend cut the startled 2.09s down to 0.44s before Bxb7.
+    """
+
+    FAST = (71, 71, 70, 71)
+
+    def _decided(self, seed, opp_times, blundered):
+        np.random.seed(seed)
+        engine = _engine(own_time=60, opp_times=opp_times,
+                         fullmove_number=10, mood="cocky",
+                         opponent_just_blundered=blundered)
+        return get_time_taken(engine), engine.log
+
+    def test_reflective_blend_is_skipped_when_opponent_just_blundered(self):
+        # With the blunder flag set, having four opponent clock readings must
+        # not change the decided time: the blend is the only branch gated on
+        # the count, and the blend is the last random draw in this path.
+        for seed in range(50):
+            three_times, _ = self._decided(seed, self.FAST[1:], blundered=True)
+            full_times, log = self._decided(seed, self.FAST, blundered=True)
+            self.assertAlmostEqual(full_times, three_times)
+            self.assertIn("skipping reflective pace blend", log)
+
+    def test_fast_opponent_still_speeds_up_a_normal_move(self):
+        # Counterfactual that the blend would otherwise fire on these clocks.
+        slowed = 0
+        for seed in range(50):
+            normal, _ = self._decided(seed, self.FAST, blundered=False)
+            no_blend, _ = self._decided(seed, self.FAST[1:], blundered=False)
+            if normal < no_blend - 1e-9:
+                slowed += 1
+        self.assertGreater(slowed, 0)
