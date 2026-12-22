@@ -23,6 +23,7 @@ import chess
 
 from common.constants import (
     REPETITION_DRAW_EVAL, REPETITION_TWOFOLD_PENALTY, REPETITION_WINNING_EVAL,
+    REPETITION_CLOCK_PINNED_PENALTY,
 )
 from engine_components.human_move_logic import price_repetitions
 
@@ -34,12 +35,28 @@ REPEATED_EPD = chess.Board(
     "5r1k/p4pbp/1q3np1/1n6/3P4/Q3P1P1/P4PBP/5RK1 w - - 14 27").epd()
 
 
-def _engine(position_counts):
-    return types.SimpleNamespace(
-        input_info={"position_counts": position_counts},
-        log="",
-    )
+def _engine(position_counts, own_time=None, opp_time=None):
+    info = {"position_counts": position_counts}
+    if own_time is not None:
+        info["self_clock_times"] = [own_time]
+    if opp_time is not None:
+        info["opp_clock_times"] = [opp_time]
+    return types.SimpleNamespace(input_info=info, log="")
 
+
+# Final position of the 2026-12-22 arena draw: after 46...Ke7 white's Qg5+
+# made this the third occurrence. Black to move at -60cp, own clock 2.1s
+# against the opponent's 16.9s.
+CLOCK_PINNED_FEN = "8/5k2/4b3/p7/2p2Qp1/2P3P1/5P1K/r7 b - - 7 46"
+# After 46...Ke7, white to move: the position already seen twice.
+AFTER_KE7_EPD = chess.Board(
+    "8/4k3/4b3/p7/2p2Qp1/2P3P1/5P1K/r7 w - - 8 47").epd()
+# After 46...Kg7, white to move: the fresh alternative to Ke7.
+AFTER_KG7_EPD = chess.Board(
+    "8/6k1/4b3/p7/2p2Qp1/2P3P1/5P1K/r7 w - - 8 47").epd()
+# White's Qg5+ after ...Ke7, the third occurrence of the loop position.
+QF4_LOOP_EPD = chess.Board(
+    "8/4k3/4b3/p5Q1/2p3p1/2P3P1/5P1K/r7 b - - 8 47").epd()
 
 class TestPriceRepetitions(unittest.TestCase):
 
@@ -130,6 +147,62 @@ class TestPriceRepetitions(unittest.TestCase):
         engine = _engine({REPEATED_EPD: 2})
         priced = price_repetitions(engine, board, {"d6c4": [515, 4], "f6g4": [400, 2]})
         self.assertEqual(priced, {"d6c4": [515, 4], "f6g4": [400, 2]})
+
+    def test_clock_pinned_repeat_is_penalised_in_near_equal_position(self):
+        """ 2026-12-22: Black (to move) was -60cp with 2.1s against 16.9s.
+            46...Ke7 is the second occurrence (seen == 1) and used to be left
+            alone because the twofold penalty needs a winning eval; while
+            pinned it should now lose to the fresh Kg7. """
+        board = chess.Board(CLOCK_PINNED_FEN)
+        counts = {AFTER_KE7_EPD: 1}
+        engine = _engine(counts, own_time=2.1, opp_time=16.9)
+        priced = price_repetitions(
+            engine, board, {"f7e7": [-60, 1], "f7g7": [-100, 0]})
+        self.assertEqual(priced["f7e7"][0], -60 - REPETITION_CLOCK_PINNED_PENALTY)
+        self.assertEqual(priced["f7g7"][0], -100)
+        self.assertGreater(priced["f7g7"][0], priced["f7e7"][0])
+
+    def test_clock_pinned_allowing_opponent_threefold_is_penalised(self):
+        """ From a losing eval, handing the opponent the third occurrence is
+            a loss of the flag race, not neutral. """
+        board = chess.Board(CLOCK_PINNED_FEN)
+        # ...Ke7 leaves White's Qg5+ on a position already seen twice.
+        counts = {AFTER_KE7_EPD: 1, QF4_LOOP_EPD: 2}
+        engine = _engine(counts, own_time=2.1, opp_time=16.9)
+        priced = price_repetitions(
+            engine, board, {"f7e7": [-60, 1], "f7g7": [-100, 0]})
+        self.assertEqual(priced["f7e7"][0], -60 - REPETITION_CLOCK_PINNED_PENALTY)
+        self.assertGreater(priced["f7g7"][0], priced["f7e7"][0])
+
+    def test_clock_advantage_leaves_repeat_alone(self):
+        """ The same twofold with plenty of time is the old behaviour. """
+        board = chess.Board(CLOCK_PINNED_FEN)
+        engine = _engine({AFTER_KE7_EPD: 1}, own_time=20.0, opp_time=5.0)
+        priced = price_repetitions(engine, board, {"f7e7": [-60, 1]})
+        self.assertEqual(priced["f7e7"][0], -60)
+
+    def test_clock_pinned_clearly_lost_keeps_its_draw(self):
+        """ From a clearly lost position a repeat is still worth having:
+            a first repeat (not yet a threefold) is untouched, and a move
+            that completes a threefold is priced as the signed draw (0), not
+            penalised -- the losing side may still take the draw. """
+        board = chess.Board(CLOCK_PINNED_FEN)
+        engine = _engine({AFTER_KE7_EPD: 1}, own_time=2.1, opp_time=16.9)
+        priced = price_repetitions(engine, board, {"f7e7": [-600, 1]})
+        self.assertEqual(priced["f7e7"][0], -600)
+
+        # A move that completes the threefold is still priced as the signed
+        # draw (0) even when pinned: the losing side keeps its draw.
+        board_after = chess.Board(AFTER_KE7_EPD)
+        board_after.push_uci("f4g5")
+        self.assertEqual(board_after.epd(), QF4_LOOP_EPD)
+        after_kf7 = chess.Board(board_after.fen())
+        after_kf7.push_uci("e7f7")
+        engine = _engine({QF4_LOOP_EPD: 2, after_kf7.epd(): 2},
+                         own_time=2.1, opp_time=16.9)
+        priced = price_repetitions(
+            engine, board_after, {"e7f7": [-600, 0]})
+        self.assertEqual(priced["e7f7"][0], REPETITION_DRAW_EVAL)
 
     def test_none_evals_survive(self):
         """ re_evaluate returns [None, 0] for candidates it ran out of time

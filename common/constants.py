@@ -483,6 +483,19 @@ REPETITION_TWOFOLD_PENALTY = 100
 # Below this eval we are not winning enough to be spending anything to avoid
 # a repetition, and may well want one.
 REPETITION_WINNING_EVAL = 150
+# Clock-aware repetition avoidance (2026-12-22 arena draw, move 47): we were
+# worse on the board (-60cp) with 2.1s left against the opponent's 16.9s and
+# kept the Kf7/Ke7 loop going because neither the threefold nor the twofold
+# rule fires below REPETITION_WINNING_EVAL. When we are short of time and the
+# opponent is not, a draw loop is a loss, not salvation: a candidate that
+# allows an immediate opponent threefold takes this penalty instead of being
+# priced at 0, and a first repeat (seen == 1) takes it too when the position
+# is otherwise near-equal (not a last-resort draw).
+# Active when own clock <= REPETITION_CLOCK_PINNED_OWN_TIME and opponent has
+# at least REPETITION_CLOCK_PINNED_AHEAD_RATIO times our clock.
+REPETITION_CLOCK_PINNED_OWN_TIME = 10.0
+REPETITION_CLOCK_PINNED_AHEAD_RATIO = 2.0
+REPETITION_CLOCK_PINNED_PENALTY = 200
 
 # --- Flag-insurance / opponent-piece liquidation (engine_components/liquidation.py)
 # In a time scramble where we are decisively ahead in both eval and material

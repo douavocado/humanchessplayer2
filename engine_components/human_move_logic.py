@@ -40,6 +40,8 @@ from common.constants import (
     PROMOTION_STOP_SF, ADVANCED_PASSED_PAWN_DEFENCE_SF, FORK_DEFENCE_SF,
     PASSED_PAWN_END_SF, SOLO_FACTOR_SF, THREATENED_LVL_DIFF_SF,
     REPETITION_DRAW_EVAL, REPETITION_TWOFOLD_PENALTY, REPETITION_WINNING_EVAL,
+    REPETITION_CLOCK_PINNED_OWN_TIME, REPETITION_CLOCK_PINNED_AHEAD_RATIO,
+    REPETITION_CLOCK_PINNED_PENALTY,
     HUMAN_PROGRESS_MIN_EVAL, HUMAN_PROGRESS_SCALE_CP, PROGRESS_EVAL_TOLERANCE,
     HUMAN_PRIOR_MIN_EVAL, HUMAN_PRIOR_WEIGHT, HUMAN_PRIOR_MIN_LOG_RATIO,
 )
@@ -687,6 +689,15 @@ def price_repetitions(engine, board, move_evals, log=True):
           are winning enough that giving up REPETITION_TWOFOLD_PENALTY still
           leaves us better. That is what breaks the near-tie which starts a
           shuffle in the first place.
+        - While pinned on the clock (own <= REPETITION_CLOCK_PINNED_OWN_TIME
+          and the opponent at least REPETITION_CLOCK_PINNED_AHEAD_RATIO times
+          our clock), a draw loop is a loss rather than salvation: allowing
+          an immediate opponent threefold takes REPETITION_CLOCK_PINNED_PENALTY
+          even from a losing eval (it used to be kept untouched below 0), and
+          a first repeat takes it when the eval sits in the near-equal band
+          (-REPETITION_CLOCK_PINNED_PENALTY..REPETITION_CLOCK_PINNED_PENALTY),
+          so a -60cp position is no longer happy to shuffle. A clearly lost
+          position still keeps its repeat (a draw is worth taking there).
 
         Returns a new {move_uci: [eval, depth_considered]} dict; the input is
         left untouched. A caller with no position_counts (the simulator, the
@@ -696,6 +707,14 @@ def price_repetitions(engine, board, move_evals, log=True):
     counts = engine.input_info.get("position_counts")
     if not counts:
         return move_evals
+
+    own_time = _last_clock(engine.input_info.get("self_clock_times"))
+    opp_time = _last_clock(engine.input_info.get("opp_clock_times"))
+    clock_pinned = (
+        own_time is not None and opp_time is not None
+        and own_time <= REPETITION_CLOCK_PINNED_OWN_TIME
+        and opp_time >= own_time * REPETITION_CLOCK_PINNED_AHEAD_RATIO
+    )
 
     def _opponent_has_threefold_reply(after: chess.Board) -> bool:
         if after.is_game_over():
@@ -708,7 +727,7 @@ def price_repetitions(engine, board, move_evals, log=True):
         return False
 
     priced = {}
-    drawn, allowed_draw, discouraged = [], [], []
+    drawn, allowed_draw, discouraged, clock_discouraged = [], [], [], []
     for move_uci, value in move_evals.items():
         eval_, depth_considered = value
         if eval_ is None:
@@ -724,21 +743,44 @@ def price_repetitions(engine, board, move_evals, log=True):
         if seen >= 2:
             priced[move_uci] = [REPETITION_DRAW_EVAL, depth_considered]
             drawn.append(board.san(chess.Move.from_uci(move_uci)))
-        elif eval_ > REPETITION_DRAW_EVAL and _opponent_has_threefold_reply(dummy_board):
-            # Opponent can claim a draw on their next move; from a winning
-            # position that is worth exactly a draw, not our eval.
-            priced[move_uci] = [REPETITION_DRAW_EVAL, depth_considered]
-            allowed_draw.append(board.san(chess.Move.from_uci(move_uci)))
+        elif _opponent_has_threefold_reply(dummy_board) and (
+                eval_ > REPETITION_DRAW_EVAL or clock_pinned):
+            if eval_ > REPETITION_DRAW_EVAL:
+                # Opponent can claim a draw on their next move; from a winning
+                # position that is worth exactly a draw, not our eval.
+                priced[move_uci] = [REPETITION_DRAW_EVAL, depth_considered]
+                allowed_draw.append(board.san(chess.Move.from_uci(move_uci)))
+            else:
+                # Pinned on the clock and not winning: handing the opponent a
+                # draw gives away the flag race, so price it as a loss.
+                priced[move_uci] = [eval_ - REPETITION_CLOCK_PINNED_PENALTY,
+                                    depth_considered]
+                clock_discouraged.append(board.san(chess.Move.from_uci(move_uci)))
         elif seen == 1 and eval_ > REPETITION_WINNING_EVAL + REPETITION_TWOFOLD_PENALTY:
             priced[move_uci] = [eval_ - REPETITION_TWOFOLD_PENALTY, depth_considered]
             discouraged.append(board.san(chess.Move.from_uci(move_uci)))
+        elif (seen == 1 and clock_pinned
+              and abs(eval_) <= REPETITION_CLOCK_PINNED_PENALTY):
+            priced[move_uci] = [eval_ - REPETITION_CLOCK_PINNED_PENALTY,
+                                depth_considered]
+            clock_discouraged.append(board.san(chess.Move.from_uci(move_uci)))
         else:
             priced[move_uci] = value
 
-    if log and (drawn or allowed_draw or discouraged):
-        engine.log += "Repetition pricing: {} would be a threefold (priced as a draw), {} allow an immediate opponent threefold (priced as a draw), {} repeat a position once (penalised {}cp). \n".format(
-            drawn or "none", allowed_draw or "none", discouraged or "none", REPETITION_TWOFOLD_PENALTY)
+    if log and (drawn or allowed_draw or discouraged or clock_discouraged):
+        engine.log += "Repetition pricing: {} would be a threefold (priced as a draw), {} allow an immediate opponent threefold (priced as a draw), {} repeat a position once (penalised {}cp), {} clock-pinned repeats (penalised {}cp). \n".format(
+            drawn or "none", allowed_draw or "none", discouraged or "none",
+            REPETITION_TWOFOLD_PENALTY, clock_discouraged or "none",
+            REPETITION_CLOCK_PINNED_PENALTY)
     return priced
+
+
+def _last_clock(times):
+    """ Latest clock reading, or None when the caller supplied no clocks
+        (the parity snapshot, older replays). """
+    if not times:
+        return None
+    return max(times[-1], 0.0)
 
 
 def human_endgame_progress_adjustments(
