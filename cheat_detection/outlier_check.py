@@ -3,12 +3,15 @@
 Companion to `player_dispersion` (which builds the dispersion JSON).
 For each feature in a report JSON (from `analyze report --out-json`):
 
-  player_z = (bot_mean - pop_mean) / between_player_std
-  OUTLIER  : |player_z| >= 2, or bot outside the empirical 2.5-97.5 pct
-             band of real player means. For features where the noise
-             correction removed most of the raw variance of player means
-             (between_std < 0.5 * raw_std_of_means, e.g. endgame/TP
-             acpl), the z-test is unreliable and the band alone decides.
+  pred_std = sqrt(between_player_std^2 + bot_std^2 / bot_n)
+  player_z = (bot_mean - pop_mean) / pred_std
+  OUTLIER  : |player_z| >= 2 when between_player_std is reliably estimated
+             (between_std > 0.5 * raw_std_of_means). Including bot_std^2/bot_n
+             accounts for finite-sample estimation noise so 20-100 game checks
+             hold ~5% nominal false-positive rate on real innocent accounts.
+             For features where noise correction removed most raw variance
+             (e.g. endgame/TP acpl), the z-test is skipped and the empirical
+             2.5-97.5 pct band of real player means decides alone.
   PERSISTENT-BF : Brown-Forsythe variance flag that persists in >= 35%
              of n=50 subsample draws (the innocent-persistence rule from
              subsample_check -- raw BF flags at n=600 also hit innocents).
@@ -23,6 +26,7 @@ Usage:
 """
 import argparse
 import json
+import math
 import random
 
 from .report import _brown_forsythe
@@ -46,8 +50,10 @@ def persistence(r, key, seed=7):
 
 
 def evaluate(report_path, dispersion_path):
-    r = json.load(open(report_path))
-    disp = json.load(open(dispersion_path))["features"]
+    with open(report_path, encoding="utf-8") as fh:
+        r = json.load(fh)
+    with open(dispersion_path, encoding="utf-8") as fh:
+        disp = json.load(fh)["features"]
     rows, n_z, n_out, n_pbf = [], 0, 0, 0
     pz_sum = pz_n = 0
     skipped = []
@@ -67,12 +73,19 @@ def evaluate(report_path, dispersion_path):
         if d:
             row["in_band"] = d["band_2p5"] <= f["bot_value"] <= d["band_97p5"]
             if d["between_std"] > 0.5 * d["raw_std_of_means"]:
-                pz = (f["bot_value"] - d["pop_mean"]) / d["between_std"]
+                se2 = 0.0
+                bot_std = f.get("bot_std")
+                bot_n = f.get("bot_n")
+                if bot_std is not None and bot_n and bot_n >= 2:
+                    se2 = (bot_std ** 2) / bot_n
+                pred_std = math.sqrt(d["between_std"] ** 2 + se2)
+                pz = (f["bot_value"] - d["pop_mean"]) / pred_std
                 row["player_z"] = pz
+                row["raw_player_z"] = (f["bot_value"] - d["pop_mean"]) / d["between_std"]
                 row["too_avg"] = abs(pz) < 0.2
                 pz_sum += abs(pz)
                 pz_n += 1
-                if abs(pz) >= 2 or not row["in_band"]:
+                if abs(pz) >= 2:
                     n_out += 1
                     row["OUT"] = True
             elif not row["in_band"]:

@@ -1672,7 +1672,7 @@ class DiagnosticGUI(QMainWindow):
         self._style_axes(self.ax)
         self.ax.barh(range(len(zs)), zs, color=colors, edgecolor="none", height=0.72)
         self.ax.set_yticks(range(len(zs)))
-        y_fontsize = 6.5 if len(zs) > 16 else 7.5
+        y_fontsize = 5.8 if len(zs) > 24 else 6.5 if len(zs) > 16 else 7.5
         self.ax.set_yticklabels(labels, fontsize=y_fontsize, color=COLORS["fg"])
         self.ax.set_ylim(-0.7, len(zs) - 0.3)
         self.ax.axvline(0, color=COLORS["muted"], lw=0.9)

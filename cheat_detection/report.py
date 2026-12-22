@@ -43,12 +43,43 @@ FEATURE_META: dict[str, tuple[str, str]] = {
     "movetime_std": ("Move-time std (s)", "spread of move times"),
     "movetime_cv": ("Move-time variation", "std/mean; humans vary a lot, engines less"),
     "instant_move_rate": ("Instant-move rate", "fraction played in <1s"),
+    "long_think_rate": ("Long-think rate",
+                        "fraction of moves exceeding long_think_secs (initial_time/30)"),
     "instant_in_sharp_rate": ("Instant moves in sharp positions",
                               "fraction of critical positions played in <1s -- a strong tell"),
     "corr_time_cploss": ("Time vs. move-loss correlation",
                          "humans think longer before worse moves; near 0 is unhuman"),
     "corr_time_sharpness": ("Time vs. position-sharpness correlation",
                             "humans slow down in critical positions"),
+    "calm_mistake_time_excess": (
+        "Calm-position mistake time excess",
+        "(emt_mistake - emt_clean) / normal_emt in calm non-recapture positions "
+        "(sharpness < 0.18); high values flag post-hoc mistake hesitation",
+    ),
+    "partial_corr_time_wcloss": (
+        "Difficulty-controlled time vs. loss corr",
+        "partial corr(emt, wc_loss) controlling for sharpness, forcedness, and "
+        "recapture availability under normal clock",
+    ),
+    "emt_lag1_autocorr": (
+        "Move-time lag-1 autocorrelation",
+        "turn-to-turn move-time correlation in normal-clock play (ply >= 10); "
+        "humans sustain multi-move calculation modes, per-ply coin flips yield <= 0",
+    ),
+    "opening_to_mid_emt_ratio": (
+        "Opening-to-middlegame pace ratio",
+        "mean opening emt / mean middlegame emt under normal clock",
+    ),
+    "opening_transition_excess": (
+        "Opening-to-middlegame transition jump",
+        "(mean_emt[plies 16..23] - mean_emt[plies 8..15]) / normal_emt; "
+        "catches abrupt phase-boundary pacing cliffs",
+    ),
+    "scramble_same_piece_rate": (
+        "Scramble same-piece continuation rate",
+        "fraction of time-pressure moves continuing with the piece moved on the "
+        "previous turn; reflects physical cursor inertia in scrambles",
+    ),
     "mean_ambiguity": ("Mean position ambiguity", "avg count of near-equal good moves faced"),
 }
 

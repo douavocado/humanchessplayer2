@@ -43,6 +43,22 @@ Aggregated per player (Kaladin-style distributions):
   the fast tail alone hid the larger divergence for a full day.
 - **Correlation of move time with move-loss and with position sharpness** — humans
   think longer before hard/critical moves; a flat correlation is un-human.
+- **Conditioned cognitive & sequential timing priors** (added 2026-12-22):
+  - `calm_mistake_time_excess`: `(emt_mistake - emt_clean) / normal_emt` in calm
+    non-recapture positions (`sharpness < 0.18`); catches artificial post-hoc
+    mistake hesitation where real human errors are unforced oversights.
+  - `partial_corr_time_wcloss`: difficulty-controlled partial correlation of
+    `(emt, wc_loss)` residualising out `sharpness`, `ambiguity == 1`, and
+    `recapture_available` under normal clock.
+  - `emt_lag1_autocorr`: turn-to-turn move-time autocorrelation (`ply >= 10`,
+    normal clock); humans sustain multi-move calculation modes (`> 0`), whereas
+    memoryless per-ply snap/hesitation coin-flips drop to `<= 0`.
+  - `opening_to_mid_emt_ratio` and `opening_transition_excess`: cross-phase clock
+    allocation and `(mean_emt[plies 16..23] - mean_emt[plies 8..15]) / normal_emt`,
+    catching abrupt phase-boundary pacing cliffs.
+  - `scramble_same_piece_rate`: fraction of time-pressure (`< initial_time/6`)
+    moves continuing with the piece moved on the previous turn (physical cursor
+    inertia).
 
 See `features.py:FEATURE_KEYS` for the full, stable list.
 

@@ -29,7 +29,7 @@ import argparse
 import os
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, TextIO
 
 _HEADER_RE = re.compile(r'^\[(\w+)\s+"(.*)"\]\s*$')
@@ -76,6 +76,8 @@ class Band:
     path: str
     kept: int = 0
     out: Optional[TextIO] = None  # opened lazily on first kept game
+    player_counts: dict[str, int] = field(default_factory=dict)
+    seen_sites: set[str] = field(default_factory=set)
 
     def label(self) -> str:
         return f"{self.lo}-{self.hi if self.hi is not None else '+'}"
@@ -87,6 +89,57 @@ class Band:
         if any_player:
             return self._in(welo) or self._in(belo)
         return self._in(welo) and self._in(belo)
+
+    def can_accept(
+        self,
+        headers: dict[str, str],
+        welo: int,
+        belo: int,
+        *,
+        any_player: bool = False,
+        max_per_player: int | None = None,
+        global_counts: dict[str, int] | None = None,
+    ) -> bool:
+        if self.kept >= self.quota or not self.contains(welo, belo, any_player):
+            return False
+        site = headers.get("Site", "")
+        if site and site in self.seen_sites:
+            return False
+        if max_per_player is not None and max_per_player > 0:
+            counts = global_counts if global_counts is not None else self.player_counts
+            w_name = headers.get("White", "").strip().lower()
+            b_name = headers.get("Black", "").strip().lower()
+            w_in = self._in(welo) and bool(w_name) and w_name != "?"
+            b_in = self._in(belo) and bool(b_name) and b_name != "?"
+            if w_in and counts.get(w_name, 0) >= max_per_player:
+                return False
+            if b_in and counts.get(b_name, 0) >= max_per_player:
+                return False
+        return True
+
+    def record_kept(
+        self,
+        headers: dict[str, str],
+        welo: int,
+        belo: int,
+        global_counts: dict[str, int] | None = None,
+    ) -> None:
+        site = headers.get("Site", "")
+        if site:
+            self.seen_sites.add(site)
+        w_name = headers.get("White", "").strip().lower()
+        b_name = headers.get("Black", "").strip().lower()
+        if w_name and w_name != "?":
+            if self._in(welo):
+                self.player_counts[w_name] = self.player_counts.get(w_name, 0) + 1
+            if global_counts is not None:
+                global_counts[w_name] = global_counts.get(w_name, 0) + 1
+        if b_name and b_name != "?":
+            if self._in(belo):
+                self.player_counts[b_name] = self.player_counts.get(b_name, 0) + 1
+            if global_counts is not None:
+                global_counts[b_name] = global_counts.get(b_name, 0) + 1
+        self.kept += 1
 
 
 def _elos_if_eligible(headers: dict[str, str], text: str, args) -> Optional[tuple[int, int]]:
@@ -123,9 +176,11 @@ def _elos_if_eligible(headers: dict[str, str], text: str, args) -> Optional[tupl
     return welo, belo
 
 
-def filter_stream(inp: TextIO, bands: list[Band], args) -> int:
+def filter_stream(inp: TextIO, bands: list[Band], args, *, seed_streams: list[TextIO] | None = None) -> int:
     scanned = 0
     buf: list[str] = []
+    max_pp = getattr(args, "max_per_player", None)
+    global_counts: dict[str, int] = {}
 
     def flush() -> None:
         nonlocal scanned
@@ -133,37 +188,53 @@ def filter_stream(inp: TextIO, bands: list[Band], args) -> int:
             return
         text = "".join(buf)
         scanned += 1
-        elos = _elos_if_eligible(_headers_of(text), text, args)
+        headers = _headers_of(text)
+        elos = _elos_if_eligible(headers, text, args)
         if elos is None:
             return
         for band in bands:
-            if band.kept >= band.quota or not band.contains(*elos, args.any_player):
+            if not band.can_accept(
+                headers,
+                *elos,
+                any_player=args.any_player,
+                max_per_player=max_pp,
+                global_counts=global_counts,
+            ):
                 continue
             if band.out is None:
+                os.makedirs(os.path.dirname(os.path.abspath(band.path)), exist_ok=True)
                 band.out = open(band.path, "w", encoding="utf-8")
             band.out.write(text)
             if not text.endswith("\n\n"):
                 band.out.write("\n")
-            band.kept += 1
+            band.record_kept(headers, *elos, global_counts=global_counts)
             break  # a game feeds at most one band
 
     def status() -> str:
-        return ", ".join(f"{b.label()}: {b.kept}/{b.quota}" for b in bands)
+        return ", ".join(
+            f"{b.label()}: {b.kept}/{b.quota} ({len(b.player_counts)} pl)"
+            for b in bands
+        )
 
+    streams = list(seed_streams or []) + [inp]
     try:
-        for line in inp:
-            if line.startswith("[Event ") and buf:
-                flush()
-                if all(b.kept >= b.quota for b in bands):
-                    buf = []
-                    break
-                buf = [line]
+        for stream in streams:
+            buf = []
+            for line in stream:
+                if line.startswith("[Event ") and buf:
+                    flush()
+                    if all(b.kept >= b.quota for b in bands):
+                        buf = []
+                        break
+                    buf = [line]
+                else:
+                    buf.append(line)
+                if scanned and scanned % 100000 == 0 and buf and line.startswith("[Event "):
+                    print(f"  scanned {scanned} | {status()}", file=sys.stderr, flush=True)
             else:
-                buf.append(line)
-            if scanned and scanned % 100000 == 0 and buf and line.startswith("[Event "):
-                print(f"  scanned {scanned} | {status()}", file=sys.stderr, flush=True)
-        else:
-            flush()
+                flush()
+            if all(b.kept >= b.quota for b in bands):
+                break
     finally:
         for band in bands:
             if band.out is not None:
@@ -201,12 +272,22 @@ def main(argv=None) -> int:
                         "(default: both must be). The off-band player's moves are "
                         "excluded later by the analysis --rating filter, so this "
                         "widens the corpus without polluting the baseline.")
+    p.add_argument("--max-per-player", type=int, default=None,
+                   help="cap kept games per in-band player account (prevents "
+                        "high-volume grinders from dominating the corpus and "
+                        "maximises distinct player count)")
+    p.add_argument("--seed-pgn", action="append", default=[],
+                   help="existing PGN file(s) to ingest first (applying the same "
+                        "filters, deduplicating by [Site], and counting toward "
+                        "--max-per-player) before reading --in/stdin")
     p.add_argument("--allow-no-clock", action="store_true",
                    help="keep games without clock tags (timing features will be sparse)")
     args = p.parse_args(argv)
     args.tc_exact = _parse_tc(args.tc) if args.tc else None
     if args.tc and args.tc_exact is None:
         p.error(f"bad --tc {args.tc!r}; expected e.g. 60+0")
+    if args.max_per_player is not None and args.max_per_player <= 0:
+        p.error("--max-per-player must be positive")
     if bool(args.rating) == bool(args.band):
         p.error("give exactly one of --rating or --band")
 
@@ -222,10 +303,13 @@ def main(argv=None) -> int:
     else:
         bands = [Band(args.rating[0], args.rating[1], args.max_games, args.out)]
 
+    seeds = [open(sp, "r", encoding="utf-8", errors="replace") for sp in args.seed_pgn]
     inp = open(args.infile, "r", encoding="utf-8", errors="replace") if args.infile else sys.stdin
     try:
-        filter_stream(inp, bands, args)
+        filter_stream(inp, bands, args, seed_streams=seeds)
     finally:
+        for sh in seeds:
+            sh.close()
         if args.infile:
             inp.close()
     return 0

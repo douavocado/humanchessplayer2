@@ -69,11 +69,19 @@ class MoveFeatures:
     emt: Optional[float]
     clock_before: Optional[float]
     kind: Optional[str] = None  # engine/premove/ponder_hit/... -- see MoveRecord.kind
+    recapture_available: bool = False
+    same_piece_as_prev: bool | None = None
 
 
 def extract_move_features(
-    rec: MoveRecord, pe: PositionEval, played_cp: Optional[int], cfg: AnalysisConfig
-) -> Optional[MoveFeatures]:
+    rec: MoveRecord,
+    pe: PositionEval,
+    played_cp: int | None,
+    cfg: AnalysisConfig,
+    *,
+    prev_opp_to_sq: int | None = None,
+    prev_own_to_sq: int | None = None,
+) -> MoveFeatures | None:
     if not pe.candidates:
         return None
     board = chess.Board(rec.fen_before)
@@ -101,6 +109,23 @@ def extract_move_features(
     worst_wc = min(winning_chances(c.cp) for c in pe.candidates)
     sharpness = best_wc - worst_wc
 
+    recapture_available = (
+        any(
+            m.to_square == prev_opp_to_sq and board.is_capture(m)
+            for m in board.legal_moves
+        )
+        if prev_opp_to_sq is not None
+        else False
+    )
+
+    same_piece_as_prev: bool | None = None
+    if prev_own_to_sq is not None:
+        try:
+            played_move = chess.Move.from_uci(rec.move_uci)
+            same_piece_as_prev = played_move.from_square == prev_own_to_sq
+        except ValueError:
+            same_piece_as_prev = None
+
     return MoveFeatures(
         ply=rec.ply,
         phase=_phase(board, rec.ply, cfg),
@@ -118,6 +143,8 @@ def extract_move_features(
         emt=rec.emt,
         clock_before=rec.clock_before,
         kind=rec.kind,
+        recapture_available=recapture_available,
+        same_piece_as_prev=same_piece_as_prev,
     )
 
 
@@ -149,6 +176,41 @@ def _pearson(xs: list[float], ys: list[float]) -> Optional[float]:
     return sxy / math.sqrt(sxx * syy)
 
 
+def _partial_corr(
+    y1: list[float], y2: list[float], controls: list[list[float]], min_n: int = 12
+) -> float | None:
+    """Partial Pearson correlation of (y1, y2) residualised on ``controls`` (plus intercept)."""
+    n = len(y1)
+    if n < min_n or len(y2) != n:
+        return None
+    # Orthonormal basis via Modified Gram-Schmidt, starting with the intercept.
+    inv_sqrt_n = 1.0 / math.sqrt(n)
+    basis: list[list[float]] = [[inv_sqrt_n] * n]
+    for col in controls:
+        v = list(col)
+        for q in basis:
+            dot = sum(vi * qi for vi, qi in zip(v, q))
+            v = [vi - dot * qi for vi, qi in zip(v, q)]
+        norm = math.sqrt(sum(vi * vi for vi in v))
+        if norm > 1e-9:
+            basis.append([vi / norm for vi in v])
+
+    def _residualise(y: list[float]) -> list[float]:
+        r = list(y)
+        for q in basis:
+            dot = sum(ri * qi for ri, qi in zip(r, q))
+            r = [ri - dot * qi for ri, qi in zip(r, q)]
+        return r
+
+    r1 = _residualise(y1)
+    r2 = _residualise(y2)
+    s1 = sum(x * x for x in r1)
+    s2 = sum(x * x for x in r2)
+    if s1 <= 1e-12 or s2 <= 1e-12:
+        return None
+    return sum(a * b for a, b in zip(r1, r2)) / math.sqrt(s1 * s2)
+
+
 # The feature keys the report and baseline compare on. Keep names stable.
 FEATURE_KEYS = [
     "t1_rate", "t2_rate", "t3_rate",
@@ -159,6 +221,10 @@ FEATURE_KEYS = [
     "movetime_mean", "movetime_std", "movetime_cv",
     "instant_move_rate", "long_think_rate", "instant_in_sharp_rate",
     "corr_time_cploss", "corr_time_sharpness",
+    "calm_mistake_time_excess", "partial_corr_time_wcloss",
+    "emt_lag1_autocorr",
+    "opening_to_mid_emt_ratio", "opening_transition_excess",
+    "scramble_same_piece_rate",
     "mean_ambiguity",
 ]
 
@@ -232,4 +298,83 @@ def aggregate_features(moves: list[MoveFeatures], cfg: AnalysisConfig) -> dict[s
         out["corr_time_sharpness"] = None
 
     out["mean_ambiguity"] = _mean([float(m.ambiguity) for m in moves])
+
+    # --- Conditioned cognitive & sequential timing priors ---
+    tp_secs = cfg.time_pressure_secs
+    normal_timed = [
+        m for m in timed
+        if m.clock_before is None or m.clock_before >= tp_secs
+    ]
+    norm_mean_emt = (
+        _mean([m.emt for m in normal_timed]) if len(normal_timed) >= 6 else None
+    )
+
+    # 1. Calm-position mistake time excess: catches post-hoc mistake hesitation
+    # in calm non-recapture positions (where real human oversights are unforced).
+    calm = [
+        m for m in normal_timed
+        if m.ply >= 8 and m.sharpness < 0.18 and not m.recapture_available
+    ]
+    calm_err = [m.emt for m in calm if m.wc_loss >= 0.08]
+    calm_ok = [m.emt for m in calm if m.wc_loss < 0.02]
+    if calm_err and len(calm_ok) >= 3 and norm_mean_emt and norm_mean_emt > 0.1:
+        out["calm_mistake_time_excess"] = (
+            (_mean(calm_err) - _mean(calm_ok)) / norm_mean_emt
+        )
+    else:
+        out["calm_mistake_time_excess"] = None
+
+    # 2. Difficulty-controlled time vs. win-chance loss partial correlation.
+    out["partial_corr_time_wcloss"] = _partial_corr(
+        [m.emt for m in normal_timed],
+        [m.wc_loss for m in normal_timed],
+        [
+            [m.sharpness for m in normal_timed],
+            [1.0 if m.ambiguity == 1 else 0.0 for m in normal_timed],
+            [1.0 if m.recapture_available else 0.0 for m in normal_timed],
+        ],
+        min_n=12,
+    )
+
+    # 3. Turn-to-turn move-time lag-1 autocorrelation (normal clock, ply >= 10).
+    seq = [m for m in normal_timed if m.ply >= 10]
+    prev_t: list[float] = []
+    curr_t: list[float] = []
+    for i in range(1, len(seq)):
+        if seq[i].ply == seq[i - 1].ply + 2:
+            prev_t.append(seq[i - 1].emt)
+            curr_t.append(seq[i].emt)
+    out["emt_lag1_autocorr"] = _pearson(prev_t, curr_t) if len(prev_t) >= 6 else None
+
+    # 4. Cross-phase clock allocation & opening-boundary transition smoothness.
+    op_timed = [m.emt for m in normal_timed if m.phase == "opening" and m.ply >= 2]
+    mg_timed = [m.emt for m in normal_timed if m.phase == "middlegame"]
+    if len(op_timed) >= 3 and len(mg_timed) >= 5:
+        mg_mean = _mean(mg_timed)
+        out["opening_to_mid_emt_ratio"] = (
+            (_mean(op_timed) / mg_mean) if (mg_mean is not None and mg_mean >= 0.25) else None
+        )
+    else:
+        out["opening_to_mid_emt_ratio"] = None
+
+    pre_boundary = [m.emt for m in normal_timed if 8 <= m.ply <= 15]
+    post_boundary = [m.emt for m in normal_timed if 16 <= m.ply <= 23]
+    if len(pre_boundary) >= 2 and len(post_boundary) >= 2 and norm_mean_emt and norm_mean_emt > 0.1:
+        out["opening_transition_excess"] = (
+            (_mean(post_boundary) - _mean(pre_boundary)) / norm_mean_emt
+        )
+    else:
+        out["opening_transition_excess"] = None
+
+    # 5. Embodied scramble inertia: continuing with the piece moved last turn.
+    scram = [
+        m for m in pressured
+        if m.same_piece_as_prev is not None
+    ]
+    out["scramble_same_piece_rate"] = (
+        (sum(1 for m in scram if m.same_piece_as_prev) / len(scram))
+        if len(scram) >= 3
+        else None
+    )
+
     return out

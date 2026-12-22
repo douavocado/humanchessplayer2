@@ -73,23 +73,58 @@ def units_for_game(
     diff_range: Optional[tuple[Optional[int], Optional[int]]] = None,
 ) -> list[Unit]:
     """Analyse one game and build the qualifying Units from it."""
+    import chess
+
     units: list[Unit] = []
     for color, name, elo in _sides_of_interest(
         game, player_filter, rating_band, opponent_band, diff_range
     ):
         mfeats: list[MoveFeatures] = []
+        last_halfmove_ply: int | None = None
+        last_halfmove_to_sq: int | None = None
+        last_own_ply: int | None = None
+        last_own_to_sq: int | None = None
+
         for rec in game.moves:
-            if rec.mover != color:
+            try:
+                cur_to_sq: int | None = chess.Move.from_uci(rec.move_uci).to_square
+            except ValueError:
+                cur_to_sq = None
+
+            if rec.mover != color or rec.kind == "human_seed":
+                last_halfmove_ply = rec.ply
+                last_halfmove_to_sq = cur_to_sq
+                if rec.mover == color:
+                    last_own_ply = rec.ply
+                    last_own_to_sq = cur_to_sq
                 continue
-            if rec.kind == "human_seed":
-                continue
+
+            prev_opp_sq = (
+                last_halfmove_to_sq if last_halfmove_ply == rec.ply - 1 else None
+            )
+            prev_own_sq = (
+                last_own_to_sq if last_own_ply == rec.ply - 2 else None
+            )
+
             pe = analyzer.analyse(rec.fen_before)
-            if not pe.candidates:
-                continue
-            played_cp = analyzer.eval_after_move(rec.fen_before, rec.move_uci)
-            mf = extract_move_features(rec, pe, played_cp, cfg)
-            if mf is not None:
-                mfeats.append(mf)
+            if pe.candidates:
+                played_cp = analyzer.eval_after_move(rec.fen_before, rec.move_uci)
+                mf = extract_move_features(
+                    rec,
+                    pe,
+                    played_cp,
+                    cfg,
+                    prev_opp_to_sq=prev_opp_sq,
+                    prev_own_to_sq=prev_own_sq,
+                )
+                if mf is not None:
+                    mfeats.append(mf)
+
+            last_halfmove_ply = rec.ply
+            last_halfmove_to_sq = cur_to_sq
+            last_own_ply = rec.ply
+            last_own_to_sq = cur_to_sq
+
         if len(mfeats) < min_moves:
             continue
         units.append(Unit(

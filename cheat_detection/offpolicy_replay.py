@@ -66,7 +66,54 @@ from .pgn_loader import (
     parse_tc_seconds,
 )
 from .pipeline import Unit, _sides_of_interest
-from .report import build_report
+from .report import FEATURE_META, build_report
+
+COGNITIVE_FEATURE_KEYS = [
+    "calm_mistake_time_excess",
+    "partial_corr_time_wcloss",
+    "emt_lag1_autocorr",
+    "opening_to_mid_emt_ratio",
+    "opening_transition_excess",
+    "scramble_same_piece_rate",
+]
+
+
+def _infer_prev_squares(
+    prev_rm: ReplayMove | None, cur_rm: ReplayMove
+) -> tuple[int | None, int | None]:
+    """Recover ``(prev_opp_to_sq, prev_own_to_sq)`` from consecutive ReplayMoves."""
+    target_bfen = cur_rm.fen_before.split(" ", 1)[0]
+    if prev_rm is None:
+        if cur_rm.ply == 1:
+            b0 = chess.Board()
+            for mv in b0.legal_moves:
+                b0.push(mv)
+                matched = b0.board_fen() == target_bfen
+                b0.pop()
+                if matched:
+                    return mv.to_square, None
+        return None, None
+
+    if prev_rm.ply + 2 != cur_rm.ply:
+        return None, None
+
+    try:
+        own_mv = chess.Move.from_uci(prev_rm.human_uci)
+    except ValueError:
+        return None, None
+    prev_own_sq = own_mv.to_square
+
+    b_after = chess.Board(prev_rm.fen_before)
+    if own_mv not in b_after.legal_moves:
+        return None, prev_own_sq
+    b_after.push(own_mv)
+    for opp_mv in b_after.legal_moves:
+        b_after.push(opp_mv)
+        matched = b_after.board_fen() == target_bfen
+        b_after.pop()
+        if matched:
+            return opp_mv.to_square, prev_own_sq
+    return None, prev_own_sq
 
 
 @dataclass
@@ -531,10 +578,13 @@ def evaluate_replays(
     for ui, unit in enumerate(replays):
         bot_mfeats: list[MoveFeatures] = []
         human_mfeats: list[MoveFeatures] = []
+        prev_rm: ReplayMove | None = None
 
         for m in unit.moves:
             total_positions += 1
             kind_counts[m.bot_kind] += 1
+            prev_opp_sq, prev_own_sq = _infer_prev_squares(prev_rm, m)
+            prev_rm = m
             if m.bot_uci is None:
                 resign_count += 1
                 continue
@@ -583,8 +633,22 @@ def evaluate_replays(
                 if m.bot_uci == m.human_uci
                 else analyzer.eval_after_move(m.fen_before, m.bot_uci)
             )
-            h_mf = extract_move_features(h_rec, pe, h_cp, cfg)
-            b_mf = extract_move_features(b_rec, pe, b_cp, cfg)
+            h_mf = extract_move_features(
+                h_rec,
+                pe,
+                h_cp,
+                cfg,
+                prev_opp_to_sq=prev_opp_sq,
+                prev_own_to_sq=prev_own_sq,
+            )
+            b_mf = extract_move_features(
+                b_rec,
+                pe,
+                b_cp,
+                cfg,
+                prev_opp_to_sq=prev_opp_sq,
+                prev_own_to_sq=prev_own_sq,
+            )
             if h_mf is None or b_mf is None:
                 continue
 
@@ -642,6 +706,23 @@ def evaluate_replays(
             buckets.setdefault(r[key], []).append(r)
         return {k: _summarize_bucket(v, cfg) for k, v in buckets.items()}
 
+    paired_cognitive: dict[str, dict[str, Any]] = {}
+    for key in COGNITIVE_FEATURE_KEYS:
+        h_vals = [u.features[key] for u in human_units if u.features.get(key) is not None]
+        b_vals = [u.features[key] for u in bot_units if u.features.get(key) is not None]
+        diffs = [
+            bu.features[key] - hu.features[key]
+            for hu, bu in zip(human_units, bot_units)
+            if hu.features.get(key) is not None and bu.features.get(key) is not None
+        ]
+        paired_cognitive[key] = {
+            "human_mean": (sum(h_vals) / len(h_vals)) if h_vals else None,
+            "human_n": len(h_vals),
+            "bot_mean": (sum(b_vals) / len(b_vals)) if b_vals else None,
+            "bot_n": len(b_vals),
+            "paired_diff": _paired_summary(diffs),
+        }
+
     result: dict[str, Any] = {
         "n_replayed_units": len(replays),
         "n_qualifying_units": len(bot_units),
@@ -654,6 +735,7 @@ def evaluate_replays(
         "by_sharpness": _group_by("sharpness_bucket"),
         "by_eval": _group_by("eval_bucket"),
         "by_clock": _group_by("clock_bucket"),
+        "paired_cognitive": paired_cognitive,
     }
 
     if baseline is not None and bot_units:
@@ -760,6 +842,27 @@ def format_offpolicy_markdown(eval_res: dict[str, Any]) -> str:
         eval_res["by_clock"],
         ["normal (>=10s)", "time_pressure (<10s)"],
     )
+
+    if eval_res.get("paired_cognitive"):
+        lines.extend([
+            "## Paired Cognitive & Sequential Timing Priors (Unit-Level)",
+            "",
+            "| Feature | Human (n) | Bot (n) | Paired Diff (Bot - Human) |",
+            "|---|---:|---:|---:|",
+        ])
+        for key in COGNITIVE_FEATURE_KEYS:
+            row = eval_res["paired_cognitive"].get(key)
+            if not row:
+                continue
+            label = FEATURE_META.get(key, (key, ""))[0]
+            hm = _fmt(row.get("human_mean"), ".3f")
+            bm = _fmt(row.get("bot_mean"), ".3f")
+            lines.append(
+                f"| {label} (`{key}`) | {hm} ({row.get('human_n', 0)}) "
+                f"| {bm} ({row.get('bot_n', 0)}) "
+                f"| {_fmt_delta(row.get('paired_diff'), '+.3f')} |"
+            )
+        lines.append("")
 
     if "outlier_summary" in eval_res:
         os_s = eval_res["outlier_summary"]
