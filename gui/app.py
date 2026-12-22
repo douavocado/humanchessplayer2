@@ -1844,6 +1844,7 @@ class HumanChessLauncherApp(QMainWindow):
                 event.ignore()
                 return
             self.proc.stop(graceful_timeout=3.0)
+        self.tab_history.shutdown()
         event.accept()
 
 

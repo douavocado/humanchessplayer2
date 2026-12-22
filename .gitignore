@@ -8,6 +8,9 @@ logs/sessions/**/*
 logs/latest
 logs/game_history.jsonl
 logs/reconciliation.json
+logs/cheat_audit.json
+logs/pgn_cache/
+logs/.auto_audit.lock
 
 # Debug output
 debug_detection_output/**/*

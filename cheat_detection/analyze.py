@@ -20,17 +20,23 @@ import sys
 
 from common.game_history import DEFAULT_HISTORY_FILE
 
+from .auto_audit import add_auto_audit_args
+from .auto_audit import run_auto_audit_from_args as cmd_auto_audit
 from .baseline import Baseline, build_baseline
 from .config import AnalysisConfig
 from .fetch_chesscom import fetch_chesscom_user_games
 from .fetch_lichess import fetch_user_games
 from .fetch_session import export_session_games, parse_iso_timestamp
-from .offpolicy_replay import add_replay_args, run_from_args as cmd_replay
+from .offpolicy_replay import add_replay_args
+from .offpolicy_replay import run_from_args as cmd_replay
 from .orchestrate import DiagnosticSpec, run_diagnostic, save_result
 from .outlier_check import evaluate as evaluate_outliers
 from .parallel import collect_units
+from .peer_audit import add_peers_args
+from .peer_audit import run_peers_from_args as cmd_peers
 from .pgn_loader import parse_tc_seconds  # re-exported for existing importers
-from .position_suite import add_suite_args, run_suite_from_args as cmd_suite
+from .position_suite import add_suite_args
+from .position_suite import run_suite_from_args as cmd_suite
 from .report import build_report
 
 
@@ -405,6 +411,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_suite_args(psuite)
     psuite.set_defaults(func=cmd_suite)
+
+    ppeers = sub.add_parser(
+        "peers",
+        help="Leave-One-Player-Out metric robustness & side-by-side human peer comparison",
+    )
+    add_peers_args(ppeers)
+    ppeers.set_defaults(func=cmd_peers)
+
+    paudit = sub.add_parser(
+        "auto-audit",
+        help="post-game context-conditioned danger scoring & low-priority history watcher",
+    )
+    add_auto_audit_args(paudit)
+    paudit.set_defaults(func=cmd_auto_audit)
 
     return parser
 

@@ -450,9 +450,10 @@ class TestHistoryTabReconcile(unittest.TestCase):
                 tab.show()
                 app.processEvents()
                 headers = [tab.table.horizontalHeaderItem(c).text() for c in range(tab.table.columnCount())]
-                self.assertEqual(tab.table.columnCount(), 13)
+                self.assertEqual(tab.table.columnCount(), 15)
                 self.assertIn("Reconciled", headers)
                 self.assertIn("Findings", headers)
+                self.assertIn("Game Risk", headers)
                 self.assertEqual(tab.table.item(0, 10).text(), "—")  # not reconciled yet
                 tab.table.selectRow(0)
                 tab._reconcile_selected()

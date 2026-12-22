@@ -93,6 +93,13 @@ class GameRecord:
     session_dir: str = ""
     git_commit: str = ""
     git_dirty: bool = False
+    base_initial_time: Optional[int] = None
+    self_initial_time: Optional[int] = None
+    opp_initial_time: Optional[int] = None
+    increment_seconds: Optional[int] = None
+    self_berserk: bool = False
+    opp_berserk: bool = False
+    arena: bool = False
 
     @property
     def duration_seconds(self) -> float:
@@ -536,6 +543,13 @@ def record_completed_game(
     caps_lock_used: bool = False,
     resigned_by_bot: bool = False,
     session_dir: str = "",
+    base_initial_time: Optional[float] = None,
+    self_initial_time: Optional[float] = None,
+    opp_initial_time: Optional[float] = None,
+    increment_seconds: Optional[int] = None,
+    self_berserk: bool = False,
+    opp_berserk: bool = False,
+    arena: bool = False,
     history_file: Path = DEFAULT_HISTORY_FILE,
     extra_profile_dirs: Iterable[str] = (),
 ) -> GameRecord:
@@ -575,6 +589,13 @@ def record_completed_game(
         session_dir=str(session_dir or ""),
         git_commit=str(ver.get("git_commit", "")),
         git_dirty=bool(ver.get("git_dirty", False)),
+        base_initial_time=int(round(base_initial_time)) if base_initial_time is not None else None,
+        self_initial_time=int(round(self_initial_time)) if self_initial_time is not None else None,
+        opp_initial_time=int(round(opp_initial_time)) if opp_initial_time is not None else None,
+        increment_seconds=int(increment_seconds) if increment_seconds is not None else None,
+        self_berserk=bool(self_berserk),
+        opp_berserk=bool(opp_berserk),
+        arena=bool(arena),
     )
 
     try:

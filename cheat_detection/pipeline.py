@@ -6,7 +6,7 @@ the bot report are built from units, so they are compared on equal footing.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Iterator, Optional
 
 from .config import AnalysisConfig
@@ -21,6 +21,10 @@ class Unit:
     elo: Optional[int]
     n_moves: int
     features: dict[str, Optional[float]]
+    opp_elo: Optional[int] = None
+    effective_initial_time: Optional[float] = None
+    effective_increment: Optional[int] = None
+    berserk_mode: str = "equal_clock"
 
 
 def _sides_of_interest(
@@ -79,6 +83,15 @@ def units_for_game(
     for color, name, elo in _sides_of_interest(
         game, player_filter, rating_band, opponent_band, diff_range
     ):
+        opp_elo = game.black_elo if color == chess.WHITE else game.white_elo
+        eff_init = game.effective_initial_time(color)
+        eff_inc = game.effective_increment(color)
+        b_mode = game.berserk_mode(color)
+        side_cfg = (
+            replace(cfg, initial_time=float(eff_init))
+            if (eff_init is not None and game.did_berserk(color) and abs(float(eff_init) - float(cfg.initial_time)) > 1e-3)
+            else cfg
+        )
         mfeats: list[MoveFeatures] = []
         last_halfmove_ply: int | None = None
         last_halfmove_to_sq: int | None = None
@@ -113,7 +126,7 @@ def units_for_game(
                     rec,
                     pe,
                     played_cp,
-                    cfg,
+                    side_cfg,
                     prev_opp_to_sq=prev_opp_sq,
                     prev_own_to_sq=prev_own_sq,
                 )
@@ -131,7 +144,11 @@ def units_for_game(
             player=name,
             elo=elo,
             n_moves=len(mfeats),
-            features=aggregate_features(mfeats, cfg),
+            features=aggregate_features(mfeats, side_cfg),
+            opp_elo=opp_elo,
+            effective_initial_time=eff_init,
+            effective_increment=eff_inc,
+            berserk_mode=b_mode,
         ))
     return units
 

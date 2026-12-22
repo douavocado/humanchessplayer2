@@ -58,11 +58,56 @@ class GameRecord:
     increment: Optional[int]
     result: str
     moves: list[MoveRecord]
+    event: str = ""
+    white_berserk: bool = False
+    black_berserk: bool = False
+    white_initial_time: Optional[float] = None
+    black_initial_time: Optional[float] = None
+    white_increment: Optional[int] = None
+    black_increment: Optional[int] = None
 
     def moves_by(self, name: str) -> list[MoveRecord]:
         """Moves played by the given player name (case-insensitive)."""
         low = name.lower()
         return [m for m in self.moves if m.mover_name.lower() == low]
+
+    def did_berserk(self, color: bool) -> bool:
+        return self.white_berserk if color == chess.WHITE else self.black_berserk
+
+    def effective_initial_time(self, color: bool) -> Optional[float]:
+        val = self.white_initial_time if color == chess.WHITE else self.black_initial_time
+        if val is not None:
+            return val
+        return float(self.base_secs) if self.base_secs is not None else None
+
+    def effective_increment(self, color: bool) -> Optional[int]:
+        val = self.white_increment if color == chess.WHITE else self.black_increment
+        if val is not None:
+            return val
+        return self.increment
+
+    def effective_tc_str(self, color: bool) -> str:
+        init_t = self.effective_initial_time(color)
+        inc_t = self.effective_increment(color)
+        if init_t is None:
+            return self.time_control
+        return f"{int(round(init_t))}+{int(inc_t or 0)}"
+
+    def berserk_mode(self, color: bool) -> str:
+        """Clock symmetry regime from *color*'s perspective.
+
+        Returns one of: ``'equal_clock'``, ``'self_berserk'``,
+        ``'opp_berserk'``, or ``'both_berserk'``.
+        """
+        own_b = self.did_berserk(color)
+        opp_b = self.did_berserk(not color)
+        if own_b and opp_b:
+            return "both_berserk"
+        if own_b:
+            return "self_berserk"
+        if opp_b:
+            return "opp_berserk"
+        return "equal_clock"
 
 
 class TimeControlMismatchError(Exception):
@@ -114,12 +159,44 @@ def _to_int(v: Optional[str]) -> Optional[int]:
         return None
 
 
+def _infer_side_berserk(
+    headers: chess.pgn.Headers,
+    base: Optional[int],
+    first_clock: Optional[float],
+    color: bool,
+) -> bool:
+    """Detect whether *color* berserked (halved starting clock, 0 increment).
+
+    Recognises explicit ``WhiteBerserk`` / ``BlackBerserk`` PGN tags or
+    Lichess Arena tournament PGNs (``'tournament'`` in ``Event``) where the
+    player's first recorded clock is at/below ``base / 2`` (Lichess aborts
+    unplayed games after ~20-30s and doesn't start the clock until move 1,
+    so ``first_clock <= base * 0.5 + 0.5`` in an arena game >= 20s base is
+    unambiguous).
+    """
+    hdr_key = "WhiteBerserk" if color == chess.WHITE else "BlackBerserk"
+    explicit = (headers.get(hdr_key) or "").strip().lower()
+    if explicit in ("1", "true", "yes"):
+        return True
+    if explicit in ("0", "false", "no"):
+        return False
+    if base is None or base < 20 or first_clock is None:
+        return False
+    event = (headers.get("Event") or "").lower()
+    if "tournament" in event and first_clock <= (base * 0.5 + 0.5):
+        return True
+    return False
+
+
 def parse_game(game: chess.pgn.Game) -> Optional[GameRecord]:
     """Convert a python-chess Game into a GameRecord, or None if unusable."""
     headers = game.headers
     white = headers.get("White", "?")
     black = headers.get("Black", "?")
     tc = headers.get("TimeControl", "-")
+    event = headers.get("Event", "")
+    site_hdr = (headers.get("Site") or "").lower()
+    is_lichess = "lichess.org" in site_hdr or "tournament" in event.lower()
     base, inc = _parse_time_control(tc)
 
     board = game.board()
@@ -127,9 +204,28 @@ def parse_game(game: chess.pgn.Game) -> Optional[GameRecord]:
         # Skip non-standard starting positions (variants / setups).
         return None
 
+    # Peek White's (ply 0) and Black's (ply 1) first clock tags to detect berserk.
+    first_clocks: dict[bool, Optional[float]] = {chess.WHITE: None, chess.BLACK: None}
+    probe = game
+    for p_idx in (0, 1):
+        if not probe.variations:
+            break
+        probe = probe.variation(0)
+        side = chess.WHITE if p_idx == 0 else chess.BLACK
+        first_clocks[side] = probe.clock()
+
+    w_berserk = _infer_side_berserk(headers, base, first_clocks[chess.WHITE], chess.WHITE)
+    b_berserk = _infer_side_berserk(headers, base, first_clocks[chess.BLACK], chess.BLACK)
+
+    w_init = (base / 2.0) if (w_berserk and base is not None) else (float(base) if base is not None else None)
+    b_init = (base / 2.0) if (b_berserk and base is not None) else (float(base) if base is not None else None)
+    w_inc = 0 if w_berserk else inc
+    b_inc = 0 if b_berserk else inc
+
     # Track each side's previous clock reading to derive emt.
-    prev_clock = {chess.WHITE: float(base) if base is not None else None,
-                  chess.BLACK: float(base) if base is not None else None}
+    prev_clock = {chess.WHITE: w_init, chess.BLACK: b_init}
+    side_inc = {chess.WHITE: w_inc, chess.BLACK: b_inc}
+    side_init = {chess.WHITE: w_init, chess.BLACK: b_init}
 
     records: list[MoveRecord] = []
     node = game
@@ -148,10 +244,19 @@ def parse_game(game: chess.pgn.Game) -> Optional[GameRecord]:
         kind = kind_match.group(1) if kind_match else None
 
         if emt is None and clock_after is not None and prev_clock[mover] is not None:
-            # emt = time_before - time_after + increment
-            emt = prev_clock[mover] - clock_after + (inc or 0)
+            # On Lichess, clocks don't tick (and increment isn't added) on move 1.
+            if (
+                ply < 2
+                and is_lichess
+                and side_init[mover] is not None
+                and abs(clock_after - side_init[mover]) < 1e-3
+            ):
+                emt = 0.0
+            else:
+                # emt = time_before - time_after + increment
+                emt = prev_clock[mover] - clock_after + (side_inc[mover] or 0)
             if emt < 0:
-                emt = None  # clock anomaly (e.g. berserk / correspondence); drop
+                emt = None  # clock anomaly (e.g. lag refund / correspondence); drop
         if clock_after is not None:
             prev_clock[mover] = clock_after
 
@@ -184,6 +289,13 @@ def parse_game(game: chess.pgn.Game) -> Optional[GameRecord]:
         increment=inc,
         result=headers.get("Result", "*"),
         moves=records,
+        event=event,
+        white_berserk=w_berserk,
+        black_berserk=b_berserk,
+        white_initial_time=w_init,
+        black_initial_time=b_init,
+        white_increment=w_inc,
+        black_increment=b_inc,
     )
 
 

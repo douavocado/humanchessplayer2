@@ -2195,8 +2195,13 @@ def _persist_game_history(arena=False):
     except Exception:
         session_dir = ""
 
-    init_t = GAME_INFO.get("base_initial_time") or GAME_INFO.get("self_initial_time")
+    base_t = GAME_INFO.get("base_initial_time")
+    self_t = GAME_INFO.get("self_initial_time")
+    opp_t = GAME_INFO.get("opp_initial_time")
+    init_t = base_t or self_t
     tc_str = f"{int(init_t)}s" if init_t is not None else ""
+    self_b = bool(base_t and self_t and float(self_t) <= float(base_t) * 0.55)
+    opp_b = bool(base_t and opp_t and float(opp_t) <= float(base_t) * 0.55)
     final_fen = DYNAMIC_INFO["fens"][-1] if DYNAMIC_INFO.get("fens") else ""
     signal = LAST_GAME_END_SIGNAL
 
@@ -2211,8 +2216,9 @@ def _persist_game_history(arena=False):
         try:
             time.sleep(0.4)
             retry_signal = SITE.detect_game_end(fens=DYNAMIC_INFO.get("fens", []), arena=arena)
-            if retry_signal is not None and getattr(retry_signal, "method", "") != "clock_fallback":
-                signal = retry_signal
+            if retry_signal is not None and getattr(signal, "method", "") == "clock_fallback":
+                if getattr(retry_signal, "method", "") != "clock_fallback":
+                    signal = retry_signal
         except Exception:
             pass
 
@@ -2231,6 +2237,12 @@ def _persist_game_history(arena=False):
             caps_lock_used=GAME_INFO.get("caps_lock_used", False),
             resigned_by_bot=GAME_INFO.get("resigned_by_bot", False),
             session_dir=session_dir,
+            base_initial_time=base_t,
+            self_initial_time=self_t,
+            opp_initial_time=opp_t,
+            self_berserk=self_b,
+            opp_berserk=opp_b,
+            arena=bool(arena),
         )
     except Exception:
         pass

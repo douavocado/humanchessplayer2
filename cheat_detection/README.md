@@ -168,10 +168,12 @@ Enter the bot's Lichess or Chess.com account (`site` selector, optional `since`/
 date slice), rating band and time control, point at a baseline (or a corpus PGN
 to build one), and hit **Run diagnostic**. Analysis runs in a background thread;
 progress streams to the log and the result renders as a z-score chart plus a
-sortable feature table. Three additional tabs cover the full toolkit:
+sortable feature table. Four additional tabs cover the full toolkit:
+- **Live & History**: automatic 1-thread low-priority post-game danger monitor (synced with the Controller GUI History tab), scoring every game and rolling `X`-game pool window against the multi-factor context index `(effective_tc, berserk_mode, self_band, diff_bucket)`.
 - **Simulation**: self-play or human-seeded branch rollouts (`--seed-pgn`, `--branch-ply`, `--simulate-full`), handing the finished PGN straight back to Diagnostic.
 - **Sessions (Real Games)**: slice `logs/game_history.jsonl` by last N sessions, session ID, git commit SHA, site, or date, and load the report directly into the Diagnostic chart/table.
 - **Off-Policy & Suite**: run teacher-forcing replay on real human games (`analyze replay`) or the fast position Monte Carlo regression suite (`analyze suite`), with one-click loading of baseline reports into Diagnostic.
+- **Peers & Robustness**: side-by-side comparison of any bot/report against randomly sampled and/or specified real human accounts (from the corpus or fetched live from Lichess/Chess.com), plus Leave-One-Player-Out (LOPO) false-positive rate (FPR) robustness charts across all qualifying corpus accounts.
 
 Click any feature row in Diagnostic to drill down into its distribution — a histogram of human per-game values overlaid with the bot's per-game values, human mean and ±2σ marked (**⟵ Overview** returns to the z-score chart). **Open report JSON...** views any previously saved diagnostic, session, or off-policy report instantly.
 
@@ -278,6 +280,41 @@ venv/bin/python -m simulation.run --games 40 --tc 60+0 --workers 4 \
 Prefix moves are tagged `[%kind human_seed]` (with header `[BranchPly "..."]`)
 and automatically skipped by `cheat_detection` so only the bot's closed-loop
 continuation moves are profiled.
+
+### Automatic post-game & historic danger audit (`auto-audit`)
+
+Score all historic games in `logs/game_history.jsonl` (or stay watching for
+newly finished games on 1 low-priority thread) against the multi-factor
+context baseline index (`context_index.json`), accounting for effective clock,
+Arena berserk asymmetry, rating band, and rating difference:
+
+```bash
+# Backfill unanalysed historic games and print rolling 10-game pool danger
+venv/bin/python -m cheat_detection.analyze auto-audit --window 10
+
+# Print current rolling status only (instant, no Stockfish)
+venv/bin/python -m cheat_detection.analyze auto-audit --status --window 10
+
+# Run standalone 1-thread low-priority watcher daemon
+venv/bin/python -m cheat_detection.analyze auto-audit --watch
+```
+
+### Human peer comparison & LOPO metric robustness (`peers`)
+
+To verify metric calibration (Leave-One-Player-Out held-out innocent human
+false-positive rates at `|player_z| >= 2` and `>= 3`) and compare a saved report
+side-by-side against `K` randomly sampled real human accounts and/or specific
+named accounts (from the corpus or fetched live from Lichess / Chess.com):
+
+```bash
+venv/bin/python -m cheat_detection.analyze peers \
+    --corpus cheat_detection/corpora/bullet_1plus0_2300_plus.pgn \
+    --rating 2500 2800 --tc 60+0 --min-games 20 \
+    --target-report cheat_detection/runs/audit_2026_12_21/after_sim50_report.json \
+    --random-peers 5 --seed 42 --peer-users DrNykterstein RebeccaHarris \
+    --out-json cheat_detection/runs/gui_peers/peer_audit.json \
+    --out-md cheat_detection/runs/gui_peers/peer_audit.md
+```
 
 ### Curated position Monte Carlo regression suite (`suite`)
 
@@ -407,7 +444,11 @@ per worker and everything already committed is reused on the next run.
 | File | Role |
 |---|---|
 | `config.py` | tunables (`AnalysisConfig`) |
-| `gui.py` | tkinter GUI (run diagnostics, chart + table view) |
+| `gui.py` | PyQt6 GUI (Diagnostic, Simulation, Sessions, Off-Policy & Suite, Peers & Robustness) |
+| `peer_audit.py` | Leave-One-Player-Out (LOPO) FPR robustness & side-by-side human peer comparison |
+| `context_index.py` | Multi-factor human baseline grid `(effective_tc, berserk_mode, self_band, diff_bucket)` + dynamic TC expander |
+| `danger_score.py` | Context-conditioned per-game & rolling-window `0–100` human-likeness danger scorer |
+| `auto_audit.py` | 1-thread low-priority post-game watcher daemon, batch historic auditor, and shared GUI settings |
 | `orchestrate.py` | one-call pipeline: fetch → ensure baseline → report |
 | `fetch_lichess.py` | download a Lichess user's games or batch-export game IDs via the API |
 | `fetch_chesscom.py` | download a Chess.com user's standard games (with clocks) from public monthly archives |
@@ -421,7 +462,7 @@ per worker and everything already committed is reused on the next run.
 | `pipeline.py` | PGN → analysis → features → per-unit vectors |
 | `baseline.py` | build/load the human reference distribution |
 | `report.py` | compare bot vs. baseline, render markdown/JSON |
-| `analyze.py` | CLI (`run`, `fetch-games`, `session`, `replay`, `suite`, `baseline`, `report`) |
+| `analyze.py` | CLI (`run`, `fetch-games`, `session`, `replay`, `suite`, `peers`, `baseline`, `report`) |
 
 ## Notes & limitations
 

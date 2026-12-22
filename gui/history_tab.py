@@ -23,6 +23,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -32,6 +33,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QToolTip,
@@ -39,6 +41,23 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from cheat_detection.auto_audit import (
+    DEFAULT_AUDIT_STORE,
+    DEFAULT_SETTINGS_PATH,
+    AutoAuditDaemon,
+    AutoAuditSettings,
+    audit_records_batch,
+    load_audit_store,
+)
+from cheat_detection.danger_score import (
+    DEFAULT_ROLLING_WINDOW,
+    GameAuditResult,
+    RollingRiskSnapshot,
+    compute_rolling_series,
+    format_risk_badge,
+    risk_color_hex,
+    risk_tier,
+)
 from common.game_history import (
     DEFAULT_HISTORY_FILE,
     GameRecord,
@@ -355,6 +374,9 @@ class HistoryTab(QWidget):
     _reconcile_progress = Signal(int, int, str)
     #: (results, error message) emitted when the reconcile worker finishes.
     _reconcile_finished = Signal(object, str)
+    #: emitted whenever background auto-audit finishes a game or batch audit completes.
+    _audit_updated = Signal()
+    _audit_batch_finished = Signal(int, str)
 
     def __init__(
         self,
@@ -363,6 +385,9 @@ class HistoryTab(QWidget):
         get_account: Optional[Callable[[], str]] = None,
         open_reconcile_cb: Optional[Callable[[GameReconciliation], None]] = None,
         reconcile_store: Optional[Path] = None,
+        audit_store: Path = DEFAULT_AUDIT_STORE,
+        audit_settings_path: Path = DEFAULT_SETTINGS_PATH,
+        start_auto_audit: Optional[bool] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -371,25 +396,57 @@ class HistoryTab(QWidget):
         self._get_account = get_account or (lambda: os.environ.get("HCP_ACCOUNT", "").strip())
         self._open_reconcile_cb = open_reconcile_cb
         self._reconcile_store = reconcile_store
+        self._audit_store = Path(audit_store)
+        self._audit_settings_path = Path(audit_settings_path)
 
         self._all_records: List[GameRecord] = []
         self._filtered_records: List[GameRecord] = []
         self._row_records: List[GameRecord] = []
         self._speeds: Dict[str, str] = {}
         self._last_mtime: float = -1.0
+        self._last_audit_mtime: float = -1.0
+        self._last_settings_mtime: float = -1.0
         #: game_id -> latest reconciliation result.
         self._reconcile_cache: Dict[str, GameReconciliation] = {}
         self._reconcile_worker: Optional[threading.Thread] = None
+        #: game_id -> human-likeness audit result & rolling risk snapshot.
+        self._audit_cache: Dict[str, GameAuditResult] = {}
+        self._rolling_cache: Dict[str, RollingRiskSnapshot] = {}
+        self._audit_batch_worker: Optional[threading.Thread] = None
+        self._audit_settings = AutoAuditSettings.load(self._audit_settings_path)
 
         self._reconcile_progress.connect(self._on_reconcile_progress)
         self._reconcile_finished.connect(self._on_reconcile_finished)
+        self._audit_updated.connect(self._on_auto_audit_updated)
+        self._audit_batch_finished.connect(self._on_audit_batch_finished)
 
         self._build_ui()
         self.refresh()
 
+        run_daemon = (
+            (Path(history_file).resolve() == DEFAULT_HISTORY_FILE.resolve())
+            if start_auto_audit is None
+            else bool(start_auto_audit)
+        )
+        self._auto_daemon: Optional[AutoAuditDaemon] = None
+        if run_daemon:
+            self._auto_daemon = AutoAuditDaemon(
+                history_file=self.history_file,
+                audit_store=self._audit_store,
+                settings_path=self._audit_settings_path,
+                get_extra_profile_dirs=self.get_extra_profile_dirs,
+                get_account=self._get_account,
+                on_result=lambda _r: self._audit_updated.emit(),
+            )
+            self._auto_daemon.start()
+
         self._poll_timer = QTimer(self)
         self._poll_timer.timeout.connect(self._poll_history_file)
         self._poll_timer.start(3000)
+
+    def shutdown(self) -> None:
+        if self._auto_daemon is not None:
+            self._auto_daemon.stop()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -447,7 +504,40 @@ class HistoryTab(QWidget):
         btn_refresh.clicked.connect(self.refresh)
         bar.addWidget(btn_refresh)
 
+        self.chk_auto_audit = QCheckBox("Auto-Audit")
+        self.chk_auto_audit.setChecked(self._audit_settings.enabled)
+        self.chk_auto_audit.setToolTip(
+            "Automatically analyse finished games on 1 low-priority background thread\n"
+            "and compute context-conditioned Game & Rolling human-likeness danger."
+        )
+        self.chk_auto_audit.toggled.connect(self._on_auto_audit_toggled)
+        bar.addWidget(self.chk_auto_audit)
+
+        lbl_win = QLabel("Window")
+        lbl_win.setObjectName("FieldLabel")
+        bar.addWidget(lbl_win)
+
+        self.spn_risk_window = QSpinBox()
+        self.spn_risk_window.setRange(2, 100)
+        self.spn_risk_window.setSuffix("g")
+        self.spn_risk_window.setFixedWidth(64)
+        self.spn_risk_window.setValue(self._audit_settings.rolling_window)
+        self.spn_risk_window.setToolTip(
+            "Rolling number of recent bot games (per site × account × speed pool)\n"
+            "used to compute account-level flagging danger."
+        )
+        self.spn_risk_window.valueChanged.connect(self._on_risk_window_changed)
+        bar.addWidget(self.spn_risk_window)
+
         bar.addStretch(1)
+
+        self.btn_audit_history = QPushButton("Audit Unanalysed")
+        self.btn_audit_history.setObjectName("SmallButton")
+        self.btn_audit_history.setToolTip(
+            "Backfill human-likeness danger scores for any unanalysed games in history"
+        )
+        self.btn_audit_history.clicked.connect(self._audit_unanalysed_history)
+        bar.addWidget(self.btn_audit_history)
 
         btn_open = QPushButton("Open URL")
         btn_open.setObjectName("SmallButton")
@@ -500,6 +590,9 @@ class HistoryTab(QWidget):
         self.lbl_kpi_wdl = self._make_kpi_card(kpi_row, "Record (W–D–L)")
         self.lbl_kpi_delta = self._make_kpi_card(kpi_row, "Net Rating Δ")
         self.lbl_kpi_rating = self._make_kpi_card(kpi_row, "Latest Rating")
+        self.lbl_kpi_risk_title, self.lbl_kpi_risk = self._make_kpi_card_with_title(
+            kpi_row, f"Human Risk ({self._audit_settings.rolling_window}g)"
+        )
         root.addLayout(kpi_row)
 
         # ---- Rating progression card ----
@@ -512,7 +605,7 @@ class HistoryTab(QWidget):
         root.addWidget(chart_card)
 
         # ---- Games table ----
-        self.table = QTableWidget(0, 13)
+        self.table = QTableWidget(0, 15)
         self.table.setHorizontalHeaderLabels([
             "Date / Time",
             "Site",
@@ -526,6 +619,8 @@ class HistoryTab(QWidget):
             "Mode",
             "Reconciled",
             "Findings",
+            "Game Risk",
+            f"Rolling ({self._audit_settings.rolling_window}g)",
             "Game URL (double-click to open)",
         ])
         self.table.setAlternatingRowColors(True)
@@ -537,15 +632,19 @@ class HistoryTab(QWidget):
         self.table.doubleClicked.connect(lambda _idx: self._open_selected_url())
 
         hdr = self.table.horizontalHeader()
-        widths = [148, 78, 66, 68, 70, 66, 54, 66, 58, 94, 88, 120]
+        widths = [144, 74, 62, 66, 68, 64, 50, 64, 54, 86, 84, 114, 96, 102]
         for col, w in enumerate(widths):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(col, w)
-        hdr.setSectionResizeMode(12, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(14, QHeaderView.ResizeMode.Stretch)
 
         root.addWidget(self.table, 1)
 
     def _make_kpi_card(self, parent_layout: QHBoxLayout, title: str) -> QLabel:
+        _, lbl_v = self._make_kpi_card_with_title(parent_layout, title)
+        return lbl_v
+
+    def _make_kpi_card_with_title(self, parent_layout: QHBoxLayout, title: str) -> Tuple[QLabel, QLabel]:
         frame = QFrame()
         frame.setObjectName("KpiCard")
         lay = QVBoxLayout(frame)
@@ -561,7 +660,7 @@ class HistoryTab(QWidget):
         lay.addWidget(lbl_v)
 
         parent_layout.addWidget(frame, 1)
-        return lbl_v
+        return lbl_t, lbl_v
 
     # ------------------------------------------------------------------
     # Data loading & rendering
@@ -580,6 +679,7 @@ class HistoryTab(QWidget):
         )
         self._speeds = resolve_record_speeds(self._all_records)
         self._load_reconcile_cache()
+        self._load_audit_cache()
         self._sync_account_filter()
         self._apply_filters()
 
@@ -589,6 +689,28 @@ class HistoryTab(QWidget):
             self._reconcile_cache = load_reconcile_store(self._reconcile_store)
         else:
             self._reconcile_cache = load_reconcile_store()
+
+    def _load_audit_cache(self) -> None:
+        try:
+            self._last_audit_mtime = self._audit_store.stat().st_mtime if self._audit_store.is_file() else -1.0
+        except OSError:
+            self._last_audit_mtime = -1.0
+        try:
+            self._last_settings_mtime = (
+                self._audit_settings_path.stat().st_mtime if self._audit_settings_path.is_file() else -1.0
+            )
+        except OSError:
+            self._last_settings_mtime = -1.0
+        self._audit_cache = load_audit_store(self._audit_store)
+        self._recompute_rolling_cache()
+
+    def _recompute_rolling_cache(self) -> None:
+        w = int(self.spn_risk_window.value()) if hasattr(self, "spn_risk_window") else DEFAULT_ROLLING_WINDOW
+        ordered = [
+            (r.game_id, (r.site or "unknown", r.account or "", self._speeds.get(r.game_id, "unknown")))
+            for r in self._all_records
+        ]
+        self._rolling_cache = compute_rolling_series(ordered, self._audit_cache, window=w)
 
     def _sync_account_filter(self) -> None:
         accounts = sorted({r.account for r in self._all_records if r.account})
@@ -614,10 +736,62 @@ class HistoryTab(QWidget):
     def _poll_history_file(self) -> None:
         try:
             mtime = self.history_file.stat().st_mtime if self.history_file.is_file() else -1.0
+            a_mtime = self._audit_store.stat().st_mtime if self._audit_store.is_file() else -1.0
+            s_mtime = self._audit_settings_path.stat().st_mtime if self._audit_settings_path.is_file() else -1.0
+            if s_mtime != self._last_settings_mtime:
+                self._last_settings_mtime = s_mtime
+                self._sync_settings_from_disk()
             if mtime != self._last_mtime:
                 self.refresh()
+                if self._auto_daemon is not None:
+                    self._auto_daemon.wake()
+            elif a_mtime != self._last_audit_mtime:
+                self._load_audit_cache()
+                self._render_kpis()
+                self._render_table()
         except OSError:
             pass
+
+    def _sync_settings_from_disk(self) -> None:
+        st = AutoAuditSettings.load(self._audit_settings_path)
+        self._audit_settings = st
+        self.chk_auto_audit.blockSignals(True)
+        self.chk_auto_audit.setChecked(st.enabled)
+        self.chk_auto_audit.blockSignals(False)
+        if self.spn_risk_window.value() != st.rolling_window:
+            self.spn_risk_window.blockSignals(True)
+            self.spn_risk_window.setValue(st.rolling_window)
+            self.spn_risk_window.blockSignals(False)
+            self._apply_window_headers(st.rolling_window)
+            self._recompute_rolling_cache()
+            self._render_kpis()
+            self._render_table()
+
+    def _apply_window_headers(self, w: int) -> None:
+        self.lbl_kpi_risk_title.setText(f"Human Risk ({w}g)")
+        hdr_item = self.table.horizontalHeaderItem(13)
+        if hdr_item is not None:
+            hdr_item.setText(f"Rolling ({w}g)")
+
+    def _on_auto_audit_toggled(self, checked: bool) -> None:
+        self._audit_settings.enabled = bool(checked)
+        self._audit_settings.save(self._audit_settings_path)
+        if checked and self._auto_daemon is not None:
+            self._auto_daemon.wake()
+
+    def _on_risk_window_changed(self, value: int) -> None:
+        w = max(2, int(value))
+        self._audit_settings.rolling_window = w
+        self._audit_settings.save(self._audit_settings_path)
+        self._apply_window_headers(w)
+        self._recompute_rolling_cache()
+        self._render_kpis()
+        self._render_table()
+
+    def _on_auto_audit_updated(self) -> None:
+        self._load_audit_cache()
+        self._render_kpis()
+        self._render_table()
 
     def _apply_filters(self) -> None:
         site_f = self.cmb_site.currentText()
@@ -727,6 +901,38 @@ class HistoryTab(QWidget):
             self.lbl_kpi_delta.setText("—")
             self.lbl_kpi_delta.setStyleSheet(f"color: {c['muted']};")
 
+        # Rolling Human-Likeness Risk KPI across latest game of filtered pool(s)
+        latest_snaps: List[Tuple[str, RollingRiskSnapshot]] = []
+        by_pool_recs: Dict[Tuple[str, str, str], GameRecord] = {}
+        for r in recs:
+            pkey = (r.site or "unknown", r.account or "", self._speeds.get(r.game_id, "unknown"))
+            by_pool_recs[pkey] = r
+        for (site, acct, spd), last_rec in by_pool_recs.items():
+            snap = self._rolling_cache.get(last_rec.game_id)
+            if snap is not None and snap.rolling_risk is not None:
+                latest_snaps.append((_pool_label(site, acct, spd), snap))
+
+        if latest_snaps:
+            worst_lbl, worst_snap = max(latest_snaps, key=lambda it: it[1].rolling_risk or 0.0)
+            sc = worst_snap.rolling_risk
+            assert sc is not None
+            col_hex = risk_color_hex(sc, muted=c["muted"])
+            top_tell = worst_snap.top_tells[0].label if worst_snap.top_tells else ""
+            suffix = f"  ({top_tell})" if top_tell and sc >= 45.0 else ""
+            self.lbl_kpi_risk.setText(f"{round(sc)} • {risk_tier(sc)}{suffix}")
+            self.lbl_kpi_risk.setStyleSheet(f"color: {col_hex};")
+            tip_lines = []
+            for plbl, sn in latest_snaps:
+                t_str = ", ".join(f"{t.label} ({t.z:+.1f}σ)" for t in sn.top_tells[:3]) or "clean"
+                tip_lines.append(
+                    f"{plbl}: {round(sn.rolling_risk or 0)} ({risk_tier(sn.rolling_risk)}, n={sn.window_n}/{sn.window_target}) — {t_str}"
+                )
+            self.lbl_kpi_risk.setToolTip("\n".join(tip_lines))
+        else:
+            self.lbl_kpi_risk.setText("—")
+            self.lbl_kpi_risk.setStyleSheet(f"color: {c['muted']};")
+            self.lbl_kpi_risk.setToolTip("No audited games in current filter yet.")
+
     def _render_table(self) -> None:
         self._row_records = list(reversed(self._filtered_records))
         self.table.setRowCount(len(self._row_records))
@@ -738,7 +944,7 @@ class HistoryTab(QWidget):
         }
         muted_col = QColor(COLORS["muted"])
         right_cols = {5, 6, 7, 8}
-        center_cols = {2, 3, 4, 9, 10}
+        center_cols = {2, 3, 4, 9, 10, 12, 13}
 
         for row, rec in enumerate(self._row_records):
             delta_str = f"{rec.rating_delta:+d}" if rec.rating_delta is not None else "—"
@@ -748,11 +954,36 @@ class HistoryTab(QWidget):
             else:
                 recon_status = status_label(recon.status)
                 recon_findings = findings_text(recon)
+
+            aud = self._audit_cache.get(rec.game_id)
+            snap = self._rolling_cache.get(rec.game_id)
+            if aud is not None:
+                game_risk_txt = format_risk_badge(aud.game_risk, aud.status)
+                game_risk_col = QColor(risk_color_hex(aud.game_risk, muted=COLORS["muted"]))
+                game_risk_tip = self._format_game_audit_tooltip(aud)
+            else:
+                game_risk_txt = "—"
+                game_risk_col = muted_col
+                game_risk_tip = "Not audited yet (enable Auto-Audit or click Audit Unanalysed)."
+
+            if snap is not None and snap.rolling_risk is not None:
+                roll_txt = f"{round(snap.rolling_risk)} ({risk_tier(snap.rolling_risk)})"
+                roll_col = QColor(risk_color_hex(snap.rolling_risk, muted=COLORS["muted"]))
+                roll_tip = self._format_rolling_tooltip(snap)
+            else:
+                roll_txt = "—"
+                roll_col = muted_col
+                roll_tip = "No rolling danger window computed for this row yet."
+
+            tc_disp = rec.time_control or "—"
+            if (aud is not None and aud.berserk_mode in ("self_berserk", "both_berserk")) or rec.self_berserk:
+                tc_disp = f"{aud.effective_tc if aud and aud.effective_tc else tc_disp} ⚡"
+
             vals = [
                 rec.started_dt.strftime("%Y-%m-%d %H:%M"),
                 rec.site,
                 rec.side.capitalize(),
-                rec.time_control or "—",
+                tc_disp,
                 rec.result.capitalize(),
                 str(rec.self_rating) if rec.self_rating is not None else "—",
                 delta_str,
@@ -761,6 +992,8 @@ class HistoryTab(QWidget):
                 "Caps Lock" if rec.caps_lock_used else "Bot",
                 recon_status,
                 recon_findings or ("—" if recon is not None else ""),
+                game_risk_txt,
+                roll_txt,
                 rec.url or "—",
             ]
             row_color = result_colors.get(rec.result, muted_col)
@@ -780,9 +1013,53 @@ class HistoryTab(QWidget):
                     item.setForeground(muted_col)
                 elif col in (11,) and recon is not None and recon.has_errors:
                     item.setForeground(QColor(COLORS["red"]))
-                elif col == 12 and not rec.url:
+                elif col == 12:
+                    item.setForeground(game_risk_col)
+                    item.setToolTip(game_risk_tip)
+                elif col == 13:
+                    item.setForeground(roll_col)
+                    item.setToolTip(roll_tip)
+                elif col == 14 and not rec.url:
                     item.setForeground(muted_col)
                 self.table.setItem(row, col, item)
+
+    @staticmethod
+    def _format_game_audit_tooltip(aud: GameAuditResult) -> str:
+        if aud.status != "ok" or aud.game_risk is None:
+            return f"Status: {aud.status}" + (f" — {aud.note}" if aud.note else "")
+        lines = [
+            f"Game Risk: {aud.game_risk:.1f} / 100 ({risk_tier(aud.game_risk)})",
+            f"Context: {aud.effective_tc} • {aud.berserk_mode} • self={aud.self_elo or '?'} vs opp={aud.opp_elo or '?'}",
+            f"Matched baseline cell: {aud.matched_cell} (n={aud.cell_n_units} human games, {aud.n_moves} bot moves)",
+        ]
+        if aud.family_scores:
+            fparts = [f"{k}={v:.2f}" for k, v in aud.family_scores.items()]
+            lines.append("Families: " + ", ".join(fparts))
+        if aud.top_tells:
+            lines.append("Top single-game tells:")
+            for t in aud.top_tells[:3]:
+                val = t.get("value")
+                exp = t.get("expected")
+                v_str = f" (bot {val:.3g} vs human {exp:.3g})" if isinstance(val, (int, float)) and isinstance(exp, (int, float)) else ""
+                lines.append(f"  • {t.get('label', t.get('feature'))}: z={t.get('z', 0.0):+.2f}σ{v_str}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _format_rolling_tooltip(snap: RollingRiskSnapshot) -> str:
+        if snap.rolling_risk is None:
+            return "Insufficient audited games in pool."
+        lines = [
+            f"Rolling Risk ({snap.window_n}/{snap.window_target} games in pool): {snap.rolling_risk:.1f} / 100 ({risk_tier(snap.rolling_risk)})",
+        ]
+        if snap.consistency_penalty > 0:
+            lines.append(f"Low-variance consistency penalty: +{snap.consistency_penalty:.2f}σ")
+        if snap.family_scores:
+            lines.append("Families: " + ", ".join(f"{k}={v:.2f}" for k, v in snap.family_scores.items()))
+        if snap.top_tells:
+            lines.append("Top rolling account tells (calibrated player_z):")
+            for t in snap.top_tells[:3]:
+                lines.append(f"  • {t.label}: {t.z:+.2f}σ")
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------
     # Actions
@@ -865,6 +1142,50 @@ class HistoryTab(QWidget):
                 # keep the bar briefly visible so the user sees it finish
                 QTimer.singleShot(1200, lambda: self.progress_row.setVisible(False))
 
+    def _audit_unanalysed_history(self) -> None:
+        if self._audit_batch_worker is not None and self._audit_batch_worker.is_alive():
+            return
+        if not self._all_records:
+            QMessageBox.information(self, "Audit History", "No recorded games in history yet.")
+            return
+        account = (self._get_account() or "").strip()
+        records_snap = list(self._all_records)
+        self.btn_audit_history.setEnabled(False)
+        self.progress_bar.setMaximum(max(1, len(records_snap)))
+        self.progress_bar.setValue(0)
+        self.lbl_progress.setText("Preparing human-likeness audit…")
+        self.progress_row.setVisible(True)
+
+        def _work() -> None:
+            try:
+                res = audit_records_batch(
+                    records_snap,
+                    audit_store=self._audit_store,
+                    account_hint=account,
+                    threads=1,
+                    dynamic_expand_tc=self._audit_settings.dynamic_expand_tc,
+                    on_progress=lambda d, t, lbl: self._reconcile_progress.emit(d, t, lbl),
+                )
+                self._audit_batch_finished.emit(len(res), "")
+            except Exception as exc:  # pragma: no cover
+                self._audit_batch_finished.emit(0, str(exc))
+
+        self._audit_batch_worker = threading.Thread(target=_work, name="hcp-audit-batch", daemon=True)
+        self._audit_batch_worker.start()
+
+    def _on_audit_batch_finished(self, count: int, error: str) -> None:
+        self.btn_audit_history.setEnabled(True)
+        self._load_audit_cache()
+        self._render_kpis()
+        self._render_table()
+        if error:
+            self.progress_row.setVisible(False)
+            QMessageBox.warning(self, "Audit Failed", error)
+        else:
+            self.lbl_progress.setText(f"Audited {count} game(s)")
+            self.progress_bar.setValue(self.progress_bar.maximum())
+            QTimer.singleShot(1400, lambda: self.progress_row.setVisible(False))
+
     def _open_selected_url(self) -> None:
         rec = self._selected_record()
         if rec is None:
@@ -904,6 +1225,8 @@ class HistoryTab(QWidget):
             "account",
             "side",
             "time_control",
+            "effective_tc",
+            "berserk_mode",
             "result",
             "result_source",
             "self_rating",
@@ -913,6 +1236,9 @@ class HistoryTab(QWidget):
             "caps_lock_used",
             "reconciled",
             "findings",
+            "game_risk",
+            "rolling_risk",
+            "top_tells",
             "url",
         ]
         with open(path, "w", newline="", encoding="utf-8") as fh:
@@ -925,6 +1251,15 @@ class HistoryTab(QWidget):
                 recon = self._reconcile_cache.get(rec.game_id)
                 row["reconciled"] = status_label(recon.status) if recon is not None else ""
                 row["findings"] = findings_text(recon) if recon is not None else ""
+                aud = self._audit_cache.get(rec.game_id)
+                snap = self._rolling_cache.get(rec.game_id)
+                row["effective_tc"] = aud.effective_tc if aud is not None else ""
+                row["berserk_mode"] = aud.berserk_mode if aud is not None else ""
+                row["game_risk"] = aud.game_risk if (aud is not None and aud.game_risk is not None) else ""
+                row["rolling_risk"] = snap.rolling_risk if (snap is not None and snap.rolling_risk is not None) else ""
+                row["top_tells"] = (
+                    "; ".join(f"{t.get('label')}:{t.get('z', 0):+.2f}" for t in (aud.top_tells[:3] if aud else []))
+                )
                 writer.writerow({k: row.get(k, "") for k in fieldnames})
         QMessageBox.information(
             self,
