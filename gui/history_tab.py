@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import csv
+import os
+import threading
 import time
 import webbrowser
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QPointF, Qt, QTimer
+from PySide6.QtCore import QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -28,6 +30,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -41,6 +44,15 @@ from common.game_history import (
     GameRecord,
     load_game_history,
     resolve_record_speeds,
+)
+from common.game_reconcile import (
+    STATUS_COLORS,
+    GameReconciliation,
+    findings_text,
+    load_reconcile_store,
+    reconcile_record,
+    save_reconcile_store,
+    status_label,
 )
 from gui.theme import COLORS, Card
 
@@ -339,21 +351,38 @@ class _RatingChartWidget(QWidget):
 class HistoryTab(QWidget):
     """Displays locally recorded games, rating progression, and local Chrome URLs."""
 
+    #: (done, total, label) emitted from the reconcile worker thread.
+    _reconcile_progress = Signal(int, int, str)
+    #: (results, error message) emitted when the reconcile worker finishes.
+    _reconcile_finished = Signal(object, str)
+
     def __init__(
         self,
         get_extra_profile_dirs: Callable[[], List[str]],
         history_file: Path = DEFAULT_HISTORY_FILE,
+        get_account: Optional[Callable[[], str]] = None,
+        open_reconcile_cb: Optional[Callable[[GameReconciliation], None]] = None,
+        reconcile_store: Optional[Path] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
         self.get_extra_profile_dirs = get_extra_profile_dirs
         self.history_file = history_file
+        self._get_account = get_account or (lambda: os.environ.get("HCP_ACCOUNT", "").strip())
+        self._open_reconcile_cb = open_reconcile_cb
+        self._reconcile_store = reconcile_store
 
         self._all_records: List[GameRecord] = []
         self._filtered_records: List[GameRecord] = []
         self._row_records: List[GameRecord] = []
         self._speeds: Dict[str, str] = {}
         self._last_mtime: float = -1.0
+        #: game_id -> latest reconciliation result.
+        self._reconcile_cache: Dict[str, GameReconciliation] = {}
+        self._reconcile_worker: Optional[threading.Thread] = None
+
+        self._reconcile_progress.connect(self._on_reconcile_progress)
+        self._reconcile_finished.connect(self._on_reconcile_finished)
 
         self._build_ui()
         self.refresh()
@@ -435,7 +464,34 @@ class HistoryTab(QWidget):
         btn_export.clicked.connect(self._export_csv)
         bar.addWidget(btn_export)
 
+        self.btn_reconcile = QPushButton("Reconcile Selected")
+        self.btn_reconcile.setObjectName("SmallButton")
+        self.btn_reconcile.setToolTip(
+            "Fetch the site PGN for the selected game and compare it with the bot's logs"
+        )
+        self.btn_reconcile.clicked.connect(self._reconcile_selected)
+        bar.addWidget(self.btn_reconcile)
+
         root.addLayout(bar)
+
+        # ---- Reconciliation progress (hidden unless a reconcile is running) ----
+        self.progress_row = QWidget()
+        prog_lay = QHBoxLayout(self.progress_row)
+        prog_lay.setContentsMargins(0, 0, 0, 0)
+        prog_lay.setSpacing(8)
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setMinimum(0)
+        self.progress_bar.setMaximum(1)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setFormat("%v / %m")
+        self.progress_bar.setFixedHeight(16)
+        prog_lay.addWidget(self.progress_bar, 1)
+        self.lbl_progress = QLabel("")
+        self.lbl_progress.setObjectName("MutedLabel")
+        prog_lay.addWidget(self.lbl_progress)
+        self.progress_row.setVisible(False)
+        root.addWidget(self.progress_row)
 
         # ---- KPI summary row ----
         kpi_row = QHBoxLayout()
@@ -456,7 +512,7 @@ class HistoryTab(QWidget):
         root.addWidget(chart_card)
 
         # ---- Games table ----
-        self.table = QTableWidget(0, 11)
+        self.table = QTableWidget(0, 13)
         self.table.setHorizontalHeaderLabels([
             "Date / Time",
             "Site",
@@ -468,6 +524,8 @@ class HistoryTab(QWidget):
             "Opp",
             "Moves",
             "Mode",
+            "Reconciled",
+            "Findings",
             "Game URL (double-click to open)",
         ])
         self.table.setAlternatingRowColors(True)
@@ -479,11 +537,11 @@ class HistoryTab(QWidget):
         self.table.doubleClicked.connect(lambda _idx: self._open_selected_url())
 
         hdr = self.table.horizontalHeader()
-        widths = [148, 78, 66, 68, 70, 66, 54, 66, 58, 94]
+        widths = [148, 78, 66, 68, 70, 66, 54, 66, 58, 94, 88, 120]
         for col, w in enumerate(widths):
             hdr.setSectionResizeMode(col, QHeaderView.ResizeMode.Interactive)
             self.table.setColumnWidth(col, w)
-        hdr.setSectionResizeMode(10, QHeaderView.ResizeMode.Stretch)
+        hdr.setSectionResizeMode(12, QHeaderView.ResizeMode.Stretch)
 
         root.addWidget(self.table, 1)
 
@@ -521,8 +579,16 @@ class HistoryTab(QWidget):
             extra_profile_dirs=extra_dirs,
         )
         self._speeds = resolve_record_speeds(self._all_records)
+        self._load_reconcile_cache()
         self._sync_account_filter()
         self._apply_filters()
+
+    def _load_reconcile_cache(self) -> None:
+        """(Re)load the persisted reconciliation results for the table columns."""
+        if self._reconcile_store is not None:
+            self._reconcile_cache = load_reconcile_store(self._reconcile_store)
+        else:
+            self._reconcile_cache = load_reconcile_store()
 
     def _sync_account_filter(self) -> None:
         accounts = sorted({r.account for r in self._all_records if r.account})
@@ -672,10 +738,16 @@ class HistoryTab(QWidget):
         }
         muted_col = QColor(COLORS["muted"])
         right_cols = {5, 6, 7, 8}
-        center_cols = {2, 3, 4, 9}
+        center_cols = {2, 3, 4, 9, 10}
 
         for row, rec in enumerate(self._row_records):
             delta_str = f"{rec.rating_delta:+d}" if rec.rating_delta is not None else "—"
+            recon = self._reconcile_cache.get(rec.game_id)
+            if recon is None:
+                recon_status, recon_findings = "—", ""
+            else:
+                recon_status = status_label(recon.status)
+                recon_findings = findings_text(recon)
             vals = [
                 rec.started_dt.strftime("%Y-%m-%d %H:%M"),
                 rec.site,
@@ -687,6 +759,8 @@ class HistoryTab(QWidget):
                 str(rec.opp_rating) if rec.opp_rating is not None else "—",
                 str(rec.bot_moves),
                 "Caps Lock" if rec.caps_lock_used else "Bot",
+                recon_status,
+                recon_findings or ("—" if recon is not None else ""),
                 rec.url or "—",
             ]
             row_color = result_colors.get(rec.result, muted_col)
@@ -700,7 +774,13 @@ class HistoryTab(QWidget):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
                 if col in (4, 6):
                     item.setForeground(row_color)
-                elif col == 10 and not rec.url:
+                elif col == 10 and recon is not None:
+                    item.setForeground(QColor(STATUS_COLORS.get(recon.status, COLORS["muted"])))
+                elif col == 10:
+                    item.setForeground(muted_col)
+                elif col in (11,) and recon is not None and recon.has_errors:
+                    item.setForeground(QColor(COLORS["red"]))
+                elif col == 12 and not rec.url:
                     item.setForeground(muted_col)
                 self.table.setItem(row, col, item)
 
@@ -708,11 +788,82 @@ class HistoryTab(QWidget):
     # Actions
     # ------------------------------------------------------------------
 
+    # ------------------------------------------------------------------
+    # Reconciliation actions
+    # ------------------------------------------------------------------
+
     def _selected_record(self) -> Optional[GameRecord]:
         row = self.table.currentRow()
         if 0 <= row < len(self._row_records):
             return self._row_records[row]
         return None
+
+    def _reconcile_selected(self) -> None:
+        rec = self._selected_record()
+        if rec is None:
+            QMessageBox.information(self, "Reconcile", "Select a game first.")
+            return
+        if not rec.url:
+            QMessageBox.information(
+                self, "Reconcile",
+                "This game has no matched URL, so its PGN cannot be fetched from the site.",
+            )
+            return
+        if self._reconcile_worker is not None and self._reconcile_worker.is_alive():
+            return
+        account = (self._get_account() or "").strip() or None
+        self.btn_reconcile.setEnabled(False)
+        self.progress_bar.setMaximum(2)
+        self.progress_bar.setValue(0)
+        self.lbl_progress.setText(f"Reconciling {rec.url} …")
+        self.progress_row.setVisible(True)
+
+        def _work() -> None:
+            try:
+                self._reconcile_progress.emit(0, 2, f"Fetching PGN for {rec.url}")
+                result = reconcile_record(rec, account=account)
+                self._reconcile_progress.emit(1, 2, "Comparing moves…")
+                try:
+                    if self._reconcile_store is not None:
+                        save_reconcile_store([result], self._reconcile_store)
+                    else:
+                        save_reconcile_store([result])
+                except Exception:
+                    pass
+                self._reconcile_progress.emit(2, 2, "Done")
+                self._reconcile_finished.emit([result], "")
+            except Exception as exc:  # pragma: no cover - surfaced in the UI
+                self._reconcile_finished.emit([], str(exc))
+
+        self._reconcile_worker = threading.Thread(
+            target=_work, name="hcp-reconcile-one", daemon=True)
+        self._reconcile_worker.start()
+
+    def _on_reconcile_progress(self, done: int, total: int, label: str) -> None:
+        self.progress_bar.setMaximum(max(total, 1))
+        self.progress_bar.setValue(min(done, total))
+        if label:
+            self.lbl_progress.setText(label)
+
+    def _on_reconcile_finished(self, results: object, error: str) -> None:
+        self.btn_reconcile.setEnabled(True)
+        res_list: List[GameReconciliation] = list(results) if results else []
+        for r in res_list:
+            if r.game_id:
+                self._reconcile_cache[r.game_id] = r
+        self.lbl_progress.setText("")
+        if error:
+            self.progress_row.setVisible(False)
+            QMessageBox.warning(self, "Reconcile failed", error)
+        else:
+            self._render_table()
+            if res_list:
+                r = res_list[0]
+                if self._open_reconcile_cb is not None:
+                    self._open_reconcile_cb(r)
+                self.progress_bar.setValue(self.progress_bar.maximum())
+                # keep the bar briefly visible so the user sees it finish
+                QTimer.singleShot(1200, lambda: self.progress_row.setVisible(False))
 
     def _open_selected_url(self) -> None:
         rec = self._selected_record()
@@ -760,6 +911,8 @@ class HistoryTab(QWidget):
             "opp_rating",
             "bot_moves",
             "caps_lock_used",
+            "reconciled",
+            "findings",
             "url",
         ]
         with open(path, "w", newline="", encoding="utf-8") as fh:
@@ -769,6 +922,9 @@ class HistoryTab(QWidget):
                 row = rec.to_dict()
                 row["started_at"] = rec.started_dt.isoformat(timespec="seconds")
                 row["ended_at"] = datetime.fromtimestamp(rec.ended_at).isoformat(timespec="seconds")
+                recon = self._reconcile_cache.get(rec.game_id)
+                row["reconciled"] = status_label(recon.status) if recon is not None else ""
+                row["findings"] = findings_text(recon) if recon is not None else ""
                 writer.writerow({k: row.get(k, "") for k in fieldnames})
         QMessageBox.information(
             self,

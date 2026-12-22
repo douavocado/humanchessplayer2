@@ -66,6 +66,7 @@ from gui.config import (
     resolve_python_executable,
 )
 from gui.history_tab import HistoryTab
+from gui.reconcile_tab import ReconcileTab
 from gui.process_manager import (
     LogEvent,
     ManagedProcess,
@@ -186,12 +187,18 @@ class HumanChessLauncherApp(QMainWindow):
         self.tab_play = self._build_play_tab()
         self.tab_xephyr = self._build_xephyr_tab()
         self.tab_calib = self._build_calib_tab()
-        self.tab_history = HistoryTab(get_extra_profile_dirs=self._get_chrome_profile_dirs)
+        self.tab_reconcile = ReconcileTab(get_account=self._reconcile_account)
+        self.tab_history = HistoryTab(
+            get_extra_profile_dirs=self._get_chrome_profile_dirs,
+            get_account=self._reconcile_account,
+            open_reconcile_cb=self._open_reconcile_for_game,
+        )
 
         self.tabs.addTab(self.tab_play, "Play")
         self.tabs.addTab(self.tab_xephyr, "Xephyr")
         self.tabs.addTab(self.tab_calib, "Calibration && Debug")
         self.tabs.addTab(self.tab_history, "History")
+        self.tabs.addTab(self.tab_reconcile, "Reconcile")
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         top_lay.addWidget(self.tabs, 1)
@@ -1536,11 +1543,23 @@ class HumanChessLauncherApp(QMainWindow):
         pdir = self.edt_xephyr_profile_dir.text().strip()
         return [pdir] if pdir else []
 
+    def _reconcile_account(self) -> str:
+        return os.environ.get("HCP_ACCOUNT", "").strip()
+
+    def _open_reconcile_for_game(self, rec) -> None:
+        """Jump to the Reconcile tab showing one game's result (from History)."""
+        self.tab_reconcile.show_results([rec], status=f"Reconciled {rec.url or rec.game_id}")
+        self.tabs.setCurrentWidget(self.tab_reconcile)
+
     def _on_tab_changed(self, idx: int) -> None:
         is_history = idx == 3
-        self.cmd_bar.setVisible(not is_history)
+        is_reconcile = idx == 4
+        self.cmd_bar.setVisible(not (is_history or is_reconcile))
         if is_history:
             self.tab_history.refresh()
+        if is_reconcile:
+            self.tab_reconcile._reload_sessions()
+        if is_history or is_reconcile:
             self._set_console_expanded(False)
         else:
             self._set_console_expanded(self._console_user_pref)
