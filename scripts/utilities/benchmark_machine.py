@@ -218,19 +218,25 @@ def bench_engine(quick: bool = False) -> dict:
     init_ms = (time.perf_counter() - t_init) * 1000.0
 
     try:
-        scorer = eng.human_scorers["midgame"]
         board = chess.Board(BENCH_POSITIONS[1][1])
+        # Time the installed probability model through its portable entry
+        # point (works for the legacy scorer blend and a policy net alike).
+        from engine_components.human_move_logic import _context_for
         orig_threads = torch.get_num_threads()
         candidate_threads = sorted({t for t in (1, 2, 4, orig_threads) if t <= max(1, os.cpu_count() or 1)}, reverse=True)
+
+        def _predict_once():
+            ctx = _context_for(eng, board)
+            return eng.prob_model.predict_moves(ctx)
 
         nn_results = {}
         for nth in candidate_threads:
             torch.set_num_threads(nth)
-            scorer.get_move_dic(board, san=False, top=10)  # warmup
+            _predict_once()  # warmup
             ts = []
             for _ in range(12):
                 t0 = time.perf_counter()
-                scorer.get_move_dic(board, san=False, top=10)
+                _predict_once()
                 ts.append((time.perf_counter() - t0) * 1000.0)
             nn_results[nth] = float(np.median(ts))
         torch.set_num_threads(orig_threads)

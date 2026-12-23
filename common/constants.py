@@ -29,6 +29,21 @@ MOVE_TO_WEIGHTS_OP_PTH = 'models/model_weights/piece_to_opening_weights.pth'
 MOVE_TO_WEIGHTS_TACTICS_PTH = 'models/model_weights/piece_to_defensive_tactics_weights.pth'
 ALTER_MOVE_PROB_WEIGHTS_PTH = 'models/model_weights/alter_move_prob_nn_best.pth'
 
+# --- Human move-probability model selection (engine_components/prob_models.py)
+# WHICH model turns a position into {uci: probability}. One switch for the
+# whole pipeline:
+#   "legacy"                   -> the original four MoveScorers + phase blend
+#                                 + adjust_human_prob + AlterMoveProbNN (the
+#                                 shipped baseline; bit-for-bit unchanged)
+#   "policy_m2_mixed.pt" etc.  -> a direct policy net checkpoint under
+#                                 models/model_weights/ (encoding v2, one
+#                                 forward pass, no alteration step). Any
+#                                 checkpoint trained in the research
+#                                 workspace works: copy it into
+#                                 models/model_weights/ and name it here.
+# The HCP_PROB_MODEL environment variable overrides this without an edit.
+PROB_MODEL = "legacy"
+
 # Alter move probability model constants
 WEIRD_MOVE_SD_DIC = {"opening" : 0.01,
                      "midgame" : 0.01,

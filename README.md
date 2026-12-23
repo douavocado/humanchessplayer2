@@ -26,6 +26,7 @@ un-human — including being *too consistent*, which is its own tell.
 | `auto_calibration/` | *Where things are on this screen* — fits board and UI coordinates from screenshots into a reusable profile. |
 | `chessimage/` | Screen capture, FEN extraction, clock OCR, rating OCR. |
 | `models/` | The neural networks and their weights. |
+| `engine_components/prob_models.py` | The swappable move-probability model interface (legacy scorers + alteration, or a policy net); see `docs/prob-model-interface.md`. |
 | `common/` | Shared constants, board analysis, timing formulas, utilities. |
 | `simulation/` | Offline bot-vs-bot self-play with simulated clocks — no display or mouse needed. |
 | `cheat_detection/` | Human-likeness analysis (CLI + Tkinter GUI) against a real-game baseline. |

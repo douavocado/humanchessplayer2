@@ -1,18 +1,27 @@
 """Human move-probability pipeline, extracted verbatim from engine.Engine.
 
-adjust_human_prob / get_human_probabilities produce the raw NN-derived
-candidate distribution; alter_move_prob_nn is the LIVE alteration path
-(delegates to the trained AlterMoveProbNN.forward_numpy -- this is what
-get_human_move actually calls). alter_move_probabilties is the DORMANT
-hand-crafted heuristic reference implementation, kept in sync by hand
-(see commit 00d8cd0) but not on the live call path -- the old abandoned
-engine_components tree ported *this* instead of the NN path, which was
-its single biggest divergence from production behaviour. Do not swap
-which one get_human_move calls.
+The probability model itself (position -> {uci: probability}) lives behind
+the portable interface in engine_components/prob_models.py. The functions
+here are the engine-facing glue:
 
-Fifth slice of the engine.py strangler-fig extraction (see
-testing/engine_parity/ for the regression harness). Verbatim move
-(self -> engine), no interface redesign.
+  - adjust_human_prob: the legacy probability tempering (time pressure /
+    few pieces / large winning eval). Still exposed for callers that pass a
+    raw distribution explicitly; the legacy model applies the same arithmetic
+    internally (prob_models.apply_adjust).
+  - get_human_probabilities: raw distribution from the engine's probability
+    model (`engine.prob_model.predict(ctx)`), plus the legacy adjust when
+    the model asks for it (`apply_adjust`).
+  - alter_move_prob_nn: the LIVE alteration step -- AlterMoveProbNN over the
+    raw distribution. With the legacy model this is the model's own
+    post_process stage (`model.predict_moves` runs raw -> adjust -> alter);
+    with a direct policy net there is nothing to alter and the distribution
+    is returned unchanged.
+  - alter_move_probabilties: the DORMANT hand-crafted heuristic reference
+    implementation, kept in sync by hand (see commit 00d8cd0) and not on
+    the live call path. Do not swap which one get_human_move calls.
+
+The model is chosen once, in Engine.__init__, via `prob_model` /
+common.constants.PROB_MODEL (see engine_components/prob_models.py).
 """
 import time
 
@@ -32,6 +41,7 @@ from common.board_information import (
 )
 from common.utils import flip_uci, patch_fens, extend_mate_score
 from common.search_constants import REEVAL_OPTIMISM_CAP_CP
+from engine_components import prob_models
 from common.constants import (
     WEIRD_MOVE_SD_DIC, LOWER_THRESH_SF,
     PROTECT_KING_SF, CAPTURE_EN_PRIS_SF, BREAK_PIN_SF, CAPTURE_SF,
@@ -42,6 +52,7 @@ from common.constants import (
     REPETITION_DRAW_EVAL, REPETITION_TWOFOLD_PENALTY, REPETITION_WINNING_EVAL,
     REPETITION_CLOCK_PINNED_OWN_TIME, REPETITION_CLOCK_PINNED_AHEAD_RATIO,
     REPETITION_CLOCK_PINNED_PENALTY,
+    REPETITION_FLAG_OPP_TIME, REPETITION_FLAG_AHEAD_RATIO,
     HUMAN_PROGRESS_MIN_EVAL, HUMAN_PROGRESS_SCALE_CP, PROGRESS_EVAL_TOLERANCE,
     HUMAN_PRIOR_MIN_EVAL, HUMAN_PRIOR_WEIGHT, HUMAN_PRIOR_MIN_LOG_RATIO,
 )
@@ -88,104 +99,125 @@ def adjust_human_prob(engine, move_dic, board=None):
 def _scorer_move_dic(scorer, board):
     """ Raw NN move distribution from a single MoveScorer, keyed by uci in
         `board`'s own orientation and normalised to sum to 1.
-
-        Extracted verbatim from get_human_probabilities so the same body can
-        serve both the single-scorer path and each leg of a phase blend.
     """
-    # The model has been trained to only score from the perspective of white pieces,
-    # we flip the board if it is black's turn
-    if board.turn == chess.WHITE:
-        dummy_board = board.copy()
-    else:
-        dummy_board = board.mirror()
-    _, nn_top_move_dic = scorer.get_move_dic(dummy_board, san=False, top=100)
-
-    # if we were black, we need to convert all the ucis to be flipped
-    if board.turn == chess.BLACK:
-        nn_top_move_dic = {flip_uci(k): v for k,v in nn_top_move_dic.items()}
-
-    # Normalising probabilities such that they add to 1
-    total = sum(nn_top_move_dic.values())
-    return {k: v/total for k, v in nn_top_move_dic.items()}
+    return prob_models.LegacyProbModel._scorer_move_dic(scorer, board)
 
 
-def get_human_probabilities(engine, board, game_phase, log=True):
-    """ Given a chess.Board item, returns the top move ucis along with their
-        human move probabilties, evaluated from neural network only. These bare
-        no extra tinkering methods and are purely from the neural net.
+def _context_for(engine, board, game_phase=None, prev_board=None,
+                 prev_prev_board=None, log=None, history=None,
+                 mate_threat=None):
+    """Build the MoveContext the prob models consume from engine state."""
+    input_info = getattr(engine, "input_info", None) or {}
+    fens = input_info.get("fens") or []
+    # Only borrow prev boards from the engine's FEN history when the board
+    # asked about IS the engine's current position; a look-ahead board
+    # (pondering a reply) gets its prev boards from its caller.
+    at_current = bool(fens) and fens[-1] == board.fen()
+    if at_current:
+        if prev_board is None and len(fens) >= 2:
+            prev_board = chess.Board(fens[-2])
+        if prev_prev_board is None and len(fens) >= 3:
+            prev_prev_board = chess.Board(fens[-3])
+    elif prev_board is None and len(fens) >= 2:
+        # Caller passed no prev boards for a board that is not the engine's
+        # current position (legacy call sites like debugging scripts and
+        # tests). Keep the old behaviour: prev boards are the last FENs.
+        prev_board = chess.Board(fens[-2])
+        if prev_prev_board is None and len(fens) >= 3:
+            prev_prev_board = chess.Board(fens[-3])
+    elif prev_board is not None and fens and prev_board.fen() == fens[-1]:
+        # Look-ahead one ply past the engine's current position: the board
+        # before prev_board is the engine's previous FEN. (The caller may
+        # pass prev_prev_board explicitly to override this.)
+        if prev_prev_board is None and len(fens) >= 2:
+            prev_prev_board = chess.Board(fens[-2])
+    if game_phase is None:
+        game_phase = phase_of_game(board)
+    stockfish_eval_cp = None
+    analysis = getattr(engine, "stockfish_analysis", None)
+    if analysis and input_info.get("side") is not None:
+        try:
+            side = board.turn if board.turn is not None else input_info["side"]
+            stockfish_eval_cp = extend_mate_score(
+                analysis[0]["score"].pov(side).score(mate_score=2500))
+        except Exception:
+            stockfish_eval_cp = None
+    hist = history
+    if hist is None and at_current and len(fens) >= 2:
+        hist = prob_models.position_history_from_fens(board, fens) or None
+    hist_fens = list(fens)
+    if hist is None and prev_board is not None:
+        # Look-ahead board (or a direct caller): the engine's FEN window
+        # describes the current position, not this one. Extend it with the
+        # FEN of the look-ahead board itself when prev_board is the engine's
+        # current position (or reconstruct from prev boards otherwise).
+        if fens and prev_board.fen() == fens[-1]:
+            hist_fens = fens + [board.fen()]
+        else:
+            hist_fens = []
+        if len(hist_fens) >= 2:
+            hist = prob_models.position_history_from_fens(board, hist_fens) or None
+        if hist is None:
+            hist = prob_models.history_from_prev_boards(
+                board, prev_board, prev_prev_board) or None
+    return prob_models.MoveContext(
+        board=board,
+        prev_board=prev_board,
+        prev_prev_board=prev_prev_board,
+        game_phase=game_phase,
+        hist=hist,
+        side=input_info.get("side", board.turn),
+        mood=getattr(engine, "mood", "confident"),
+        self_clock_times=input_info.get("self_clock_times"),
+        opp_clock_times=input_info.get("opp_clock_times"),
+        self_initial_time=input_info.get("self_initial_time"),
+        opp_initial_time=input_info.get("opp_initial_time"),
+        pieces_left=len(list(chess.SquareSet(board.occupied))),
+        stockfish_eval_cp=stockfish_eval_cp,
+        mate_threat=mate_threat,
+        log=log,
+    )
+
+
+def get_human_probabilities(engine, board, game_phase, log=True,
+                            prev_board=None, prev_prev_board=None):
+    """ Raw human move distribution from the engine's probability model:
+        uci -> probability, before the legacy alteration step (and with the
+        legacy adjust applied when the model asks for it).
+
+        For the legacy model this is the old phase-blend + adjust output; for
+        a direct policy net it is the network's distribution untouched.
     """
-    if log:
-        engine.log += "Getting human probabilities. \n"
-
-    # if the current side of the board is under a mate threat, then we use the defensive tactics model
-    if is_under_mate_threat(board, board.turn, engine=engine.stockfish_engine):
-        weights = {"defensive_tactics": 1.0}
+    ctx = _context_for(engine, board, game_phase=game_phase,
+                       prev_board=prev_board, prev_prev_board=prev_prev_board,
+                       log=engine.log if log else None)
+    model = engine.prob_model
+    raw = model.predict(ctx)
+    if getattr(model, "apply_adjust", False):
+        # A model that returns an un-tempered raw distribution opts in to
+        # the legacy adjust_human_prob (the legacy model does it itself in
+        # post_process). Same arithmetic, driven by the context so it works
+        # for look-ahead boards too.
+        raw = prob_models.apply_adjust(ctx, raw)
         if log:
-            engine.log += "Using defensive tactics model. \n"
-    else:
-        # Soft phase membership (see common.board_information.phase_weights).
-        # At PHASE_BRIDGE_WIDTH 0 this is one-hot on game_phase and the single
-        # scorer below is the pre-bridge path verbatim.
-        weights = phase_weights(board, hard_phase=game_phase)
-        if log:
-            if len(weights) == 1:
-                engine.log += "Using {} model. \n".format(next(iter(weights)))
-            else:
-                engine.log += "Using blended phase models: {} \n".format(
-                    ", ".join("{} {:.3f}".format(ph, w)
-                              for ph, w in sorted(weights.items())))
-
-    if len(weights) == 1:
-        nn_top_move_dic = _scorer_move_dic(engine.human_scorers[next(iter(weights))], board)
-    else:
-        # Mix the final per-move distributions, NOT the two heads separately.
-        # get_move_dic returns P_from(sq) * P_to(dest | sq); blending the heads
-        # before multiplying would invent cross terms (one phase's piece choice
-        # against the other phase's square choice) that neither model ever
-        # produced, and the product of the mixtures is not the mixture of the
-        # products.
-        per_phase = {ph: _scorer_move_dic(engine.human_scorers[ph], board)
-                     for ph in weights}
-        all_ucis = set().union(*per_phase.values())
-        nn_top_move_dic = {
-            uci: sum(w * per_phase[ph].get(uci, 0.0) for ph, w in weights.items())
-            for uci in all_ucis
-        }
-        # Each per-phase dic is already normalised, so this only corrects for
-        # get_move_dic's top-100 truncation differing between the two models.
-        # Re-sorted descending because get_move_dic's own output is, and the
-        # union above is a set: callers run the alteration net (which re-sorts)
-        # before slicing, but nothing should depend on set iteration order.
-        total = sum(nn_top_move_dic.values())
-        nn_top_move_dic = {k: v/total for k, v in
-                           sorted(nn_top_move_dic.items(), key=lambda kv: kv[1], reverse=True)}
-
-    if log:
-        log_move_dic = {board.san(chess.Move.from_uci(k)) : round(v, 5) for k,v in nn_top_move_dic.items()}
-        engine.log += "Move_dic before alteration: {} \n".format(log_move_dic)
-
-    # adjust according to time
-    nn_top_move_dic = engine.adjust_human_prob(nn_top_move_dic, board=board)
-    if log:
-        log_move_dic = {board.san(chess.Move.from_uci(k)) : round(v, 5) for k,v in nn_top_move_dic.items()}
-        engine.log += "Move_dic after normalising alteration: {} \n".format(log_move_dic)
-    return nn_top_move_dic
+            engine.log += "Move_dic after normalising alteration: {} \n".format(
+                {board.san(chess.Move.from_uci(k)): round(v, 5)
+                 for k, v in raw.items()})
+    return raw
 
 
-def alter_move_prob_nn(engine, move_dic, board, prev_board=None, prev_prev_board=None, log=True):
-    """ Given a move dictionary with move uci as key and value as their unaltered
-        probabilities, we alter the probabilties to make moves stick out more
-        (for example hanging pieces more likely to be moved etc).
-
-        Returns an altered move_dic.
+def alter_move_prob_nn(engine, move_dic, board, prev_board=None,
+                       prev_prev_board=None, log=True):
+    """ Alter a raw distribution (moves stick out more, e.g. hanging pieces
+        more likely to be moved). With the legacy model this is the
+        AlterMoveProbNN stage; with a direct policy net the distribution is
+        already the policy output and is returned unchanged.
     """
-    start = time.time()
-    altered_move_dic, log_str = engine.move_prob_altering_model.forward_numpy(move_dic, board, prev_board, prev_prev_board)
-    if log:
-        engine.log += log_str
-        engine.log += "Time taken for move prob alteration: {} seconds \n".format(time.time() - start)
-
-    return altered_move_dic
+    model = engine.prob_model
+    ctx = _context_for(engine, board, prev_board=prev_board,
+                       prev_prev_board=prev_prev_board,
+                       log=engine.log if log else None)
+    return model.post_process(ctx, move_dic)
 
 
 def alter_move_probabilties(engine, move_dic, board, prev_board=None, prev_prev_board=None, log=True):
@@ -698,6 +730,15 @@ def price_repetitions(engine, board, move_evals, log=True):
           (-REPETITION_CLOCK_PINNED_PENALTY..REPETITION_CLOCK_PINNED_PENALTY),
           so a -60cp position is no longer happy to shuffle. A clearly lost
           position still keeps its repeat (a draw is worth taking there).
+        - The mirror case: the *opponent* is low on time (opp <=
+          REPETITION_FLAG_OPP_TIME) and we hold more time than they do
+          (>= REPETITION_FLAG_AHEAD_RATIO times, a small 1.1x edge). We can
+          flag them,
+          so a threefold is not a draw to accept but the half point we are
+          trying not to give away. A move completing a threefold, a move
+          letting the opponent reply into one, and a first repeat each take
+          REPETITION_CLOCK_PINNED_PENALTY, again except from a clearly lost
+          eval (2026-12-22 Game 6: 44s vs 21s, Qf5+/Qe6 loop drawn).
 
         Returns a new {move_uci: [eval, depth_considered]} dict; the input is
         left untouched. A caller with no position_counts (the simulator, the
@@ -710,10 +751,20 @@ def price_repetitions(engine, board, move_evals, log=True):
 
     own_time = _last_clock(engine.input_info.get("self_clock_times"))
     opp_time = _last_clock(engine.input_info.get("opp_clock_times"))
+    # We are the one about to flag: a draw loop is a loss, not salvation.
     clock_pinned = (
         own_time is not None and opp_time is not None
         and own_time <= REPETITION_CLOCK_PINNED_OWN_TIME
         and opp_time >= own_time * REPETITION_CLOCK_PINNED_AHEAD_RATIO
+    )
+    # The opponent is the one about to flag. Repeating is not how you win that
+    # race: a threefold draw hands them the half point, so any repeat is
+    # priced as a loss unless the board is already clearly lost (a losing
+    # player still takes a draw where they can get one).
+    flagging = (
+        own_time is not None and opp_time is not None
+        and opp_time <= REPETITION_FLAG_OPP_TIME
+        and own_time >= opp_time * REPETITION_FLAG_AHEAD_RATIO
     )
 
     def _opponent_has_threefold_reply(after: chess.Board) -> bool:
@@ -741,18 +792,30 @@ def price_repetitions(engine, board, move_evals, log=True):
             continue
         seen = counts.get(dummy_board.epd(), 0)
         if seen >= 2:
-            priced[move_uci] = [REPETITION_DRAW_EVAL, depth_considered]
-            drawn.append(board.san(chess.Move.from_uci(move_uci)))
+            if flagging and eval_ > -REPETITION_CLOCK_PINNED_PENALTY:
+                # Flagging the opponent: this move is the third occurrence of
+                # a position. Under normal eval a draw is worth 0, but here
+                # the draw is the one thing the opponent can still get, so
+                # price it as a loss instead of taking it. Only when the
+                # position is not already clearly lost (a losing player keeps
+                # the draw).
+                priced[move_uci] = [eval_ - REPETITION_CLOCK_PINNED_PENALTY,
+                                    depth_considered]
+                clock_discouraged.append(board.san(chess.Move.from_uci(move_uci)))
+            else:
+                priced[move_uci] = [REPETITION_DRAW_EVAL, depth_considered]
+                drawn.append(board.san(chess.Move.from_uci(move_uci)))
         elif _opponent_has_threefold_reply(dummy_board) and (
-                eval_ > REPETITION_DRAW_EVAL or clock_pinned):
+                eval_ > REPETITION_DRAW_EVAL or clock_pinned or flagging):
             if eval_ > REPETITION_DRAW_EVAL:
                 # Opponent can claim a draw on their next move; from a winning
                 # position that is worth exactly a draw, not our eval.
                 priced[move_uci] = [REPETITION_DRAW_EVAL, depth_considered]
                 allowed_draw.append(board.san(chess.Move.from_uci(move_uci)))
             else:
-                # Pinned on the clock and not winning: handing the opponent a
-                # draw gives away the flag race, so price it as a loss.
+                # Pinned on the clock (or flagging the opponent) and not
+                # winning: handing the opponent a draw gives away the flag
+                # race, so price it as a loss.
                 priced[move_uci] = [eval_ - REPETITION_CLOCK_PINNED_PENALTY,
                                     depth_considered]
                 clock_discouraged.append(board.san(chess.Move.from_uci(move_uci)))
@@ -764,11 +827,20 @@ def price_repetitions(engine, board, move_evals, log=True):
             priced[move_uci] = [eval_ - REPETITION_CLOCK_PINNED_PENALTY,
                                 depth_considered]
             clock_discouraged.append(board.san(chess.Move.from_uci(move_uci)))
+        elif (seen == 1 and flagging
+              and eval_ > -REPETITION_CLOCK_PINNED_PENALTY):
+            # Flagging the opponent: a first repeat is the setup for the
+            # threefold that would hand them the draw. Discourage it too, but
+            # only when we are not clearly lost (a losing player keeps the
+            # draw).
+            priced[move_uci] = [eval_ - REPETITION_CLOCK_PINNED_PENALTY,
+                                depth_considered]
+            clock_discouraged.append(board.san(chess.Move.from_uci(move_uci)))
         else:
             priced[move_uci] = value
 
     if log and (drawn or allowed_draw or discouraged or clock_discouraged):
-        engine.log += "Repetition pricing: {} would be a threefold (priced as a draw), {} allow an immediate opponent threefold (priced as a draw), {} repeat a position once (penalised {}cp), {} clock-pinned repeats (penalised {}cp). \n".format(
+        engine.log += "Repetition pricing: {} would be a threefold (priced as a draw), {} allow an immediate opponent threefold (priced as a draw), {} repeat a position once (penalised {}cp), {} clock-pinned/flagging repeats (penalised {}cp). \n".format(
             drawn or "none", allowed_draw or "none", discouraged or "none",
             REPETITION_TWOFOLD_PENALTY, clock_discouraged or "none",
             REPETITION_CLOCK_PINNED_PENALTY)

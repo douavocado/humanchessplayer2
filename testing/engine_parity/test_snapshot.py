@@ -92,7 +92,7 @@ def _summarize_ponder_dic(ponder_dic):
     return len(ponder_dic)
 
 
-def run_scenario(scenario, seed):
+def run_scenario(scenario, seed, prob_model=None):
     """Drive one scenario through Engine and return a JSON-serialisable snapshot.
 
     Covers two layers: the three functions Step 3 of the revamp plan extracts
@@ -103,7 +103,8 @@ def run_scenario(scenario, seed):
     plan's backlog).
     """
     _seed_all(seed)
-    engine = Engine(playing_level=scenario["playing_level"], quickness=scenario["quickness"])
+    engine = Engine(playing_level=scenario["playing_level"],
+                    quickness=scenario["quickness"], prob_model=prob_model)
     try:
         engine.update_info(scenario["info_dic"])
 
@@ -184,6 +185,40 @@ def _assert_snapshot_equal(test_case, expected, actual, path=""):
 
 class TestEngineParitySnapshot(unittest.TestCase):
     """One test per (scenario, seed) pair, generated below."""
+
+
+class TestProbModelSwap(unittest.TestCase):
+    """The probability model is a swappable component: with the legacy model
+    the engine snapshot is unchanged (the parity gate above), and with a
+    direct policy net the engine still produces a legal, human-model-picked
+    move through the same make_move path (no golden values -- the policy net's
+    outputs are its own)."""
+
+    POLICY_WEIGHTS = "policy_m2_mixed.pt"
+
+    def test_policy_net_swap_makes_a_legal_move(self):
+        from common.platform_compat import REPO_ROOT
+        import os
+        if not os.path.isfile(os.path.join(
+                str(REPO_ROOT), "models", "model_weights",
+                self.POLICY_WEIGHTS)):
+            self.skipTest("policy checkpoint not present")
+        for name in ("midgame_reference", "promotion_stop_incident"):
+            with self.subTest(scenario=name):
+                seed = SEEDS[0]
+                _seed_all(seed)
+                scenario = SCENARIOS[name]
+                engine = Engine(playing_level=scenario["playing_level"],
+                                quickness=scenario["quickness"],
+                                prob_model=self.POLICY_WEIGHTS)
+                try:
+                    engine.update_info(scenario["info_dic"])
+                    result = engine.make_move(log=False, seed=seed)
+                    self.assertIn(
+                        chess.Move.from_uci(result["move_made"]),
+                        engine.current_board.legal_moves)
+                finally:
+                    engine.close_engines()
 
 
 def _make_test(name, seed):

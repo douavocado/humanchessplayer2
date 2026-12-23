@@ -16,18 +16,14 @@ import chess
 import chess.engine
 import chess.polyglot
 
-from models.models import MoveScorer, StockFishSelector
-from models.alter_move_prob_nn import AlterMoveProbNN
+from models.models import StockFishSelector
 
-from common.constants import (PATH_TO_STOCKFISH, MOVE_FROM_WEIGHTS_OP_PTH, MOVE_FROM_WEIGHTS_MID_PTH,
-                              MOVE_FROM_WEIGHTS_END_PTH, MOVE_TO_WEIGHTS_MID_PTH,
-                              MOVE_TO_WEIGHTS_END_PTH, MOVE_TO_WEIGHTS_OP_PTH,
-                              ALTER_MOVE_PROB_WEIGHTS_PTH,
+from common.constants import (PATH_TO_STOCKFISH,
                               QUICKNESS, DIFFICULTY,
                               HUMAN_EVAL_NOISE_SCALE,
-                              PATH_TO_PONDER_STOCKFISH, MOVE_FROM_WEIGHTS_TACTICS_PTH,
-                              MOVE_TO_WEIGHTS_TACTICS_PTH,
+                              PATH_TO_PONDER_STOCKFISH,
                               DEPTH_PENALTY, ZERO_DEPTH_PENALTY, CAPTURE_BONUS,
+                              PROB_MODEL,
                               OPENING_REPERTOIRE_PATH,
                               AMBIGUITY_FORCED_SNAP_DELTA, AMBIGUITY_MESSY_SNAP_DELTA,
                               OPENING_BOOK_FAST_PATH, GAME_PONDER_WIDTH_BASE,
@@ -48,7 +44,7 @@ from common.search_constants import (
 from common.utils import cap_winning_mate_score
 from common import strength_profiles
 from common.logging import get_logger, LogLevel, LegacyLoggerAdapter
-from engine_components import simple_decisions, state, mood_manager, stockfish_move_logic, human_move_logic, decision_logic, game_character, premover, ponderer, opening_book, liquidation
+from engine_components import simple_decisions, state, mood_manager, stockfish_move_logic, human_move_logic, decision_logic, game_character, premover, ponderer, opening_book, liquidation, prob_models
 
 # TODO: Intelligent premoves
 
@@ -61,7 +57,7 @@ class Engine:
         All other history related data to do with past moves etc are not handled
         in the Engine instance. They are handled in the client wrapper
     """
-    def __init__(self, playing_level:int = DIFFICULTY, log_file: Optional[str] = None, opening_book_path:str = "assets/data/Opening_books/bullet.bin", repertoire_book_path:str = OPENING_REPERTOIRE_PATH, quickness: Optional[float] = None, eval_noise_scale: Optional[float] = None, moderate_sharpness_breadth_bonus: Optional[int] = None, midgame_premove_veto_p: Optional[float] = None, opening_breadth_strength_bonus: Optional[int] = None, midgame_breadth_strength_bonus: Optional[int] = None, ambiguity_forced_snap_delta: Optional[float] = None, ambiguity_messy_snap_delta: Optional[float] = None, opening_book_fast_path: Optional[bool] = None, ponder_time_per_position: Optional[float] = None, game_ponder_width_base: Optional[float] = None, target_rating: Optional[int] = None, reeval_order: Optional[str] = None):
+    def __init__(self, playing_level:int = DIFFICULTY, log_file: Optional[str] = None, opening_book_path:str = "assets/data/Opening_books/bullet.bin", repertoire_book_path:str = OPENING_REPERTOIRE_PATH, quickness: Optional[float] = None, eval_noise_scale: Optional[float] = None, moderate_sharpness_breadth_bonus: Optional[int] = None, midgame_premove_veto_p: Optional[float] = None, opening_breadth_strength_bonus: Optional[int] = None, midgame_breadth_strength_bonus: Optional[int] = None, ambiguity_forced_snap_delta: Optional[float] = None, ambiguity_messy_snap_delta: Optional[float] = None, opening_book_fast_path: Optional[bool] = None, ponder_time_per_position: Optional[float] = None, game_ponder_width_base: Optional[float] = None, target_rating: Optional[int] = None, reeval_order: Optional[str] = None, prob_model=None):
         # Target-rating dial (common/strength_profiles.py): resolves a
         # requested playing strength to the knobs whose rating mapping has
         # actually been fitted. Precedence is
@@ -180,16 +176,21 @@ class Engine:
         self.log = LegacyLoggerAdapter(channel="engine")
         
         
-        # setting up scorers for moves
-        self.human_scorers = {
-            "opening": MoveScorer(MOVE_FROM_WEIGHTS_OP_PTH, MOVE_TO_WEIGHTS_OP_PTH),
-            "midgame": MoveScorer(MOVE_FROM_WEIGHTS_MID_PTH, MOVE_TO_WEIGHTS_MID_PTH),
-            "endgame": MoveScorer(MOVE_FROM_WEIGHTS_END_PTH, MOVE_TO_WEIGHTS_END_PTH),
-            "defensive_tactics": MoveScorer(MOVE_FROM_WEIGHTS_TACTICS_PTH, MOVE_TO_WEIGHTS_TACTICS_PTH),
-            }
         self.stockfish_scorer = StockFishSelector(PATH_TO_STOCKFISH)
         self.stockfish_engine = chess.engine.SimpleEngine.popen_uci(PATH_TO_STOCKFISH)
         self.ponder_stockfish_engine = chess.engine.SimpleEngine.popen_uci(PATH_TO_PONDER_STOCKFISH)
+        # setting up the move-probability model (single portable interface;
+        # see engine_components/prob_models.py). `prob_model` selects the
+        # implementation: None -> common.constants.PROB_MODEL (legacy
+        # baseline by default), a checkpoint name/path ending in .pt -> the
+        # direct policy net, or a ProbModel instance.
+        if prob_model is None:
+            prob_model = os.environ.get("HCP_PROB_MODEL") or PROB_MODEL
+        _prob_spec = prob_model
+        self.prob_model = prob_models.build_prob_model(
+            _prob_spec, stockfish_engine=self.stockfish_engine)
+        if hasattr(self.prob_model, "set_stockfish_engine"):
+            self.prob_model.set_stockfish_engine(self.stockfish_engine)
         # Every call against these two is wall-clock capped (not depth-capped)
         # to keep move latency low; that cap is unchanged. Threads/Hash above
         # UCI defaults just let more search happen inside the same wall time
@@ -200,12 +201,7 @@ class Engine:
         self.stockfish_analysis: Optional[list] = None
         self._stockfish_path = PATH_TO_STOCKFISH  # Store for potential engine restart
 
-        # initialise move prob altering model
-        self.move_prob_altering_model = AlterMoveProbNN()
-        self.move_prob_altering_model.load_state_dict(torch.load(ALTER_MOVE_PROB_WEIGHTS_PTH, weights_only=True))
-        self.move_prob_altering_model.eval()
-        self.move_prob_altering_model.load_params_dict()
-        
+
         # Getting opening books: repertoire_book (small, hand-curated,
         # consulted first) and opening_book (broad fallback) -- see
         # engine_components/opening_book.py.
@@ -291,12 +287,15 @@ class Engine:
         """
         return human_move_logic.adjust_human_prob(self, move_dic, board=board)
 
-    def get_human_probabilities(self, board : chess.Board, game_phase: str, log:bool = True):
-        """ Given a chess.Board item, returns the top move ucis along with their
-            human move probabilties, evaluated from neural network only. These bare
-            no extra tinkering methods and are purely from the neural net.
+    def get_human_probabilities(self, board : chess.Board, game_phase: str, log:bool = True,
+                                prev_board:Optional[chess.Board] = None, prev_prev_board:Optional[chess.Board] = None):
+        """ Raw move distribution from the installed probability model: uci ->
+            probability, before the alteration step (with the legacy adjust
+            applied if the model asks for it). For the legacy model this is
+            the old phase-blend + adjust output, bit-for-bit.
         """
-        return human_move_logic.get_human_probabilities(self, board, game_phase, log=log)
+        return human_move_logic.get_human_probabilities(self, board, game_phase, log=log,
+                                                        prev_board=prev_board, prev_prev_board=prev_prev_board)
 
     def _alter_move_prob_nn(self, move_dic : dict, board:chess.Board, prev_board:Optional[chess.Board] = None, prev_prev_board:Optional[chess.Board] = None, log:bool = True):
         """ Given a move dictionary with move uci as key and value as their unaltered
@@ -306,6 +305,28 @@ class Engine:
             Returns an altered move_dic.
         """
         return human_move_logic.alter_move_prob_nn(self, move_dic, board, prev_board=prev_board, prev_prev_board=prev_prev_board, log=log)
+
+    def get_human_move_probs(self, board: Optional[chess.Board] = None,
+                             prev_board: Optional[chess.Board] = None,
+                             prev_prev_board: Optional[chess.Board] = None,
+                             log: bool = True):
+        """ The full human move-probability distribution for `board` (default:
+        self.current_board), from the engine's probability model: uci ->
+        probability, normalised, sorted descending.
+
+        This is the portable entry point: it works the same whichever
+        model is installed (`self.prob_model`). For the engine's current
+        position the previous boards and move history come from the
+        engine's FEN history; a look-ahead position (e.g. pondering a reply)
+        is passed explicitly via prev_board/prev_prev_board, and its history
+        is reconstructed from those boards.
+        """
+        if board is None:
+            board = self.current_board
+        ctx = human_move_logic._context_for(
+            self, board, prev_board=prev_board, prev_prev_board=prev_prev_board,
+            log=self.log if log else None)
+        return self.prob_model.predict_moves(ctx)
 
     def _alter_move_probabilties(self, move_dic : dict, board:chess.Board, prev_board:Optional[chess.Board] = None, prev_prev_board:Optional[chess.Board] = None, log:bool = True):
         """ Given a move dictionary with move uci as key and value as their unaltered
@@ -347,28 +368,34 @@ class Engine:
             else:
                 self.log += "Did not find matching position in opening database. Resorting to human move. \n"
         
-        # Now get the human moves from the position and their probabilities
-        un_altered_move_dic = self.get_human_probabilities(self.current_board, game_phase)
-        
-        # In the rare case where we have not manage to find any human moves, we 
+        # Now get the human move distribution from the engine's probability
+        # model (the full path: raw -> adjust -> alteration when the model
+        # has one; a direct policy net is just its own distribution).
+        altered_move_dic = self.get_human_move_probs(self.current_board)
+        # The raw (pre-alteration) distribution is still used below by the
+        # human-prior tie-breaker: with the legacy model it is the fixed
+        # get_human_probabilities output; for other models the full output
+        # is the only distribution and stands in for it.
+        if isinstance(self.prob_model, prob_models.LegacyProbModel):
+            un_altered_move_dic = self.get_human_probabilities(self.current_board, game_phase)
+        else:
+            un_altered_move_dic = altered_move_dic
+
+        # In the rare case where we have not manage to find any human moves, we
         # substitute a computer made one
-        if len(un_altered_move_dic) == 0 or (len(list(self.current_board.legal_moves)) - len(un_altered_move_dic) > 2 and len(un_altered_move_dic) <= 3) :
+        if len(altered_move_dic) == 0 or (len(list(self.current_board.legal_moves)) - len(altered_move_dic) > 2 and len(altered_move_dic) <= 3) :
             self.log += "We have found too little human prob moves, defaulting to computer made move. \n"
             top_move = self.get_stockfish_move(log=False)
             self.log += "Decided output move from computer backup is: {} \n".format(self.current_board.san(chess.Move.from_uci(top_move)))
             return top_move
-        
-        # Now get altered_probabilities
+
+        # Previous board handed to the re-evaluation/ponder search (the
+        # position before the current one, as the old explicit block built).
         if len(self.input_info["fens"]) >= 2:
             prev_board = chess.Board(self.input_info["fens"][-2])
         else:
             prev_board = None
-        if len(self.input_info["fens"]) >= 3:
-            prev_prev_board = chess.Board(self.input_info["fens"][-3])
-        else:
-            prev_prev_board = None
-        # altered_move_dic = self._alter_move_probabilties(un_altered_move_dic, self.current_board, prev_board=prev_board, prev_prev_board=prev_prev_board)
-        altered_move_dic = self._alter_move_prob_nn(un_altered_move_dic, self.current_board, prev_board=prev_board, prev_prev_board=prev_prev_board)
+
         # Now decide how many of these top moves we shall consider for calculation
         no_root_moves = self._decide_breadth(target_time)
         self.log += "Decided search breath for current position: {}. \n".format(no_root_moves)
@@ -1092,6 +1119,12 @@ class Engine:
                 continue
             try:
                 eng.quit()
+            except Exception:
+                pass
+        prob_model = getattr(self, "prob_model", None)
+        if prob_model is not None:
+            try:
+                prob_model.close()
             except Exception:
                 pass
 

@@ -75,24 +75,23 @@ def ponder_moves(engine, board, move_ucis, search_width, prev_board=None, log=Tr
                 raise Exception("Unrecgonised outcome winner: {}".format(winner))
             continue
 
-        # Now get human probabilities of this new position
-        game_phase = phase_of_game(dummy_board)
-        un_altered_move_dic = engine.get_human_probabilities(dummy_board, game_phase, log=False)
+        # Now get human probabilities of this new position. The board is a
+        # look-ahead position (the opponent's reply), not the engine's
+        # current position, so its prev boards are passed explicitly and the
+        # engine's FEN history is not consulted; no log output for a probe.
+        if prev_board is not None:
+            prev_prev_board = prev_board.copy()
+        else:
+            prev_prev_board = None
+        altered_move_dic = engine.get_human_move_probs(
+            dummy_board, prev_board=board.copy(), prev_prev_board=prev_prev_board,
+            log=False)
         # if we discover too few moves from getting human probabilities, then
         # instead the root moves will be just the legal moves instead
-        if len(un_altered_move_dic) <= 2:
+        if len(altered_move_dic) <= 2:
             root_moves = list(dummy_board.legal_moves)
         else:
-            if prev_board is not None:
-                prev_prev_board = prev_board.copy()
-            else:
-                prev_prev_board = None
-
-            # altered_move_dic = engine._alter_move_probabilties(un_altered_move_dic, board=dummy_board, prev_board=board.copy(), prev_prev_board=prev_prev_board, log=False)
-            altered_move_dic = engine._alter_move_prob_nn(un_altered_move_dic, board=dummy_board, prev_board=board.copy(), prev_prev_board=prev_prev_board, log=False)
-
             human_move_ucis = list(altered_move_dic.keys())
-
             root_moves = [chess.Move.from_uci(x) for x in human_move_ucis[:search_width]]
 
         if use_ponder == True:
@@ -377,7 +376,8 @@ def ponder(engine, board, time_allowed, search_width, time_per_position=0.1, pre
             continue
         board_fen = dummy_board.board_fen()
         game_phase = phase_of_game(dummy_board)
-        top_human_move_dic = engine.get_human_probabilities(dummy_board, game_phase, log=False)
+        top_human_move_dic = engine.get_human_move_probs(
+            dummy_board, prev_board=board, log=False)
         if len(top_human_move_dic) <= 2:
             # No usable plausibility ranking here, and this branch does not
             # narrow to search_width either, so the tail of the list is the
@@ -388,8 +388,6 @@ def ponder(engine, board, time_allowed, search_width, time_per_position=0.1, pre
             top_human_moves = [move.uci() for move in dummy_board.legal_moves]
             random.shuffle(top_human_moves)
         else:
-            # top_human_move_dic = engine._alter_move_probabilties(top_human_move_dic, dummy_board, prev_board = board, prev_prev_board=prev_board, log= False)
-            top_human_move_dic = engine._alter_move_prob_nn(top_human_move_dic, dummy_board, prev_board = board, prev_prev_board=prev_board, log= False)
             # Never shortlist a single move: with one candidate the argmax is
             # that candidate, so re_evaluate's Stockfish call can only hand it
             # straight back and the cached reply is the NN's top pick with no
@@ -397,7 +395,7 @@ def ponder(engine, board, time_allowed, search_width, time_per_position=0.1, pre
             # logged losses this caused. The floor applies to OUR candidates
             # only -- search_width still goes to re_evaluate as no_root_moves,
             # which narrows the opponent's replies and is deliberate.
-            top_human_moves = sorted(top_human_move_dic.keys(), key=lambda x: top_human_move_dic[x], reverse=True)[:root_width]
+            top_human_moves = list(top_human_move_dic.keys())[:root_width]
 
         # Re-evaluation budget counts our candidates, so it tracks root_width
         # rather than search_width or the extra candidate cannot be reached.
