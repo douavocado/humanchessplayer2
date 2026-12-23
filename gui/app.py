@@ -60,6 +60,7 @@ from gui.config import (
     build_play_cmd,
     build_readback_test_cmd,
     build_xephyr_cmd,
+    discover_prob_models,
     discover_profiles,
     format_command,
     normalize_display,
@@ -483,16 +484,23 @@ class HumanChessLauncherApp(QMainWindow):
         self.chk_opening_fast_path = QCheckBox("Opening book fast path")
         self.chk_opening_fast_path.toggled.connect(self._on_live_instant_changed)
 
+        self.cmb_prob_model = QComboBox()
+        self.cmb_prob_model.addItems(["Default"] + discover_prob_models())
+        self.cmb_prob_model.currentIndexChanged.connect(self._on_live_instant_changed)
+
         ag.addWidget(_field_label("Re-eval Order"), 0, 0)
         ag.addWidget(self.cmb_reeval_order, 0, 1)
         ag.addWidget(_field_label("Breadth Bonus"), 0, 2)
         ag.addWidget(self.edt_breadth_bonus, 0, 3)
 
-        ag.addWidget(_field_label("Log Level"), 1, 0)
-        ag.addWidget(self.cmb_log_level, 1, 1)
-        ag.addWidget(self.chk_verbose, 1, 2, 1, 2)
+        ag.addWidget(_field_label("Move Model"), 1, 0)
+        ag.addWidget(self.cmb_prob_model, 1, 1, 1, 3)
 
-        ag.addWidget(self.chk_opening_fast_path, 2, 0, 1, 4)
+        ag.addWidget(_field_label("Log Level"), 2, 0)
+        ag.addWidget(self.cmb_log_level, 2, 1)
+        ag.addWidget(self.chk_verbose, 2, 2, 1, 2)
+
+        ag.addWidget(self.chk_opening_fast_path, 3, 0, 1, 4)
 
         self.adv_section.content_layout.addLayout(ag)
         right_card.body.addWidget(self.adv_section)
@@ -1124,6 +1132,7 @@ class HumanChessLauncherApp(QMainWindow):
         self._set_combo_text(self.cmb_target_rating, c.target_rating or "Default")
         self.chk_opening_fast_path.setChecked(c.opening_book_fast_path)
         self._set_combo_text(self.cmb_reeval_order, c.reeval_order or "Default")
+        self._set_combo_text(self.cmb_prob_model, c.prob_model or "Default")
         self.edt_breadth_bonus.setText(c.midgame_breadth_bonus)
         self._set_combo_text(self.cmb_log_level, c.log_level or "PERF")
         self.chk_verbose.setChecked(c.verbose)
@@ -1161,6 +1170,7 @@ class HumanChessLauncherApp(QMainWindow):
     def _collect_config(self) -> LauncherConfig:
         rating = self.cmb_target_rating.currentText().strip()
         reeval = self.cmb_reeval_order.currentText().strip()
+        prob_model = self.cmb_prob_model.currentText().strip()
         play_prof = self.cmb_play_profile.currentText().strip()
         if play_prof.startswith("<"):
             play_prof = ""
@@ -1196,6 +1206,7 @@ class HumanChessLauncherApp(QMainWindow):
             target_rating="" if rating == "Default" else rating,
             opening_book_fast_path=self.chk_opening_fast_path.isChecked(),
             reeval_order="" if reeval == "Default" else reeval,
+            prob_model="" if prob_model == "Default" else prob_model,
             midgame_breadth_bonus=self.edt_breadth_bonus.text().strip(),
             log_level=self.cmb_log_level.currentText().strip() or "PERF",
             verbose=self.chk_verbose.isChecked(),
@@ -1367,6 +1378,7 @@ class HumanChessLauncherApp(QMainWindow):
         self.edt_mouse_quickness.clear()
         self.cmb_target_rating.setCurrentText("Default")
         self.cmb_reeval_order.setCurrentText("Default")
+        self.cmb_prob_model.setCurrentText("Default")
         self.edt_breadth_bonus.clear()
         self.chk_opening_fast_path.setChecked(False)
         self._update_command_preview()
@@ -1418,8 +1430,10 @@ class HumanChessLauncherApp(QMainWindow):
         rating_raw = self.cmb_target_rating.currentText().strip()
         target_rating = None if (not rating_raw or rating_raw == "Default") else int(rating_raw)
         reeval_raw = self.cmb_reeval_order.currentText().strip()
+        prob_raw = self.cmb_prob_model.currentText().strip()
         return {
             "difficulty": _opt_int(self.edt_difficulty.text(), "Difficulty", positive=True),
+            "prob_model": None if (not prob_raw or prob_raw == "Default") else prob_raw,
             "quickness": _opt_float(self.edt_quickness.text(), "Quickness", positive=True),
             "mouse_quickness": _opt_float(self.edt_mouse_quickness.text(), "Mouse speed", positive=True),
             "target_rating": target_rating,

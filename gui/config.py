@@ -13,6 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CALIBRATIONS_DIR = REPO_ROOT / "auto_calibration" / "calibrations"
 OFFLINE_SCREENSHOTS_DIR = REPO_ROOT / "auto_calibration" / "offline_screenshots"
 XEPHYR_SCRIPT = REPO_ROOT / "scripts" / "utilities" / "xephyr_session.sh"
+MODEL_WEIGHTS_DIR = REPO_ROOT / "models" / "model_weights"
 DEFAULT_CONFIG_PATH = Path.home() / ".config" / "humanchessplayer" / "launcher.json"
 
 SITE_URLS = {
@@ -71,6 +72,7 @@ class LauncherConfig:
     opening_book_fast_path: bool = False
     reeval_order: str = ""  # "" | "human" | "random" | "eval"
     midgame_breadth_bonus: str = ""
+    prob_model: str = ""  # "" = default (legacy) | checkpoint filename
 
     # Logging & Audio
     log_level: str = "PERF"
@@ -311,6 +313,9 @@ def build_play_cmd(python_exe: str, cfg: LauncherConfig) -> Tuple[List[str], Dic
     if cfg.reeval_order.strip():
         cmd.extend(["--reeval-order", cfg.reeval_order.strip()])
 
+    if cfg.prob_model.strip():
+        cmd.extend(["--prob-model", cfg.prob_model.strip()])
+
     breadth = _parse_optional_int(cfg.midgame_breadth_bonus, "Midgame breadth bonus")
     if breadth is not None:
         cmd.extend(["--midgame-breadth-bonus", str(breadth)])
@@ -435,3 +440,14 @@ def format_command(cmd: List[str], env_overrides: Optional[Dict[str, str]] = Non
             parts.append(f"{key}={shlex.quote(val)}")
     parts.extend(shlex.quote(arg) for arg in cmd)
     return " ".join(parts)
+
+
+def discover_prob_models(weights_dir: Path = MODEL_WEIGHTS_DIR) -> List[str]:
+    """Return the policy-net checkpoint filenames under models/model_weights/.
+
+    Used by the launcher's Move Model selector; the engine accepts a bare
+    filename from this list as --prob-model.
+    """
+    if not weights_dir.is_dir():
+        return []
+    return sorted(p.name for p in weights_dir.glob("policy_*.pt"))

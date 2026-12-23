@@ -309,6 +309,25 @@ class TestPolicyModelInEngine(unittest.TestCase):
         self.assertEqual(list(probs.values()),
                          sorted(probs.values(), reverse=True))
 
+    def test_set_prob_model_swaps_at_runtime(self):
+        # live swap from the Control Centre (apply_live_params -> this)
+        self.engine.input_info["side"] = chess.BLACK
+        self.engine.input_info["fens"] = [HIST_FEN, PREV_FEN, MIDGAME_FEN]
+        try:
+            desc = self.engine.set_prob_model("legacy")
+            self.assertIn("legacy", desc)
+            self.assertIsInstance(self.engine.prob_model, LegacyProbModel)
+            board = chess.Board(MIDGAME_FEN)
+            legal = {m.uci() for m in board.legal_moves}
+            probs = self.engine.get_human_move_probs(board, log=False)
+            self.assertEqual(set(probs), legal)
+            desc2 = self.engine.set_prob_model("policy_m2_mixed.pt")
+            self.assertIn("policy_m2_mixed.pt", desc2)
+            self.assertIsInstance(self.engine.prob_model, PolicyNetProbModel)
+        finally:
+            # leave the class fixture's engine on the policy model
+            self.engine.set_prob_model("policy_m2_mixed.pt")
+
     def test_make_move_uses_policy_model(self):
         import random
 

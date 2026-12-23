@@ -346,6 +346,30 @@ class Engine:
             log=self.log if log else None)
         return self.prob_model.distributions(ctx)
 
+    def set_prob_model(self, spec):
+        """Swap the move-probability model at runtime (live-parameter update
+        from the Control Centre GUI). `spec` is anything `build_prob_model`
+        accepts: "legacy", a checkpoint filename, or a ProbModel instance.
+
+        Returns the new model's describe() string. The previous model is
+        closed. Takes effect on the next `get_human_move_probs` call; a
+        move already being computed completes with the old model."""
+        old = getattr(self, "prob_model", None)
+        new_model = prob_models.build_prob_model(
+            spec, stockfish_engine=getattr(self, "stockfish_engine", None))
+        if hasattr(new_model, "set_stockfish_engine"):
+            new_model.set_stockfish_engine(getattr(self, "stockfish_engine", None))
+        self.prob_model = new_model
+        if old is not None and old is not new_model:
+            try:
+                old.close()
+            except Exception:
+                pass
+        if getattr(self, "log", None) is not None:
+            self.log += "Switched move-probability model: {} \n".format(
+                self.prob_model.describe())
+        return self.prob_model.describe()
+
     def _alter_move_probabilties(self, move_dic : dict, board:chess.Board, prev_board:Optional[chess.Board] = None, prev_prev_board:Optional[chess.Board] = None, log:bool = True):
         """ Given a move dictionary with move uci as key and value as their unaltered
             probabilities, we alter the probabilties to make moves stick out more

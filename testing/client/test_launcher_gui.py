@@ -46,6 +46,7 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
                 opening_book_fast_path=True,
                 reeval_order="eval",
                 midgame_breadth_bonus="2",
+                prob_model="policy_m2_mixed.pt",
             )
             original.save(cfg_path)
             loaded = LauncherConfig.load(cfg_path)
@@ -55,6 +56,15 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
         self.assertEqual(normalize_display("2"), ":2")
         self.assertEqual(normalize_display(":2"), ":2")
         self.assertEqual(normalize_display("  "), ":2")
+
+    def test_discover_prob_models_lists_policy_checkpoints(self) -> None:
+        from gui.config import discover_prob_models
+        names = discover_prob_models()
+        self.assertIn("policy_m2_mixed.pt", names)
+        self.assertTrue(all(n.endswith(".pt") for n in names))
+        cfg = LauncherConfig(prob_model="")
+        cmd, _ = build_play_cmd("venv/bin/python", cfg)
+        self.assertNotIn("--prob-model", cmd)
 
     def test_discover_profiles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -136,6 +146,7 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
             opening_book_fast_path=True,
             reeval_order="human",
             midgame_breadth_bonus="1",
+            prob_model="policy_m2_mixed.pt",
             log_level="DEBUG",
             verbose=True,
         )
@@ -156,6 +167,8 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
         self.assertIn("--opening-book-fast-path", cmd)
         self.assertIn("--target-rating", cmd)
         self.assertIn("2700", cmd)
+        self.assertIn("--prob-model", cmd)
+        self.assertEqual(cmd[cmd.index("--prob-model") + 1], "policy_m2_mixed.pt")
 
         casual_auto = LauncherConfig(arena=False, auto_start=True)
         auto_cmd, _ = build_play_cmd("venv/bin/python", casual_auto)

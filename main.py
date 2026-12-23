@@ -97,6 +97,11 @@ parser.add_argument("--reeval-order", choices=("random", "human", "eval"),
                          "there is not time for all of them (default "
                          "common.search_constants.REEVAL_ORDER). 'eval' is a "
                          "strength setting: +0.021 t1, but by playing better")
+parser.add_argument("--prob-model", default=None,
+                    help="Move-probability model: 'legacy' (the original "
+                         "phase-scorer blend + alteration, default) or a "
+                         "policy checkpoint name in models/model_weights/ "
+                         "(e.g. policy_m2_mixed.pt)")
 parser.add_argument("--midgame-breadth-bonus", type=int, default=None,
                     help="Extra midgame search breadth (default "
                          "common.search_constants."
@@ -184,6 +189,10 @@ if args.reeval_order is not None:
 if args.midgame_breadth_bonus is not None:
     import common.search_constants as _search_constants
     _search_constants.MIDGAME_BREADTH_STRENGTH_BONUS = args.midgame_breadth_bonus
+if args.prob_model is not None:
+    constants.PROB_MODEL = args.prob_model
+    # The env var would otherwise shadow the explicit CLI flag in Engine.
+    os.environ.pop("HCP_PROB_MODEL", None)
 
 # Configure which calibration file should be used BEFORE importing gameplay modules.
 # This is picked up by auto_calibration.config.get_config() and thus by chessimage/image_scrape_utils.

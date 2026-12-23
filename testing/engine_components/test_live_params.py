@@ -31,6 +31,14 @@ class _DummyLogger:
         self.messages.append(msg)
 
 
+class _DummyProbModel:
+    def __init__(self, name):
+        self.name = name
+
+    def describe(self):
+        return self.name
+
+
 class _DummyEngine:
     def __init__(self):
         self.playing_level = 3
@@ -41,6 +49,13 @@ class _DummyEngine:
         self.midgame_breadth_strength_bonus = 0
         self.opening_book_fast_path = False
         self.book_fast_move = "e2e4"
+        self.prob_model = _DummyProbModel("legacy")
+        self.prob_model_swaps = []
+
+    def set_prob_model(self, spec):
+        self.prob_model_swaps.append(spec)
+        self.prob_model = _DummyProbModel(str(spec))
+        return self.prob_model.describe()
 
 
 class TestApplyLiveParams(unittest.TestCase):
@@ -192,6 +207,34 @@ class TestApplyLiveParams(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 apply_live_params(bad, engine=self.engine, logger=self.logger, defaults=self.defaults)
+
+    def test_prob_model_swaps_engine_model(self):
+        saved = constants.PROB_MODEL
+        try:
+            changes = apply_live_params(
+                {"prob_model": "policy_m2_mixed.pt"},
+                engine=self.engine, mp_module=self.mp, logger=self.logger,
+                defaults=self.defaults)
+            self.assertEqual(self.engine.prob_model_swaps, ["policy_m2_mixed.pt"])
+            self.assertEqual(self.engine.prob_model.describe(), "policy_m2_mixed.pt")
+            self.assertIn("prob_model=policy_m2_mixed.pt", changes)
+            self.assertEqual(constants.PROB_MODEL, "policy_m2_mixed.pt")
+        finally:
+            constants.PROB_MODEL = saved
+
+    def test_prob_model_none_reverts_to_default(self):
+        saved = constants.PROB_MODEL
+        try:
+            self.engine.set_prob_model("policy_m2_mixed.pt")
+            defaults = dict(self.defaults, prob_model="legacy")
+            changes = apply_live_params(
+                {"prob_model": None}, engine=self.engine, mp_module=self.mp,
+                logger=self.logger, defaults=defaults)
+            self.assertEqual(self.engine.prob_model_swaps,
+                             ["policy_m2_mixed.pt", "legacy"])
+            self.assertIn("prob_model=legacy", changes)
+        finally:
+            constants.PROB_MODEL = saved
 
 
 class TestStdinListenerAndManagedProcessPipe(unittest.TestCase):

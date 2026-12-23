@@ -41,6 +41,7 @@ def capture_defaults() -> Dict[str, Any]:
         "reeval_order": search_constants.REEVAL_ORDER,
         "midgame_breadth_bonus": search_constants.MIDGAME_BREADTH_STRENGTH_BONUS,
         "opening_book_fast_path": constants.OPENING_BOOK_FAST_PATH,
+        "prob_model": constants.PROB_MODEL,
         "sounds_enabled": platform_compat.is_sounds_enabled(),
     }
 
@@ -166,6 +167,19 @@ def apply_live_params(
             if not val_ob:
                 engine.book_fast_move = None
             changes.append(f"opening_book_fast_path={val_ob}")
+
+    # 6b. Move-probability model -> engine.set_prob_model
+    if "prob_model" in params:
+        raw_pm = params["prob_model"]
+        val_pm = str(defs.get("prob_model", "legacy")) if raw_pm is None else str(raw_pm).strip()
+        if not val_pm:
+            val_pm = str(defs.get("prob_model", "legacy"))
+        constants.PROB_MODEL = val_pm
+        if engine is not None:
+            old_desc = getattr(getattr(engine, "prob_model", None), "describe", lambda: None)()
+            new_desc = engine.set_prob_model(val_pm)
+            if new_desc != old_desc:
+                changes.append(f"prob_model={new_desc}")
 
     # 7. Log level -> logger._client.min_level & logger._engine.min_level
     if "log_level" in params and logger is not None:
