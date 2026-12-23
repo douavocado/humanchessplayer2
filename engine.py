@@ -230,6 +230,11 @@ class Engine:
         # answer, >= 2 = several tries). Read off the same scan, so it costs
         # nothing extra; splits the intuition snap gate. None if unavailable.
         self.ambiguity: Optional[int] = None
+        # Human move-probability distribution computed during get_human_move()
+        # (single distribution for policy_m2_mixed.pt; final altered map for
+        # legacy), reused for forward-causal complexity timing at zero extra
+        # inference cost. Reset at the start of every make_move().
+        self.last_move_probs: Optional[dict] = None
         # Per-game character (see _sample_game_character): one draw per game
         # each, resampled at every game boundary, None until the first
         # update_info. game_pace_sf scales every base think time in
@@ -314,10 +319,17 @@ class Engine:
         """
         return human_move_logic.alter_move_prob_nn(self, move_dic, board, prev_board=prev_board, prev_prev_board=prev_prev_board, log=log)
 
+    def current_fen_chain(self) -> list:
+        """Longest known FEN chain (oldest -> newest) ending at the engine's
+        current position: the per-game memory when it extends the client
+        window (see human_move_logic.current_fen_chain)."""
+        return human_move_logic.current_fen_chain(self)
+
     def get_human_move_probs(self, board: Optional[chess.Board] = None,
                              prev_board: Optional[chess.Board] = None,
                              prev_prev_board: Optional[chess.Board] = None,
-                             log: bool = True):
+                             log: bool = True,
+                             fens_chain: Optional[list] = None):
         """ The full human move-probability distribution for `board` (default:
         self.current_board), from the engine's probability model: uci ->
         probability, normalised, sorted descending.
@@ -326,20 +338,23 @@ class Engine:
         model is installed (`self.prob_model`). For the engine's current
         position the previous boards and move history come from the
         engine's FEN history; a look-ahead position (e.g. pondering a reply)
-        is passed explicitly via prev_board/prev_prev_board, and its history
-        is reconstructed from those boards.
+        is passed explicitly via prev_board/prev_prev_board and, when the
+        re-evaluation / ponder traversal has one, via `fens_chain` (a FEN
+        chain oldest -> newest ending at `board`), so the node sees the same
+        multi-move history the root does.
         """
         if board is None:
             board = self.current_board
         ctx = human_move_logic._context_for(
             self, board, prev_board=prev_board, prev_prev_board=prev_prev_board,
-            log=self.log if log else None)
+            log=self.log if log else None, fens_chain=fens_chain)
         return self.prob_model.predict_moves(ctx)
 
     def get_human_move_dists(self, board: Optional[chess.Board] = None,
                              prev_board: Optional[chess.Board] = None,
                              prev_prev_board: Optional[chess.Board] = None,
-                             log: bool = True):
+                             log: bool = True,
+                             fens_chain: Optional[list] = None):
         """ (final, prior) human-move distributions for `board` in one model
         pass. `final` is what the engine selects candidates from; `prior` is
         the model's prior_distribution (the human-prior tie-breaker's input;
@@ -348,7 +363,7 @@ class Engine:
             board = self.current_board
         ctx = human_move_logic._context_for(
             self, board, prev_board=prev_board, prev_prev_board=prev_prev_board,
-            log=self.log if log else None)
+            log=self.log if log else None, fens_chain=fens_chain)
         return self.prob_model.distributions(ctx)
 
     def set_prob_model(self, spec):
@@ -424,6 +439,7 @@ class Engine:
         # same single distribution).
         altered_move_dic, un_altered_move_dic = self.get_human_move_dists(
             self.current_board)
+        self.last_move_probs = altered_move_dic
 
         # In the rare case where we have not manage to find any human moves, we
         # substitute a computer made one
@@ -513,7 +529,7 @@ class Engine:
         self.log += "Re-evaluating moves: {} ({} order) with depth {} with time allowed {} \n".format(san_re_evaluate_moves, self.reeval_order, depth, time_allowed)
         # Targeted console output
         print(f"[ENGINE] Re-evaluating moves: {san_re_evaluate_moves} with depth {depth}")
-        re_evaluations_dic = self._re_evaluate(self.current_board, re_evaluate_moves, no_root_moves, depth=depth, prev_board=prev_board, limit=[depth*no_root_moves, time_allowed])
+        re_evaluations_dic = self._re_evaluate(self.current_board, re_evaluate_moves, no_root_moves, depth=depth, prev_board=prev_board, limit=[depth*no_root_moves, time_allowed], fens_chain=self.current_fen_chain())
         san_re_evaluations_dic = {self.current_board.san(chess.Move.from_uci(k)):v for k,v in re_evaluations_dic.items()}
         self.log += "Re-evaluated evals with depth considered statistics are: {} \n".format(san_re_evaluations_dic)
         # some evals in re_evaluations_dic may be None if we didn't have time to consider them. Filter these out
@@ -657,7 +673,7 @@ class Engine:
         self.log += "Decided output move from human move function: {} \n".format(self.current_board.san(chess.Move.from_uci(top_move)))
         return top_move
     
-    def _ponder_moves(self, board:chess.Board, move_ucis: list, search_width:int, prev_board: Optional[chess.Board] = None, log:bool = True, use_ponder:bool=False):
+    def _ponder_moves(self, board:chess.Board, move_ucis: list, search_width:int, prev_board: Optional[chess.Board] = None, log:bool = True, use_ponder:bool=False, fens_chain: Optional[list] = None):
         """ We ponder on the given board position, and consider the moves given by the list
             of move_ucis. We again use human probabilities to narrow our search width.
 
@@ -666,25 +682,29 @@ class Engine:
                 value: [move uci of response, eval of response]
             eval of response is given from the perspective of ourselves.
         """
-        return ponderer.ponder_moves(self, board, move_ucis, search_width, prev_board=prev_board, log=log, use_ponder=use_ponder)
+        return ponderer.ponder_moves(self, board, move_ucis, search_width, prev_board=prev_board, log=log, use_ponder=use_ponder, fens_chain=fens_chain)
 
-    def _recursive_ponder(self, board: chess.Board, move_uci : str, no_root_moves, depth: int, prev_board: Optional[chess.Board] = None, limit = None, use_ponder:bool= False):
+    def _recursive_ponder(self, board: chess.Board, move_uci : str, no_root_moves, depth: int, prev_board: Optional[chess.Board] = None, limit = None, use_ponder:bool= False, fens_chain: Optional[list] = None):
         """ Recursive function for getting evaluations during pondering.
 
             Returns [move_uci eval, depth_considered]
             If limit is None, then depth_considered is None. If there are time limit
             constraints, then depth_considered is the depth that move_uci has been considered.
         """
-        return ponderer.recursive_ponder(self, board, move_uci, no_root_moves, depth, prev_board=prev_board, limit=limit, use_ponder=use_ponder)
+        return ponderer.recursive_ponder(self, board, move_uci, no_root_moves, depth, prev_board=prev_board, limit=limit, use_ponder=use_ponder, fens_chain=fens_chain)
 
-    def _re_evaluate(self, board:chess.Board, re_evaluate_moves: list, no_root_moves: int, depth:int = 0, prev_board:Optional[chess.Board] = None, limit=None, use_ponder:bool=False):
+    def _re_evaluate(self, board:chess.Board, re_evaluate_moves: list, no_root_moves: int, depth:int = 0, prev_board:Optional[chess.Board] = None, limit=None, use_ponder:bool=False, fens_chain: Optional[list] = None):
         """ Given a list of move_ucis, apply them to the current board and re_evaluate
             them using top human_moves only. This gives a non_accurate evaluation
             and simulates human foresight not being exhaustive.
 
+            `fens_chain` (optional) is the FEN chain oldest -> newest ending at
+            `board`; it is threaded through the re-evaluation tree so each
+            look-ahead node sees the root's move history / previous boards.
+
             Returns a dictionary with key move_uci and value the evaluation (from our pov)
         """
-        return ponderer.re_evaluate(self, board, re_evaluate_moves, no_root_moves, depth=depth, prev_board=prev_board, limit=limit, use_ponder=use_ponder)
+        return ponderer.re_evaluate(self, board, re_evaluate_moves, no_root_moves, depth=depth, prev_board=prev_board, limit=limit, use_ponder=use_ponder, fens_chain=fens_chain)
 
     def _sample_game_character(self):
         """ Draws this game's character multipliers -- game-to-game variation
@@ -881,7 +901,7 @@ class Engine:
         """
         return ponderer.stockfish_ponder(self, board, time_allowed, ponder_width, use_ponder=use_ponder, root_moves=root_moves)
 
-    def ponder(self, board: chess.Board, time_allowed : float, search_width : int, time_per_position : float = 0.1, prev_board:Optional[chess.Board] = None, ponder_width: Optional[int] = None, use_ponder:bool=False):
+    def ponder(self, board: chess.Board, time_allowed : float, search_width : int, time_per_position : float = 0.1, prev_board:Optional[chess.Board] = None, ponder_width: Optional[int] = None, use_ponder:bool=False, fens_chain: Optional[list] = None):
         """ Given a board position that is not our (side) turn, we ponder possible moves
             and return a dictionary which has key board_fen (so position only), and value uci in response.
             Time allowed represents how much we may ponder. Time per position is roughly
@@ -889,7 +909,7 @@ class Engine:
 
             Returns a dictionary with key board_fen and value move_uci response
         """
-        return ponderer.ponder(self, board, time_allowed, search_width, time_per_position=time_per_position, prev_board=prev_board, ponder_width=ponder_width, use_ponder=use_ponder)
+        return ponderer.ponder(self, board, time_allowed, search_width, time_per_position=time_per_position, prev_board=prev_board, ponder_width=ponder_width, use_ponder=use_ponder, fens_chain=fens_chain)
 
     def _check_opp_blunder(self):
         """ Check from last couple of positions whether opponent has made a blunder on the
@@ -924,6 +944,7 @@ class Engine:
             self._write_log()
         
         move_start = time.time()
+        self.last_move_probs = None
         return_dic: dict[str, Any] = {}
         self.log += "Make move function called. \n"
 
@@ -1095,7 +1116,7 @@ class Engine:
         if time_left > time_per_position*search_width * 1.15:
             self.log += "Have enough time to ponder for he next position. Time taken so far: {} \n".format(time_spent)
             ponder_start = time.time()
-            ponder_dic = self.ponder(after_board, time_left/1.15, search_width, time_per_position=time_per_position, prev_board=self.current_board.copy())
+            ponder_dic = self.ponder(after_board, time_left/1.15, search_width, time_per_position=time_per_position, prev_board=self.current_board.copy(), fens_chain=self.current_fen_chain() + [after_board.fen()])
             ponder_end = time.time()
             self.log += "Took {} seconds for pondering. \n".format(ponder_end - ponder_start)
         elif own_time > FAST_PONDER_MIN_CLOCK and (self.game_ponder_width or 0) > FAST_PONDER_WIDTH_OFFSET:

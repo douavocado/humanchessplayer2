@@ -103,28 +103,54 @@ def _scorer_move_dic(scorer, board):
     return prob_models.LegacyProbModel._scorer_move_dic(scorer, board)
 
 
+def _same_position(fen_a, fen_b):
+    """True when two FENs describe the same placement and side to move
+    (move numbers, clocks and castling field are ignored)."""
+    try:
+        a = chess.Board(fen_a)
+        b = chess.Board(fen_b)
+    except ValueError:
+        return False
+    return a.board_fen() == b.board_fen() and a.turn == b.turn
+
+
+def current_fen_chain(engine, board=None):
+    """The longest FEN chain known for the engine's current position.
+
+    `state.update_info` remembers the longest legally-linked chain seen this
+    game in `engine._fen_history` (surviving a client-side history wipe);
+    the client's window `input_info["fens"]` is the fallback. Returned only
+    when it ends at `board` (default: engine.current_board); otherwise the
+    plain window is returned as-is so look-ahead callers can extend it.
+    """
+    input_info = getattr(engine, "input_info", None) or {}
+    fens = list(input_info.get("fens") or [])
+    remembered = list(getattr(engine, "_fen_history", None) or [])
+    if not board:
+        board = getattr(engine, "current_board", None)
+    if (len(remembered) > len(fens) and fens and board is not None
+            and _same_position(remembered[-1], board.fen())):
+        return remembered
+    return fens
+
+
 def _context_for(engine, board, game_phase=None, prev_board=None,
                  prev_prev_board=None, log=None, history=None,
-                 mate_threat=None):
-    """Build the MoveContext the prob models consume from engine state."""
+                 mate_threat=None, fens_chain=None):
+    """Build the MoveContext the prob models consume from engine state.
+
+    `fens_chain` is an explicit FEN chain (oldest -> newest) ending at
+    `board` for a look-ahead node in the re-evaluation / ponder tree. It
+    replaces the engine's current-position window for deriving prev boards
+    and move history, so search nodes see the same history the root does
+    (the traversal appends each pushed board to the root chain). When None
+    the engine's window (or `_fen_history`, see current_fen_chain) is used.
+    """
     input_info = getattr(engine, "input_info", None) or {}
-    fens = input_info.get("fens") or []
-    # The engine remembers the longest FEN chain it has seen this game
-    # (state.update_info), so a client-side history wipe does not strip the
-    # policy-net models of their recent-move / previous-board context. Use
-    # it only when it extends the current window and ends at the same
-    # position (a look-ahead board still gets its own explicit boards).
-    remembered = getattr(engine, "_fen_history", None) or []
-    if len(remembered) > len(fens) and fens:
-        try:
-            same = (chess.Board(remembered[-1]).board_fen()
-                    == chess.Board(fens[-1]).board_fen()
-                    and chess.Board(remembered[-1]).turn
-                    == chess.Board(fens[-1]).turn)
-        except ValueError:
-            same = False
-        if same:
-            fens = remembered
+    if fens_chain:
+        fens = list(fens_chain)
+    else:
+        fens = current_fen_chain(engine, board=board)
     # Only borrow prev boards from the engine's FEN history when the board
     # asked about IS the engine's current position; a look-ahead board
     # (pondering a reply) gets its prev boards from its caller.
@@ -167,7 +193,10 @@ def _context_for(engine, board, game_phase=None, prev_board=None,
         # describes the current position, not this one. Extend it with the
         # FEN of the look-ahead board itself when prev_board is the engine's
         # current position (or reconstruct from prev boards otherwise).
-        if fens and prev_board.fen() == fens[-1]:
+        if fens_chain and fens:
+            # explicit chain for this exact node: walk it back from `board`
+            hist_fens = fens
+        elif fens and prev_board.fen() == fens[-1]:
             hist_fens = fens + [board.fen()]
         else:
             hist_fens = []
