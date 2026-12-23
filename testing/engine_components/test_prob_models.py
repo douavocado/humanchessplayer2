@@ -249,7 +249,7 @@ class TestLegacyEquivalence(unittest.TestCase):
         # The old get_human_probabilities output is blend + adjust_human_prob
         # (not the bare blend). Force a non-trivial power_factor: winning eval
         # and few pieces left, so the adjust step visibly reshapes it.
-        from engine_components.prob_models import apply_adjust, MoveContext
+        from engine_components.prob_models import apply_adjust
         board = chess.Board("8/8/8/3k4/8/8/3QK3/8 w - - 0 50")
         self.engine.input_info["side"] = chess.WHITE
         self.engine.input_info["fens"] = [board.fen()]
