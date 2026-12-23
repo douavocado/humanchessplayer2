@@ -214,6 +214,7 @@ def run_position_suite(
                 game_ponder_width_base=spec.game_ponder_width_base,
                 target_rating=spec.target_rating,
                 reeval_order=spec.reeval_order,
+                prob_model=spec.prob_model,
             )
             try:
                 def _factory(side: bool, rng: random.Random, init_t: float) -> SimClient:
@@ -428,6 +429,9 @@ def add_suite_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--difficulty", type=int)
     p.add_argument("--quickness", type=float)
     p.add_argument("--target-rating", type=int)
+    p.add_argument("--prob-model", default=None,
+                   help="move-probability model: 'legacy' (default) or a "
+                        "policy checkpoint name in models/model_weights/")
     p.add_argument("--out-md", help="write markdown report here")
     p.add_argument("--out-json", help="write JSON report here")
 
@@ -458,6 +462,7 @@ def run_suite_from_args(args: argparse.Namespace) -> int:
         difficulty=args.difficulty,
         quickness=args.quickness,
         target_rating=args.target_rating,
+        prob_model=args.prob_model,
     )
     print(f"Running {len(positions)} suite positions × {args.draws} draws...")
     res = run_position_suite(

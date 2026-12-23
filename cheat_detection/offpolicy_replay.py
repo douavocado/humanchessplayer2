@@ -352,6 +352,7 @@ def _replay_worker(task: tuple) -> list[ReplayUnit]:
             game_ponder_width_base=bot_spec.game_ponder_width_base,
             target_rating=bot_spec.target_rating,
             reeval_order=bot_spec.reeval_order,
+            prob_model=bot_spec.prob_model,
         )
         try:
             for gi, game, side, unit_seed in jobs:
@@ -915,6 +916,9 @@ def add_replay_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--difficulty", type=int, help="override engine playing_level")
     p.add_argument("--quickness", type=float, help="override engine quickness")
     p.add_argument("--target-rating", type=int, help="override engine target_rating dial")
+    p.add_argument("--prob-model", default=None,
+                   help="move-probability model: 'legacy' (default) or a "
+                        "policy checkpoint name in models/model_weights/")
     p.add_argument("--baseline", help="optional baseline JSON for standard humanness report")
     p.add_argument("--dispersion", help="optional dispersion JSON for outlier_check")
     p.add_argument("--depth", type=int, help="Stockfish analysis depth (default 10)")
@@ -945,6 +949,7 @@ def run_from_args(args: argparse.Namespace) -> int:
             difficulty=args.difficulty,
             quickness=args.quickness,
             target_rating=args.target_rating,
+            prob_model=args.prob_model,
         )
         rating_band = tuple(args.rating) if args.rating else None
         players = {p.lower() for p in args.player} if args.player else None

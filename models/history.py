@@ -130,22 +130,28 @@ def prev_board_planes(board, hist, k=2):
     Same canonical orientation as board_planes: side to move is white (mirror
     everything when the current board has black to move). 12 planes per
     previous board: white P N B R Q K, black P N B R Q K, oldest board first.
+    Missing history (fewer than k moves known) is zero-padded on the oldest
+    side so the output always has the fixed 12 * k planes the model expects
+    (training used the same zeros for the first plies of a game).
     """
     import chess
     boards = previous_boards(board, hist or [], k)
     mirror = board.turn != chess.WHITE
     piece_types = [chess.PAWN, chess.KNIGHT, chess.BISHOP, chess.ROOK,
                    chess.QUEEN, chess.KING]
-    out = []
+    out = [np.zeros((12, 8, 8), dtype=np.float32)
+           for _ in range(max(0, k - len(boards)))]
     for pb in boards:
         b = pb.mirror() if mirror else pb
+        planes = []
         for colour in (chess.WHITE, chess.BLACK):
             for pt in piece_types:
                 p = np.zeros((8, 8), dtype=np.float32)
                 for sq in chess.SquareSet(b.pieces_mask(pt, colour)):
                     p[7 - chess.square_rank(sq), chess.square_file(sq)] = 1.0
-                out.append(p)
-    return np.stack(out, axis=0) if out else np.zeros((0, 8, 8), dtype=np.float32)
+                planes.append(p)
+        out.append(np.stack(planes, axis=0))
+    return np.concatenate(out, axis=0) if out else np.zeros((0, 8, 8), dtype=np.float32)
 
 
 def move_dict(board, move):

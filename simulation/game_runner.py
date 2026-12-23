@@ -72,6 +72,7 @@ class BotSpec:
     game_ponder_width_base: float = None       # None -> GAME_PONDER_WIDTH_BASE
     target_rating: int = None                  # None -> no dial; see common/strength_profiles.py
     reeval_order: str = None                   # None -> REEVAL_ORDER
+    prob_model: str = None                     # None -> PROB_MODEL ("legacy" or a policy checkpoint)
 
     def __post_init__(self):
         from common.constants import (DIFFICULTY, MOUSE_QUICKNESS, QUICKNESS,
