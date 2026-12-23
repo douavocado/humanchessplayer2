@@ -175,11 +175,21 @@ class TestPriceRepetitions(unittest.TestCase):
         self.assertGreater(priced["f7g7"][0], priced["f7e7"][0])
 
     def test_clock_advantage_leaves_repeat_alone(self):
-        """ The same twofold with plenty of time is the old behaviour. """
+        """ The same twofold with plenty of time on both sides (opponent not
+            low enough to flag) is the old behaviour. """
+        board = chess.Board(CLOCK_PINNED_FEN)
+        engine = _engine({AFTER_KE7_EPD: 1}, own_time=60.0, opp_time=40.0)
+        priced = price_repetitions(engine, board, {"f7e7": [-60, 1]})
+        self.assertEqual(priced["f7e7"][0], -60)
+
+    def test_clock_advantage_with_opponent_low_penalises_repeat(self):
+        """ We are ahead on the clock and the opponent is low (<=
+            REPETITION_FLAG_OPP_TIME): now the repeat is the draw they cannot
+            otherwise get, so it is penalised rather than left alone. """
         board = chess.Board(CLOCK_PINNED_FEN)
         engine = _engine({AFTER_KE7_EPD: 1}, own_time=20.0, opp_time=5.0)
         priced = price_repetitions(engine, board, {"f7e7": [-60, 1]})
-        self.assertEqual(priced["f7e7"][0], -60)
+        self.assertEqual(priced["f7e7"][0], -60 - REPETITION_CLOCK_PINNED_PENALTY)
 
     def test_clock_pinned_clearly_lost_keeps_its_draw(self):
         """ From a clearly lost position a repeat is still worth having:
@@ -203,6 +213,73 @@ class TestPriceRepetitions(unittest.TestCase):
         priced = price_repetitions(
             engine, board_after, {"e7f7": [-600, 0]})
         self.assertEqual(priced["e7f7"][0], REPETITION_DRAW_EVAL)
+
+    def test_flagging_threefold_is_penalised(self):
+        """ 2026-12-22 Game 6 (lichess JHFePrK8): 44s vs 21s, White to move,
+            equal eval. Qf5+ completes a threefold; flagging beats taking the
+            draw, so it is priced as a loss, not 0. """
+        board = chess.Board(
+            "8/2q3pk/4Qp1p/p3p3/1p2P3/1P4P1/1P3PKP/8 w - - 16 40")
+        after_qf5 = chess.Board(
+            "8/2q3pk/5p1p/p3pQ2/1p2P3/1P4P1/1P3PKP/8 b - - 17 40").epd()
+        counts = {after_qf5: 2}
+        engine = _engine(counts, own_time=44.0, opp_time=21.0)
+        priced = price_repetitions(
+            engine, board, {"e6f5": [0, 3], "e6d5": [-115, 2], "h4": [-21, 2]})
+        self.assertEqual(priced["e6f5"][0], -REPETITION_CLOCK_PINNED_PENALTY)
+        self.assertGreater(priced["h4"][0], priced["e6f5"][0])
+
+    def test_flagging_first_repeat_is_penalised(self):
+        """ The setup move: a first repeat while flagging takes the penalty,
+            so the shuffle never starts. """
+        board = chess.Board(
+            "8/2q3pk/4Qp1p/p3p3/1p2P3/1P4P1/1P3PKP/8 w - - 16 40")
+        after_qf5 = chess.Board(
+            "8/2q3pk/5p1p/p3pQ2/1p2P3/1P4P1/1P3PKP/8 b - - 17 40").epd()
+        engine = _engine({after_qf5: 1}, own_time=44.0, opp_time=21.0)
+        priced = price_repetitions(engine, board, {"e6f5": [0, 3]})
+        self.assertEqual(priced["e6f5"][0], -REPETITION_CLOCK_PINNED_PENALTY)
+
+    def test_flagging_clearly_lost_keeps_its_draw(self):
+        """ A clearly lost position still takes the draw: flagging is a plan
+            while there is a game to win, not a reason to throw a lost one. """
+        board = chess.Board(
+            "8/2q3pk/4Qp1p/p3p3/1p2P3/1P4P1/1P3PKP/8 w - - 16 40")
+        after_qf5 = chess.Board(
+            "8/2q3pk/5p1p/p3pQ2/1p2P3/1P4P1/1P3PKP/8 b - - 17 40").epd()
+        engine = _engine({after_qf5: 2}, own_time=44.0, opp_time=21.0)
+        priced = price_repetitions(engine, board, {"e6f5": [-600, 3]})
+        self.assertEqual(priced["e6f5"][0], REPETITION_DRAW_EVAL)
+
+    def test_not_flagging_when_clock_even(self):
+        """ 44s vs 21s is flagging; equal clocks or an opponent above the low
+            time limit are not. """
+        board = chess.Board(
+            "8/2q3pk/4Qp1p/p3p3/1p2P3/1P4P1/1P3PKP/8 w - - 16 40")
+        after_qf5 = chess.Board(
+            "8/2q3pk/5p1p/p3pQ2/1p2P3/1P4P1/1P3PKP/8 b - - 17 40").epd()
+        # Even clocks: no edge.
+        engine = _engine({after_qf5: 2}, own_time=21.0, opp_time=21.0)
+        priced = price_repetitions(engine, board, {"e6f5": [0, 3]})
+        self.assertEqual(priced["e6f5"][0], REPETITION_DRAW_EVAL)
+        # Opponent has time to spare even though we are ahead.
+        engine = _engine({after_qf5: 2}, own_time=44.0, opp_time=31.0)
+        priced = price_repetitions(engine, board, {"e6f5": [0, 3]})
+        self.assertEqual(priced["e6f5"][0], REPETITION_DRAW_EVAL)
+        # We are behind on the clock (opponent is the one with time).
+        engine = _engine({after_qf5: 2}, own_time=21.0, opp_time=25.0)
+        priced = price_repetitions(engine, board, {"e6f5": [0, 3]})
+        self.assertEqual(priced["e6f5"][0], REPETITION_DRAW_EVAL)
+
+    def test_flagging_only_needs_a_small_clock_edge(self):
+        """ A small lead is enough: 24s vs 21s is flagging, not 2x. """
+        board = chess.Board(
+            "8/2q3pk/4Qp1p/p3p3/1p2P3/1P4P1/1P3PKP/8 w - - 16 40")
+        after_qf5 = chess.Board(
+            "8/2q3pk/5p1p/p3pQ2/1p2P3/1P4P1/1P3PKP/8 b - - 17 40").epd()
+        engine = _engine({after_qf5: 2}, own_time=24.0, opp_time=21.0)
+        priced = price_repetitions(engine, board, {"e6f5": [0, 3]})
+        self.assertEqual(priced["e6f5"][0], -REPETITION_CLOCK_PINNED_PENALTY)
 
     def test_none_evals_survive(self):
         """ re_evaluate returns [None, 0] for candidates it ran out of time

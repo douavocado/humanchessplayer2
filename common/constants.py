@@ -532,6 +532,17 @@ REPETITION_WINNING_EVAL = 150
 REPETITION_CLOCK_PINNED_OWN_TIME = 10.0
 REPETITION_CLOCK_PINNED_AHEAD_RATIO = 2.0
 REPETITION_CLOCK_PINNED_PENALTY = 200
+# The mirror case: the *opponent* is low on time (<= REPETITION_FLAG_OPP_TIME)
+# and we have more time than they do (at least REPETITION_FLAG_AHEAD_RATIO
+# times their clock). A draw loop hands them the draw they cannot otherwise
+# get; winning on time is the whole point of that clock lead. 2026-12-22
+# Game 6: we had 44s vs 21s, played Qf5+/Qe6 three times and drew a dead-equal
+# endgame. Same penalty as clock-pinned, and it also switches a threefold
+# candidate from "priced as a draw" to a loss. The ratio is only a small edge
+# (1.1, not 2x): once the opponent is the one running out of time, any lead is
+# enough to prefer playing on over repeating.
+REPETITION_FLAG_OPP_TIME = 30.0
+REPETITION_FLAG_AHEAD_RATIO = 1.1
 
 # --- Flag-insurance / opponent-piece liquidation (engine_components/liquidation.py)
 # In a time scramble where we are decisively ahead in both eval and material
