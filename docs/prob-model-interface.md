@@ -124,6 +124,22 @@ For a non-policy architecture, subclass `ProbModel` and implement
 
 - The policy net does not apply `adjust_human_prob` or `AlterMoveProbNN`
   (they are encoded in the learned distribution): its output is final.
+  `adjust_human_prob` was a monotone power transform, so candidate ORDER is
+  unchanged; the only downstream reader of probability MAGNITUDES is
+  `compute_human_prior_adjustments` (winning-position tie-breaker), whose
+  log-ratio adjustments therefore differ slightly (policy net's distribution
+  is used un-tempered).
+- The legacy `get_human_probabilities` runs a Stockfish mate-threat probe
+  (`is_under_mate_threat`) and switches to the `defensive_tactics` scorer
+  when it fires; the policy net has no such branch (and does not pay that
+  probe). Behaviour under a mate threat differs.
+- The legacy "too few human moves -> Stockfish backup" branch in
+  `get_human_move` cannot fire with a policy net (it returns every legal
+  move, not a top-100 truncation).
+- `Engine` no longer exposes `human_scorers` / `move_prob_altering_model`
+  directly; the legacy model object carries them as `scorers` / `alter_model`
+  (with `human_scorers` / `move_prob_altering_model` aliases on the legacy
+  model only).
 - Models with history planes get move history reconstructed from the FEN
   window (up to `FEN_NO_CAP` = 8 FENs in the live client, so at most ~7 moves
   of detail; `HISTORY_LEN` is 4 or 8). A cold position (no previous FEN) has
@@ -133,3 +149,11 @@ For a non-policy architecture, subclass `ProbModel` and implement
   to the engine's last FENs, as the old code implicitly did.
 - `scripts/utilities/benchmark_machine.py` now times the installed model via
   `predict_moves` rather than poking `human_scorers["midgame"]`.
+- Wall-clock per `get_human_move_probs` call on the midgame_reference
+  scenario: legacy ~59 ms, policy_m2_mixed ~6.5 ms (includes the
+  mate-threat probe for legacy). `get_human_move`'s `human_calc_time` is
+  dominated by the 0.06 s BUFFER either way, so re-evaluation budgets are
+  unaffected; a faster model mostly frees time budget for pondering.
+- The parity golden snapshots were recorded with the legacy model; switching
+  `PROB_MODEL` should be accompanied by re-recording them (or the harness is
+  no longer testing the shipped default).

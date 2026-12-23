@@ -191,6 +191,9 @@ class Engine:
             _prob_spec, stockfish_engine=self.stockfish_engine)
         if hasattr(self.prob_model, "set_stockfish_engine"):
             self.prob_model.set_stockfish_engine(self.stockfish_engine)
+        if getattr(self, "log", None) is not None:
+            self.log += "Move-probability model: {} \n".format(
+                self.prob_model.describe())
         # Every call against these two is wall-clock capped (not depth-capped)
         # to keep move latency low; that cap is unchanged. Threads/Hash above
         # UCI defaults just let more search happen inside the same wall time
