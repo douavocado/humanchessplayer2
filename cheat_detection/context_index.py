@@ -366,8 +366,19 @@ class ContextBaselineIndex:
             if not chain:
                 continue
             _, finest = chain[0]
+            parent = None
             if len(chain) >= 2 and finest.n_units < 120:
-                _, parent = chain[1]
+                min_parent_n = max(120, 2 * finest.n_units)
+                for _, cand in chain[1:]:
+                    if cand.n_units >= min_parent_n:
+                        parent = cand
+                        break
+                if parent is None:
+                    for _, cand in reversed(chain[1:]):
+                        if cand.n_units > finest.n_units:
+                            parent = cand
+                            break
+            if parent is not None:
                 w = finest.n_units / (finest.n_units + shrinkage_k)
                 mean = w * finest.mean + (1.0 - w) * parent.mean
                 within_std = math.sqrt(
@@ -383,18 +394,37 @@ class ContextBaselineIndex:
                 q50 = finest.q50
                 q975 = finest.q975
 
-            # Inherit between-player SD ratio from the finest cell with >= 12 qualifying players.
-            between_std = finest.between_std
-            if finest.n_players < 12:
+            # Resolve between-player SD ratio with Empirical-Bayes shrinkage so sparse
+            # cells (where noisy small-sample ANOVA clips between_std to 0.0) inherit
+            # the stable population between/within ratio instead of collapsing pred_sd.
+            anchor_ratio: float | None = None
+            for _, cand_st in chain:
+                if cand_st.n_players >= 30 and cand_st.between_std > 0.0 and cand_st.within_std > 1e-12:
+                    anchor_ratio = cand_st.between_std / cand_st.within_std
+                    break
+            if anchor_ratio is None:
                 for _, cand_st in chain:
-                    if cand_st.n_players >= 12 and cand_st.within_std > 1e-12:
-                        ratio = cand_st.between_std / cand_st.within_std
-                        between_std = ratio * within_std
+                    if cand_st.n_players >= 12 and cand_st.between_std > 0.0 and cand_st.within_std > 1e-12:
+                        anchor_ratio = cand_st.between_std / cand_st.within_std
                         break
-                else:
-                    # Conservative empirical prior (~22% of within-game SD is between-player)
-                    if between_std <= 0.0:
-                        between_std = 0.22 * within_std
+            if anchor_ratio is None:
+                anchor_ratio = 0.22
+
+            local_st = None
+            for _, cand_st in chain:
+                if cand_st.n_players >= 12 and cand_st.between_std > 0.0 and cand_st.within_std > 1e-12:
+                    local_st = cand_st
+                    break
+
+            if local_st is not None:
+                local_ratio = local_st.between_std / local_st.within_std
+                wp = local_st.n_players / (local_st.n_players + 30.0)
+                ratio = wp * local_ratio + (1.0 - wp) * anchor_ratio
+                ratio = max(ratio, 0.5 * anchor_ratio)
+            else:
+                ratio = anchor_ratio
+
+            between_std = ratio * within_std
 
             resolved_feats[fk] = ResolvedFeaturePrior(
                 mean=mean,

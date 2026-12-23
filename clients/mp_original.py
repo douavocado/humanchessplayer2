@@ -22,10 +22,18 @@ from common.game_history import record_completed_game
 
 from engine import Engine
 from common.constants import QUICKNESS, MOUSE_QUICKNESS, DIFFICULTY, RESOLUTION_SCALE
+from common.search_constants import (
+    FAST_PONDER_MAX_WIDTH,
+    FAST_PONDER_MIN_CLOCK,
+    FAST_PONDER_TIME_ALLOWED,
+    FAST_PONDER_WIDTH_OFFSET,
+)
 from common.move_timing import (MOVE_DELAY, DRAG_MOVE_DELAY, CLICK_MOVE_DELAY,
                                 movement_duration, drag_settle_sleep,
                                 click_settle_sleep, drag_probability,
+                                MAX_PONDER_HIT_CHAIN,
                                 ponder_response_wait, scramble_response_wait,
+                                should_skip_ponder_after_deep_think,
                                 resign_pause)
 from common.utils import patch_fens, check_safe_premove, scramble_fire_veto, scraped_fen_sanity_issues, InvalidPositionError, premove_render_placement, highlights_contradict_move, reconcile_position_history
 from common.logging import get_logger, LogLevel, LegacyLoggerAdapter
@@ -239,6 +247,8 @@ DYNAMIC_INFO = {"fens":[],
 
 
 PONDER_DIC = {}
+LAST_MOVE_SECS = None
+PONDER_CHAIN_LEN = 0
 
 # Uncapped mirror of the position history for the current game, as EPD strings
 # (placement + turn + castling + legal-ep, i.e. exactly what FIDE repetition
@@ -567,7 +577,7 @@ def await_new_game(timeout=60, expected_time=None, stop_check=None, stop_check_i
 
 def set_game(starting_time):
     ''' Once client has found game, sets up game parameters. '''
-    global HOVER_SQUARE, GAME_INFO, LAST_KNOWN_SELF_RATING, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL, BOARD_NOT_VISIBLE
+    global HOVER_SQUARE, GAME_INFO, LAST_KNOWN_SELF_RATING, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL, BOARD_NOT_VISIBLE
     # POSITION_HISTORY is mutated in place (cleared, not rebound), so no global needed for it
 
     # resetting hover square
@@ -691,6 +701,8 @@ def set_game(starting_time):
     LOG += "Game information updated to: {} \n".format(GAME_INFO)
     # reset ponder positions
     PONDER_DIC = {}
+    LAST_MOVE_SECS = None
+    PONDER_CHAIN_LEN = 0
     # reset the full-game position history (repetition awareness)
     POSITION_HISTORY.clear()
     DYNAMIC_INFO.pop("fens_history", None)
@@ -2326,7 +2338,7 @@ def _persist_game_history(arena=False):
 
 def run_game(arena=False):
     """ The main lopp for the client while playing the game. """
-    global DYNAMIC_INFO, PONDER_DIC, GAME_INFO, ENGINE, LOG
+    global DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, GAME_INFO, ENGINE, LOG
     # ponder_proc = Process(target=ponder_position)
     # ponder_proc.start()
     while True:
@@ -2373,23 +2385,57 @@ def run_game(arena=False):
                 response_dic = PONDER_DIC[current_board_fen]
                 response_uci = response_dic["move"]
                 premove = response_dic["premove"]
-                LOG += "Found current position in ponder dic. Responding with corresponding move: {} and premove: {} \n".format(response_uci, premove)
-                
-                # wait a certain amount of time that depends on the time control
-                wait_time = ponder_response_wait(GAME_INFO["self_initial_time"], QUICKNESS,
-                                                 pace_sf=ENGINE.ponder_pace_sf)
-                LOG += "Spending {} seconds wait for ponder dic response. \n".format(wait_time)
-                time.sleep(wait_time)
-                successful = make_move(response_uci, premove=premove)
-                if successful == True:
-                    # We made clicks for the move successfully
-                    LOG += "Made pondered moves successfully. \n"
+                _cb = chess.Board(DYNAMIC_INFO["fens"][-1])
+                _rm = chess.Move.from_uci(response_uci)
+                _is_cap = _rm in _cb.legal_moves and _cb.is_capture(_rm)
+                if not _is_cap and should_skip_ponder_after_deep_think(
+                    LAST_MOVE_SECS, GAME_INFO["self_initial_time"]
+                ):
+                    LOG += "Skipping instant ponder hit right after deep think ({:.2f}s) for pacing continuity. \n".format(
+                        LAST_MOVE_SECS or 0.0)
                 else:
-                    # We try one more time, in case it was mouse slip
-                    LOG += "Did not make pondered move successfully, trying once more. \n"
+                    LOG += "Found current position in ponder dic. Responding with corresponding move: {} and premove: {} \n".format(response_uci, premove)
+                    
+                    # wait a certain amount of time that depends on the time control
+                    wait_time = ponder_response_wait(GAME_INFO["self_initial_time"], QUICKNESS,
+                                                     pace_sf=ENGINE.ponder_pace_sf,
+                                                     prev_move_secs=LAST_MOVE_SECS)
+                    LOG += "Spending {} seconds wait for ponder dic response. \n".format(wait_time)
+                    time.sleep(wait_time)
                     successful = make_move(response_uci, premove=premove)
-                write_log() 
-                continue
+                    if successful == True:
+                        # We made clicks for the move successfully
+                        LOG += "Made pondered moves successfully. \n"
+                    else:
+                        # We try one more time, in case it was mouse slip
+                        LOG += "Did not make pondered move successfully, trying once more. \n"
+                        successful = make_move(response_uci, premove=premove)
+                    LAST_MOVE_SECS = time.time() - start
+                    # Quick opponent-turn ponder after a fast ponder hit so fast
+                    # streaks can chain (0s -> 0s) without runaway chains.
+                    if (
+                        successful
+                        and PONDER_CHAIN_LEN < MAX_PONDER_HIT_CHAIN
+                        and own_time > FAST_PONDER_MIN_CLOCK
+                        and (getattr(ENGINE, "game_ponder_width", None) or 0) > FAST_PONDER_WIDTH_OFFSET
+                        and _rm in _cb.legal_moves
+                    ):
+                        _after_p = _cb.copy()
+                        _after_p.push(_rm)
+                        if _after_p.outcome() is None:
+                            _fw = min(
+                                (ENGINE.game_ponder_width or 0) - FAST_PONDER_WIDTH_OFFSET,
+                                FAST_PONDER_MAX_WIDTH,
+                            )
+                            _chained = ENGINE.stockfish_ponder(
+                                _after_p, FAST_PONDER_TIME_ALLOWED, _fw, use_ponder=True
+                            )
+                            if _chained:
+                                for _bfen, _ruci in _chained.items():
+                                    PONDER_DIC[_bfen] = {"move": _ruci, "premove": None}
+                    PONDER_CHAIN_LEN += 1
+                    write_log() 
+                    continue
             elif len(DYNAMIC_INFO["fens"]) >= 2 and len(PONDER_DIC) >= 1 and not repeating_now:
                 # even if the position is not in ponder dic, if the last
                 # pondered move was a safe premove in the previous position,
@@ -2413,7 +2459,8 @@ def run_game(arena=False):
                             # then we do it
                             LOG += "Did not find position in ponder_dic, but the last ponder move {} was considered a safe premove in position {}. By chance making this pondered move anyway. \n".format(curr_board.san(last_pondered_move_obj), last_board.fen())
                             wait_time = ponder_response_wait(initial_time, QUICKNESS,
-                                                             pace_sf=ENGINE.ponder_pace_sf)
+                                                             pace_sf=ENGINE.ponder_pace_sf,
+                                                             prev_move_secs=LAST_MOVE_SECS)
                             LOG += "Spending {} seconds wait for ponder dic response. \n".format(wait_time)
                             time.sleep(wait_time)
                             successful = make_move(last_pondered_move_obj.uci())
@@ -2424,6 +2471,7 @@ def run_game(arena=False):
                                 # We try one more time, in case it was mouse slip
                                 LOG += "Did not make pondered move successfully, trying once more. \n"
                                 successful = make_move(last_pondered_move_obj.uci())
+                            LAST_MOVE_SECS = time.time() - start
                             write_log()
                             continue
                 
@@ -2532,6 +2580,7 @@ def run_game(arena=False):
         )
         input_dic["opp_rating"] = GAME_INFO["opp_rating"]
         input_dic["self_rating"] = GAME_INFO["self_rating"]
+        input_dic["prev_move_secs"] = LAST_MOVE_SECS
         
         # check if manual mode on
         if is_capslock_on():
@@ -2590,6 +2639,7 @@ def run_game(arena=False):
             continue
         
         output_dic = ENGINE.make_move()
+        PONDER_CHAIN_LEN = 0
         
         LOG += "Received output_dic from engine: {} \n".format(output_dic)
         end = time.time()
@@ -2624,6 +2674,7 @@ def run_game(arena=False):
             successful = make_move(move_made_uci, premove=premove)
             if successful == True:
                 GAME_INFO["bot_moves"] = GAME_INFO.get("bot_moves", 0) + 1
+        LAST_MOVE_SECS = time.time() - start
 
         # If rating OCR missed at game start (e.g. Lichess layout still shifting
         # from start1 -> play on move 1), retry once after move 2 in play layout.

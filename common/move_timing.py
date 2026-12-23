@@ -84,9 +84,44 @@ def drag_probability(own_time: float) -> float:
     return 0.8
 
 
+# Maximum consecutive quick-pondered ponder_hit chains before returning to the
+# full engine path. Allows realistic 2-3 move fast streaks (0s -> 0s) without
+# runaway ponder chains collapsing movetime_mean / long_think_rate in blitz.
+MAX_PONDER_HIT_CHAIN = 1
+
+
+def deep_think_threshold(initial_time: float) -> float:
+    """TC-scaled threshold (seconds) above which a previous move counts as a
+    deep think for turn-to-turn ponder pacing continuity (~1.6s at 60+0,
+    ~2.0s at 90+0, ~2.8s at 180+0)."""
+    return max(1.4, 2.0 * (max(float(initial_time), 10.0) / 90.0) ** 0.5)
+
+
+def should_skip_ponder_after_deep_think(
+    prev_move_secs: Optional[float],
+    initial_time: float,
+    rng: Optional[_random.Random] = None,
+) -> bool:
+    """Probabilistically skip the instant PONDER_DIC fast path right after a
+    deep think so a long calculation does not mechanically snap into a 0s
+    ponder hit (and starve PONDER_DIC on the following move).
+
+    Returns False on normal/fast previous moves so quick streaks stay fast.
+    """
+    if prev_move_secs is None:
+        return False
+    thresh = deep_think_threshold(initial_time)
+    if prev_move_secs < thresh:
+        return False
+    excess = min(1.0, (prev_move_secs - thresh) / (1.5 * thresh))
+    skip_prob = 0.65 + 0.25 * excess
+    return _rng(rng).random() < skip_prob
+
+
 def ponder_response_wait(initial_time: float, quickness: float,
                          rng: Optional[_random.Random] = None,
-                         pace_sf: float = 1.0) -> float:
+                         pace_sf: float = 1.0,
+                         prev_move_secs: Optional[float] = None) -> float:
     """Wait before playing a pre-pondered (PONDER_DIC) response — the human
     'recognise the expected reply' pause, scaled by time control.
 
@@ -97,9 +132,21 @@ def ponder_response_wait(initial_time: float, quickness: float,
     the instant-move rate its game-to-game spread (a fast game recognises
     expected replies near-instantly, a grinding game double-checks them).
     The wide jitter serves the same feature within a game.
+
+    When ``prev_move_secs`` is provided, a ponder hit right after a deep
+    think pauses longer to verify the line (breaking the mechanical 3s -> 0s
+    sawtooth), while a ponder hit after a fast move stays crisp.
     """
     base_time = 0.27 * quickness * initial_time ** 1.1 / (100 + initial_time ** 0.7)
-    return base_time * pace_sf * (0.45 + 0.9 * _rng(rng).random())
+    wait = base_time * pace_sf * (0.45 + 0.9 * _rng(rng).random())
+    if prev_move_secs is not None:
+        thresh = deep_think_threshold(initial_time)
+        if prev_move_secs >= thresh:
+            excess = min(1.5, (prev_move_secs / thresh) - 0.5)
+            wait = wait * (1.0 + 0.65 * excess) + 0.35 * excess
+        elif prev_move_secs < 0.7:
+            wait *= 0.80
+    return wait
 
 
 def scramble_response_wait(rng: Optional[_random.Random] = None) -> float:

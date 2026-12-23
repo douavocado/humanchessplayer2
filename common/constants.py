@@ -42,7 +42,7 @@ ALTER_MOVE_PROB_WEIGHTS_PTH = 'models/model_weights/alter_move_prob_nn_best.pth'
 #                                 workspace works: copy it into
 #                                 models/model_weights/ and name it here.
 # The HCP_PROB_MODEL environment variable overrides this without an edit.
-PROB_MODEL = "legacy"
+PROB_MODEL = "policy_m2_mixed.pt"
 
 # Alter move probability model constants
 WEIRD_MOVE_SD_DIC = {"opening" : 0.01,
@@ -317,14 +317,35 @@ AMBIGUITY_MESSY_SNAP_DELTA = 0.0    # ambiguity >= 2: lower it
 # they are sure of. The trim keeps the mean move time level despite the
 # stretches and adds correlation from the fast side.
 MISTAKE_HESITATION_WC_LOSS = 0.05
-# 0.88 -> 0.78 (2026-12-21): live 149-game audit showed corr_time_cploss
-# overshooting at player_z=+2.26; easing back to 0.78 keeps it centered.
-MISTAKE_HESITATION_PROB = 0.78
+# Post-hoc wc_loss peeking disabled by default in favour of forward-causal
+# cognitive complexity timing (policy entropy + instinct override below), so
+# the bot thinks longer in genuinely complex positions even when it finds a
+# clean move instead of blitzing great moves and artificially pausing on calm
+# blunders. Constants kept defined for backwards compatibility.
+MISTAKE_HESITATION_PROB = 0.0
 MISTAKE_HESITATION_RANGE = (1.4, 2.6)
 MISTAKE_HESITATION_MIN_TIME = 10
 MISTAKE_SNAP_WC_LOSS = 0.02
-MISTAKE_SNAP_PROB = 0.7
+MISTAKE_SNAP_PROB = 0.0
 MISTAKE_SNAP_RANGE = (0.65, 0.9)
+# Forward-causal cognitive complexity timing (decision_logic.adjust_time_for_move_loss):
+# Scales think time from pre-choice human policy entropy H(p) and instinct
+# override log(p_max / p_chosen) with zero Stockfish wc_loss peeking.
+# Calibrated on 4,178 real human moves with policy_m2_mixed.pt (median H=1.85,
+# r(H, rel_emt) = +0.276 vs r(sharpness, rel_emt) = -0.010).
+COMPLEXITY_ENTROPY_CENTER = 1.85
+COMPLEXITY_ENTROPY_SLOPE = 0.42
+COMPLEXITY_ENTROPY_BOUNDS = (0.55, 1.65)
+INSTINCT_OVERRIDE_CENTER = 0.55
+INSTINCT_OVERRIDE_SLOPE = 0.14
+INSTINCT_OVERRIDE_BOUNDS = (0.85, 1.40)
+# Turn-to-turn pacing inertia (decision_logic.get_time_taken):
+# Bounded carryover from the previous move's elapsed time so fast moves can
+# chain (0s -> 0s flow streaks) and deep thinks can cluster across a tactical
+# sequence (restoring positive emt_lag1_autocorr).
+PACING_INERTIA_STRENGTH = 0.45
+PACING_INERTIA_BOUNDS = (0.55, 1.45)
+PACING_INERTIA_MIN_TIME = 10
 # Smooth opening-to-middlegame pacing ramp (decision_logic.get_time_taken):
 # replaces the binary 4.7x-14.8x step cliff when phase_of_game() flips from
 # "opening" to "midgame" around ply 15-17. Early opening base time starts at

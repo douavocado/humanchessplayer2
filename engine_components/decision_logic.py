@@ -15,6 +15,8 @@ behavioural gap in the old abandoned tree, which had none of the
 sharpness/intuition-gate/per-game-character pacing added since. Verbatim
 move (self -> engine), no interface redesign.
 """
+import math
+
 import chess
 import numpy as np
 
@@ -32,6 +34,11 @@ from common.constants import (
     MISTAKE_HESITATION_WC_LOSS, MISTAKE_HESITATION_PROB,
     MISTAKE_HESITATION_RANGE, MISTAKE_HESITATION_MIN_TIME,
     MISTAKE_SNAP_WC_LOSS, MISTAKE_SNAP_PROB, MISTAKE_SNAP_RANGE,
+    COMPLEXITY_ENTROPY_CENTER, COMPLEXITY_ENTROPY_SLOPE,
+    COMPLEXITY_ENTROPY_BOUNDS,
+    INSTINCT_OVERRIDE_CENTER, INSTINCT_OVERRIDE_SLOPE,
+    INSTINCT_OVERRIDE_BOUNDS,
+    PACING_INERTIA_STRENGTH, PACING_INERTIA_BOUNDS, PACING_INERTIA_MIN_TIME,
     OPENING_PACE_MIDGAME_FRACTION, OPENING_PACE_RAMP_START_PLY,
     OPENING_PACE_RAMP_END_PLY,
     OPP_BLUNDER_STARTLE_MULTIPLIER, OPP_BLUNDER_STARTLE_MULTIPLIER_LOW_TIME,
@@ -456,6 +463,21 @@ def get_time_taken(engine, obvious=False, human_filters=True):
         time_taken *= engine.game_pace_sf
         engine.log += "Time taken after per-game pace multiplier ({:.3f}): {} \n".format(engine.game_pace_sf, time_taken)
 
+    # Bounded turn-to-turn pacing inertia: real humans think in streaks
+    # (fast flow streaks after 0s moves, multi-move calculation clusters after
+    # deep thinks). Skipped in <10s scramble or when startled by a blunder.
+    if own_time >= PACING_INERTIA_MIN_TIME and not engine.opponent_just_blundered:
+        prev_emt = _previous_move_secs(engine)
+        if prev_emt is not None:
+            ref_emt = max(base_time * (engine.game_pace_sf or 1.0), 0.35)
+            ratio = max(prev_emt, 0.15) / ref_emt
+            lo, hi = PACING_INERTIA_BOUNDS
+            inertia_mult = max(lo, min(hi, math.exp(PACING_INERTIA_STRENGTH * math.log(ratio))))
+            time_taken *= inertia_mult
+            engine.log += (
+                "Time taken after pacing inertia (prev={:.2f}s, ref={:.2f}s, x{:.2f}): {} \n"
+            ).format(prev_emt, ref_emt, inertia_mult, time_taken)
+
     # we also use reflective moving, which is to play faster when opponent has been playing
     # fast over the last few moves (as we feel the pressure to keep up with the pace)
     # we do not move slower if opponents has beserked, because our mood function should take care of that
@@ -555,24 +577,85 @@ def chosen_move_wc_loss(engine, move_uci):
     return shallow
 
 
+def _previous_move_secs(engine):
+    """Previous turn's elapsed time in seconds, or None on move 1.
+
+    Prefers explicit ``input_info['prev_move_secs']`` (exact sub-second
+    duration recorded by the client / simulator, immune to increments and
+    1-second clock quantisation); falls back to the consecutive clock delta
+    in ``self_clock_times``.
+    """
+    info = getattr(engine, "input_info", None) or {}
+    explicit = info.get("prev_move_secs")
+    if explicit is not None:
+        try:
+            val = float(explicit)
+            if val >= 0.0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    clocks = info.get("self_clock_times") or []
+    if len(clocks) >= 2:
+        delta = float(clocks[-2]) - float(clocks[-1])
+        if delta >= 0.0:
+            return delta
+    return None
+
+
 def adjust_time_for_move_loss(engine, move_uci, time_take):
-    """ The hesitation before the mistake -- and its mirror, the decisive
-        snap. Humans think longer in positions where they end up erring
-        (difficulty consumes clock AND induces the error), giving a
-        positive per-game correlation between move time and move loss.
-        The engine's errors come from the human-probability sampling,
-        independent of the decided think time, so the link is restored
-        here: when the chosen move gives up real win probability, the
-        already-decided think time is (sometimes) stretched; when it is
-        clean, it is (sometimes) trimmed -- humans bang out moves they
-        are sure of. The trim keeps the mean move time level despite the
-        stretches. Not every mistake hesitates: snap blunders exist.
+    """ Forward-causal cognitive complexity adjustment applied once the
+        move distribution and chosen move are known.
+
+        Humans spend longer in uncertain / high-entropy positions (many
+        competing plausible moves) and when overriding their first intuitive
+        move -- regardless of whether the chosen move turns out clean or a
+        mistake. Scaling think time by pre-choice policy entropy H(p) and
+        instinct override log(p_max / p_chosen) reproduces the human
+        time-error correlation naturally without outcome-peeking or blitzing
+        great moves in complex positions.
 
         Returns the adjusted time_take.
     """
     own_time = max(engine.input_info["self_clock_times"][-1], 1)
     if own_time < MISTAKE_HESITATION_MIN_TIME:
         # scramble errors are fast and must stay fast
+        return time_take
+    if engine.opponent_just_blundered:
+        # Startle reaction takes precedence over complexity/snap adjustment.
+        return time_take
+
+    probs = getattr(engine, "last_move_probs", None)
+    if probs:
+        total = sum(v for v in probs.values() if v and v > 0.0)
+        if total > 0.0:
+            norm_probs = [v / total for v in probs.values() if v and v > 0.0]
+            entropy = -sum(p * math.log(max(p, 1e-12)) for p in norm_probs)
+            p_max = max(norm_probs)
+            p_chosen = (probs.get(move_uci, 0.0) or 0.0) / total
+            override_s = (
+                math.log(max(p_max, 1e-6) / max(p_chosen, 1e-3))
+                if p_chosen > 0.0 else 2.0
+            )
+            e_lo, e_hi = COMPLEXITY_ENTROPY_BOUNDS
+            ent_mult = max(
+                e_lo,
+                min(e_hi, math.exp(COMPLEXITY_ENTROPY_SLOPE * (entropy - COMPLEXITY_ENTROPY_CENTER))),
+            )
+            o_lo, o_hi = INSTINCT_OVERRIDE_BOUNDS
+            ovr_mult = max(
+                o_lo,
+                min(o_hi, math.exp(INSTINCT_OVERRIDE_SLOPE * (override_s - INSTINCT_OVERRIDE_CENTER))),
+            )
+            mult = ent_mult * ovr_mult
+            new_time = max(0.1, min(time_take * mult, move_time_cap(engine)))
+            engine.log += (
+                "Cognitive complexity timing (H={:.2f} -> x{:.2f}, override={:.2f} -> x{:.2f}): "
+                "{:.2f}s -> {:.2f}s. \n"
+            ).format(entropy, ent_mult, override_s, ovr_mult, time_take, new_time)
+            return new_time
+
+    # Optional legacy fallback (off by default when MISTAKE_HESITATION_PROB=0 & MISTAKE_SNAP_PROB=0)
+    if MISTAKE_HESITATION_PROB <= 0.0 and MISTAKE_SNAP_PROB <= 0.0:
         return time_take
     try:
         wc_loss = engine._chosen_move_wc_loss(move_uci)
@@ -581,24 +664,12 @@ def adjust_time_for_move_loss(engine, move_uci, time_take):
         return time_take
     if wc_loss is None:
         return time_take
-    if wc_loss >= MISTAKE_HESITATION_WC_LOSS:
-        if np.random.random() >= MISTAKE_HESITATION_PROB:
-            engine.log += "Chosen move loses {:.3f} win prob but snapping it anyway (no hesitation). \n".format(wc_loss)
-            return time_take
+    if wc_loss >= MISTAKE_HESITATION_WC_LOSS and np.random.random() < MISTAKE_HESITATION_PROB:
         stretch = np.random.uniform(*MISTAKE_HESITATION_RANGE)
         new_time = min(time_take * stretch, move_time_cap(engine))
         engine.log += "Chosen move loses {:.3f} win prob; hesitating before the mistake (x{:.2f}: {:.2f}s -> {:.2f}s). \n".format(
             wc_loss, stretch, time_take, new_time)
-        print(f"[ENGINE] Hesitating before a mistake (wc loss {wc_loss:.3f}): {time_take:.2f}s -> {new_time:.2f}s")
         return new_time
-    if engine.opponent_just_blundered:
-        # A clean recapture of a just-hung piece will almost always read as
-        # near-zero wc_loss -- it IS the best move by construction -- so the
-        # snap condition below fires on nearly every startled recapture and
-        # cancels out the startle multiplier already baked into time_take.
-        # The startle reaction (mood_manager.check_opp_blunder) takes
-        # precedence: no snap discount this move.
-        return time_take
     if wc_loss <= MISTAKE_SNAP_WC_LOSS and np.random.random() < MISTAKE_SNAP_PROB:
         trim = np.random.uniform(*MISTAKE_SNAP_RANGE)
         new_time = time_take * trim

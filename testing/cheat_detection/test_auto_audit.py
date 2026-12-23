@@ -305,6 +305,60 @@ class TestContextIndexAndDangerScore(unittest.TestCase):
         direct = compute_window_risk([audit_map[f"blitz_{i}"] for i in range(10)], window_target=10)
         self.assertEqual(direct.rolling_risk, blitz_last.rolling_risk)
 
+    def test_sparse_cell_inherits_positive_between_std_and_broader_parent(self) -> None:
+        from cheat_detection.context_index import CellFeatureStats, ContextCell
+
+        def _make_cell(key: str, n_u: int, n_p: int, mean: float, w_sd: float, b_sd: float) -> ContextCell:
+            st = CellFeatureStats(
+                n_units=n_u,
+                n_players=n_p,
+                mean=mean,
+                within_std=w_sd,
+                between_std=b_sd,
+                q025=mean - 2 * w_sd,
+                q50=mean,
+                q975=mean + 2 * w_sd,
+            )
+            return ContextCell(
+                key=key,
+                n_units=n_u,
+                n_players=n_p,
+                features={"opening_to_mid_emt_ratio": st},
+            )
+
+        idx = ContextBaselineIndex(
+            cells={
+                # Narrow small cell with noisy ANOVA between_std == 0.0
+                "90+0|self_berserk|2300_2550|favorite": _make_cell(
+                    "90+0|self_berserk|2300_2550|favorite", 48, 15, 0.35, 0.15, 0.0
+                ),
+                # Almost identical sibling cell (should be skipped as shrinkage parent)
+                "90+0|any|2300_2550|favorite": _make_cell(
+                    "90+0|any|2300_2550|favorite", 49, 15, 0.35, 0.15, 0.0
+                ),
+                # Meaningfully broader cell (n >= 120) with still-zero between_std
+                "90+0|self_berserk|2300_2550|any": _make_cell(
+                    "90+0|self_berserk|2300_2550|any", 141, 20, 0.43, 0.30, 0.0
+                ),
+                # Well-populated population anchor with positive between_std (bt_ratio = 0.50)
+                "any|any|any|any": _make_cell(
+                    "any|any|any|any", 10000, 1000, 0.40, 0.30, 0.15
+                ),
+            }
+        )
+        exp = idx.resolve(
+            effective_tc="90+0",
+            berserk_mode="self_berserk",
+            self_elo=2350,
+            opp_elo=2120,
+        )
+        assert exp is not None
+        om = exp.features["opening_to_mid_emt_ratio"]
+        # Shrunk toward the broader n=141 parent rather than the nearly identical n=49 cell
+        self.assertGreater(om.within_std, 0.20)
+        # Inherited positive between_std ratio (~0.50) from the population anchor instead of 0.0
+        self.assertAlmostEqual(om.between_std / om.within_std, 0.50, places=3)
+
 
 class TestAutoAuditStoreAndGui(unittest.TestCase):
     def test_settings_and_audit_store_roundtrip(self) -> None:

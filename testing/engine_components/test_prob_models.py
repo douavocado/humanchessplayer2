@@ -117,8 +117,8 @@ class TestContextAndNormalisation(unittest.TestCase):
 
 
 class TestFactory(unittest.TestCase):
-    def test_default_constant_is_legacy(self):
-        self.assertEqual(PROB_MODEL, "legacy")
+    def test_default_constant_is_policy_m2_mixed(self):
+        self.assertEqual(PROB_MODEL, "policy_m2_mixed.pt")
 
     def test_build_legacy(self):
         model = build_prob_model("legacy")

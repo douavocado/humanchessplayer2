@@ -25,9 +25,17 @@ import chess
 from common.move_timing import (
     MOVE_DELAY,
     BOOK_FAST_PATH_COMPUTE_FRACTION,
+    MAX_PONDER_HIT_CHAIN,
     ponder_response_wait,
     resign_pause,
     scramble_response_wait,
+    should_skip_ponder_after_deep_think,
+)
+from common.search_constants import (
+    FAST_PONDER_MAX_WIDTH,
+    FAST_PONDER_MIN_CLOCK,
+    FAST_PONDER_TIME_ALLOWED,
+    FAST_PONDER_WIDTH_OFFSET,
 )
 from common.utils import check_safe_premove, scramble_fire_veto
 from common.board_information import phase_of_game
@@ -64,11 +72,15 @@ class SimClient:
         self.ponder_dic: dict = {}
         self.queued_premove: Optional[str] = None
         self.cursor_square: Optional[int] = None
+        self.prev_move_secs: Optional[float] = None
+        self._ponder_chain_len: int = 0
 
     def new_game(self):
         self.ponder_dic = {}
         self.queued_premove = None
         self.cursor_square = None
+        self.prev_move_secs = None
+        self._ponder_chain_len = 0
 
     # ------------------------------------------------------------- helpers
     def _gesture(self, move_uci: str, own_time: float) -> float:
@@ -77,6 +89,32 @@ class SimClient:
         self.cursor_square = move.to_square
         return secs
 
+    def _chain_fast_ponder(self, board: chess.Board, move_uci: str, own_time: float) -> None:
+        """Brief opponent-turn quick-ponder after a fast ponder_hit so fast
+        flow streaks can chain (0s -> 0s) without runaway chains collapsing
+        mean move time in longer controls."""
+        if self._ponder_chain_len >= MAX_PONDER_HIT_CHAIN:
+            return
+        if own_time <= FAST_PONDER_MIN_CLOCK:
+            return
+        gpw = self.engine.game_ponder_width or 0
+        if gpw <= FAST_PONDER_WIDTH_OFFSET:
+            return
+        mv = chess.Move.from_uci(move_uci)
+        if mv not in board.legal_moves:
+            return
+        after = board.copy()
+        after.push(mv)
+        if after.outcome() is not None:
+            return
+        fast_width = min(gpw - FAST_PONDER_WIDTH_OFFSET, FAST_PONDER_MAX_WIDTH)
+        pdic = self.engine.stockfish_ponder(
+            after, FAST_PONDER_TIME_ALLOWED, fast_width, use_ponder=True
+        )
+        if pdic:
+            for bfen, resp_uci in pdic.items():
+                self.ponder_dic[bfen] = {"move": resp_uci, "premove": None}
+
     def _try_ponder_fast_paths(self, board: chess.Board, fens: list[str],
                                own_time: float) -> Optional[MoveDecision]:
         """The PONDER_DIC branches of run_game, in the live client's order."""
@@ -84,10 +122,19 @@ class SimClient:
         if own_time > 10:
             entry = self.ponder_dic.get(board_fen)
             if entry is not None:
+                resp_move = chess.Move.from_uci(entry["move"])
+                is_capture = resp_move in board.legal_moves and board.is_capture(resp_move)
+                if not is_capture and should_skip_ponder_after_deep_think(
+                    self.prev_move_secs, self.initial_time, self.rng
+                ):
+                    return None
                 wait = ponder_response_wait(self.initial_time, self.quickness,
                                             self.rng,
-                                            pace_sf=self.engine.ponder_pace_sf)
+                                            pace_sf=self.engine.ponder_pace_sf,
+                                            prev_move_secs=self.prev_move_secs)
                 self.queued_premove = entry.get("premove")
+                self._chain_fast_ponder(board, entry["move"], own_time)
+                self._ponder_chain_len += 1
                 return MoveDecision(entry["move"],
                                     wait + self._gesture(entry["move"], own_time),
                                     "ponder_hit")
@@ -103,7 +150,8 @@ class SimClient:
                         if self.initial_time < 200 and self.rng.random() < prob:
                             wait = ponder_response_wait(self.initial_time,
                                                         self.quickness, self.rng,
-                                                        pace_sf=self.engine.ponder_pace_sf)
+                                                        pace_sf=self.engine.ponder_pace_sf,
+                                                        prev_move_secs=self.prev_move_secs)
                             return MoveDecision(
                                 last_uci,
                                 wait + self._gesture(last_uci, own_time),
@@ -161,6 +209,7 @@ class SimClient:
             self.queued_premove = None
             if chess.Move.from_uci(premove) in board.legal_moves:
                 self.cursor_square = chess.Move.from_uci(premove).to_square
+                self.prev_move_secs = PREMOVE_FIRE_SECS
                 return MoveDecision(premove, PREMOVE_FIRE_SECS, "premove")
             # Illegal after the opponent's actual move: Lichess cancels it.
 
@@ -172,9 +221,11 @@ class SimClient:
         fast = self._try_ponder_fast_paths(board, fens, own_time)
         if fast is not None:
             fast.charged_secs += overhead
+            self.prev_move_secs = fast.charged_secs
             return fast
 
         # 3. Full engine path.
+        self._ponder_chain_len = 0
         info = {
             "side": self.side,
             "fens": fens[-5:],
@@ -185,6 +236,7 @@ class SimClient:
             "opp_initial_time": self.initial_time,
             "self_rating": self.rating,
             "opp_rating": self.opp_rating,
+            "prev_move_secs": self.prev_move_secs,
         }
         self.engine.update_info(info)
 
@@ -216,4 +268,6 @@ class SimClient:
 
         gesture = self._gesture(move_uci, own_time)
         kind = "book" if out.get("book_fast") else "engine"
-        return MoveDecision(move_uci, overhead + think + gesture, kind)
+        total_secs = overhead + think + gesture
+        self.prev_move_secs = total_secs
+        return MoveDecision(move_uci, total_secs, kind)
