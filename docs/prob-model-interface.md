@@ -69,6 +69,15 @@ A model subclasses `ProbModel` and implements `predict(context)` returning
   legacy `adjust_human_prob` before `post_process`
 - `predict_moves(context)`: the normalised, descending full path (what the
   engine consumes); `predict_many(contexts)` for batched models
+- `prior_distribution(context)`: the "un-altered" distribution used by the
+  winning-position human-prior tie-breaker (`compute_human_prior_adjustments`).
+  Default: the same as `predict_moves`. The legacy model overrides it with
+  the old `get_human_probabilities` output (blend + `adjust_human_prob`,
+  before `AlterMoveProbNN`); a policy net has only one distribution, so
+  `prior_distribution == predict_moves` for it.
+- `distributions(context)`: returns `(final, prior)` in one model pass
+  (default: one `predict_moves` call serves as both). The legacy model
+  overrides it to run blend+adjust once then alter.
 - `warmup()` / `close()`
 
 Models may return a **partial** distribution over legal moves (the legacy
@@ -81,11 +90,16 @@ scorer truncates at top 100); `predict_moves` renormalises.
   For look-ahead boards, `prev_board` is the board immediately before
   `board`; history is reconstructed from the FEN window extended with the
   look-ahead board.
-- `engine.get_human_probabilities(board, game_phase, log)` -> the raw
-  distribution before any alteration step (legacy path: exactly the old
-  phase-blend + adjust; policy net: its own distribution).
-- `engine._alter_move_prob_nn(...)` -> `pred_model.post_process(...)`
-  (identity for models with no alteration stage).
+- `engine.get_human_move_dists(board=None, ...)` -> `(final, prior)` from one
+  model pass (what `get_human_move` uses: `final` for candidate selection,
+  `prior` for the human-prior tie-breaker).
+- `engine.get_human_probabilities(board, game_phase, log)` -> the model's
+  `prior_distribution`: legacy = exactly the old `get_human_probabilities`
+  output (phase blend + adjust, before alteration); policy net = its own
+  distribution (same as `get_human_move_probs`).
+- `engine._alter_move_prob_nn(...)` -> `prob_model.post_process(...)`
+  (AlterMoveProbNN on an already-adjusted distribution for legacy; identity
+  for models with no alteration stage).
 - `engine.prob_model` -> the installed model (`describe()` gives a label).
   The legacy model still exposes `.scorers` / `.alter_model` under the old
   names `engine.human_scorers` / `engine.move_prob_altering_model` on the
@@ -127,8 +141,9 @@ For a non-policy architecture, subclass `ProbModel` and implement
   `adjust_human_prob` was a monotone power transform, so candidate ORDER is
   unchanged; the only downstream reader of probability MAGNITUDES is
   `compute_human_prior_adjustments` (winning-position tie-breaker), whose
-  log-ratio adjustments therefore differ slightly (policy net's distribution
-  is used un-tempered).
+  log-ratio adjustments therefore differ slightly: for legacy it reads the
+  old blend+adjust `get_human_probabilities`; for a policy net
+  `prior_distribution` is the net's un-tempered distribution.
 - The legacy `get_human_probabilities` runs a Stockfish mate-threat probe
   (`is_under_mate_threat`) and switches to the `defensive_tactics` scorer
   when it fires; the policy net has no such branch (and does not pay that

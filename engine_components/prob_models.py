@@ -105,6 +105,27 @@ class ProbModel:
         return {k: v / total for k, v in
                 sorted(probs.items(), key=lambda kv: kv[1], reverse=True)}
 
+    def prior_distribution(self, context: MoveContext):
+        """The "un-altered" human distribution used by the engine's
+        human-prior tie-breaker (`compute_human_prior_adjustments`: the
+        winning-position log-probability nudge over shortlisted moves).
+
+        Default: the model's final distribution (predict_moves). A model
+        with an explicit pre-process "raw" stage overrides this (the legacy
+        model returns its blend + adjust distribution, pre-alteration).
+        """
+        return self.predict_moves(context)
+
+    def distributions(self, context: MoveContext):
+        """Return (final_distribution, prior_distribution) in one pass.
+
+        Default: a single predict_moves call serves as both. Models whose
+        prior differs from the final (the legacy model: raw -> alter)
+        override this so the model is only run once per move.
+        """
+        probs = self.predict_moves(context)
+        return probs, probs
+
     def predict_many(self, contexts):
         """Batch hook. Default is a loop; models with batching can override."""
         return [self.predict_moves(c) for c in contexts]
@@ -300,13 +321,29 @@ class LegacyProbModel(ProbModel):
         """Legacy get_human_probabilities: blend + adjust (no alteration)."""
         return self._adjusted(ctx, self.predict(ctx))
 
-    def post_process(self, ctx: MoveContext, move_dic):
-        """adjust_human_prob then AlterMoveProbNN.forward_numpy.
+    def prior_distribution(self, ctx: MoveContext):
+        """The old get_human_probabilities output: blend + adjust, before
+        the AlterMoveProbNN stage (the human-prior tie-breaker's input)."""
+        return self.predict_raw(ctx)
 
-        Applied at the end of predict_moves so `predict()` alone is the
-        un-tempered blend (useful for scoring raw without adjust).
-        """
-        move_dic = self._adjusted(ctx, move_dic)
+    def distributions(self, ctx: MoveContext):
+        """(final, prior) in one pass: blend + adjust once, then alter."""
+        prior = self.predict_raw(ctx)
+        return self._normalise(self._alter(ctx, prior)), prior
+
+    def predict_moves(self, ctx: MoveContext):
+        """Full legacy chain: blend -> adjust (predict_raw) -> alter."""
+        return self._normalise(self._alter(ctx, self.predict_raw(ctx)))
+
+    @staticmethod
+    def _normalise(move_dic):
+        total = sum(move_dic.values())
+        if total <= 0:
+            return {}
+        return {k: v / total for k, v in
+                sorted(move_dic.items(), key=lambda kv: kv[1], reverse=True)}
+
+    def _alter(self, ctx: MoveContext, move_dic):
         start = time.time()
         altered, log_str = self.alter_model.forward_numpy(
             move_dic, ctx.board, ctx.prev_board, ctx.prev_prev_board)
@@ -314,6 +351,15 @@ class LegacyProbModel(ProbModel):
             ctx.log += log_str
             ctx.log += f"Time taken for move prob alteration: {time.time() - start} seconds \n"
         return altered
+
+    def post_process(self, ctx: MoveContext, move_dic):
+        """AlterMoveProbNN.forward_numpy on an already-adjusted distribution.
+
+        Matches the old alter_move_prob_nn(raw_from_get_human_probabilities):
+        the input is the get_human_probabilities output (blend + adjust), so
+        no adjust is applied here.
+        """
+        return self._alter(ctx, move_dic)
 
     def describe(self):
         return "legacy (4 MoveScorers + AlterMoveProbNN)"

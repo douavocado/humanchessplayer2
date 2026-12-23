@@ -331,6 +331,21 @@ class Engine:
             log=self.log if log else None)
         return self.prob_model.predict_moves(ctx)
 
+    def get_human_move_dists(self, board: Optional[chess.Board] = None,
+                             prev_board: Optional[chess.Board] = None,
+                             prev_prev_board: Optional[chess.Board] = None,
+                             log: bool = True):
+        """ (final, prior) human-move distributions for `board` in one model
+        pass. `final` is what the engine selects candidates from; `prior` is
+        the model's prior_distribution (the human-prior tie-breaker's input;
+        for a policy net the same distribution as `final`)."""
+        if board is None:
+            board = self.current_board
+        ctx = human_move_logic._context_for(
+            self, board, prev_board=prev_board, prev_prev_board=prev_prev_board,
+            log=self.log if log else None)
+        return self.prob_model.distributions(ctx)
+
     def _alter_move_probabilties(self, move_dic : dict, board:chess.Board, prev_board:Optional[chess.Board] = None, prev_prev_board:Optional[chess.Board] = None, log:bool = True):
         """ Given a move dictionary with move uci as key and value as their unaltered
             probabilities, we alter the probabilties to make moves stick out more
@@ -372,17 +387,14 @@ class Engine:
                 self.log += "Did not find matching position in opening database. Resorting to human move. \n"
         
         # Now get the human move distribution from the engine's probability
-        # model (the full path: raw -> adjust -> alteration when the model
-        # has one; a direct policy net is just its own distribution).
-        altered_move_dic = self.get_human_move_probs(self.current_board)
-        # The raw (pre-alteration) distribution is still used below by the
-        # human-prior tie-breaker: with the legacy model it is the fixed
-        # get_human_probabilities output; for other models the full output
-        # is the only distribution and stands in for it.
-        if isinstance(self.prob_model, prob_models.LegacyProbModel):
-            un_altered_move_dic = self.get_human_probabilities(self.current_board, game_phase)
-        else:
-            un_altered_move_dic = altered_move_dic
+        # model in one pass: `altered_move_dic` is the final distribution
+        # (legacy: blend + adjust + AlterMoveProbNN; policy net: its own);
+        # `un_altered_move_dic` is the model's prior_distribution for the
+        # winning-position human-prior tie-breaker (legacy: the old
+        # get_human_probabilities output, pre-alteration; policy net: the
+        # same single distribution).
+        altered_move_dic, un_altered_move_dic = self.get_human_move_dists(
+            self.current_board)
 
         # In the rare case where we have not manage to find any human moves, we
         # substitute a computer made one

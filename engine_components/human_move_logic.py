@@ -191,19 +191,7 @@ def get_human_probabilities(engine, board, game_phase, log=True,
     ctx = _context_for(engine, board, game_phase=game_phase,
                        prev_board=prev_board, prev_prev_board=prev_prev_board,
                        log=engine.log if log else None)
-    model = engine.prob_model
-    raw = model.predict(ctx)
-    if getattr(model, "apply_adjust", False):
-        # A model that returns an un-tempered raw distribution opts in to
-        # the legacy adjust_human_prob (the legacy model does it itself in
-        # post_process). Same arithmetic, driven by the context so it works
-        # for look-ahead boards too.
-        raw = prob_models.apply_adjust(ctx, raw)
-        if log:
-            engine.log += "Move_dic after normalising alteration: {} \n".format(
-                {board.san(chess.Move.from_uci(k)): round(v, 5)
-                 for k, v in raw.items()})
-    return raw
+    return engine.prob_model.prior_distribution(ctx)
 
 
 def alter_move_prob_nn(engine, move_dic, board, prev_board=None,

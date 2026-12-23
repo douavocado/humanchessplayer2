@@ -245,6 +245,44 @@ class TestLegacyEquivalence(unittest.TestCase):
         self.assertEqual(set(model.scorers), set(model.human_scorers))
         self.assertIs(model.alter_model, model.move_prob_altering_model)
 
+    def test_get_human_probabilities_includes_adjust(self):
+        # The old get_human_probabilities output is blend + adjust_human_prob
+        # (not the bare blend). Force a non-trivial power_factor: winning eval
+        # and few pieces left, so the adjust step visibly reshapes it.
+        from engine_components.prob_models import apply_adjust, MoveContext
+        board = chess.Board("8/8/8/3k4/8/8/3QK3/8 w - - 0 50")
+        self.engine.input_info["side"] = chess.WHITE
+        self.engine.input_info["fens"] = [board.fen()]
+        self.engine.stockfish_analysis = [{
+            "score": chess.engine.PovScore(chess.engine.Cp(900), chess.WHITE)}]
+        try:
+            got = self.engine.get_human_probabilities(board, phase_of_game(board),
+                                                      log=False)
+            ctx = self.engine.prob_model  # via context helper below
+            from engine_components.human_move_logic import _context_for
+            ctx = _context_for(self.engine, board)
+            blend = self.engine.prob_model.predict(ctx)
+            adjusted = apply_adjust(ctx, blend)
+            # the adjust must actually have done something here
+            self.assertGreater(max(abs(float(adjusted[k]) - float(blend[k]))
+                                   for k in blend), 1e-4)
+            self.assertEqual(set(got), set(adjusted))
+            for k in adjusted:
+                self.assertAlmostEqual(float(got[k]), float(adjusted[k]),
+                                       places=9)
+        finally:
+            self.engine.input_info["side"] = chess.BLACK
+            self.engine.input_info["fens"] = [HIST_FEN, PREV_FEN, MIDGAME_FEN]
+            self.engine.stockfish_analysis = [{
+                "score": chess.engine.PovScore(chess.engine.Cp(100), chess.BLACK)}]
+
+    def test_dists_prior_is_get_human_probabilities(self):
+        board = chess.Board(MIDGAME_FEN)
+        final, prior = self.engine.get_human_move_dists(board, log=False)
+        self.assertEqual(prior, self.engine.get_human_probabilities(
+            board, phase_of_game(board), log=False))
+        self.assertEqual(final, self.engine.get_human_move_probs(board, log=False))
+
 
 class TestPolicyModelInEngine(unittest.TestCase):
     """Swapping the engine to a direct policy net end-to-end."""
