@@ -30,6 +30,29 @@ from common.search_constants import (
     AMBIGUITY_WC_WINDOW,
 )
 
+# How many recent FENs the engine remembers per game (past the window the
+# client sends). The policy nets only consume the last few moves / boards;
+# 12 covers the client's 8-fen window plus slack for a wipe, and costs
+# nothing per call beyond slicing.
+FEN_HISTORY_CAP = 12
+
+
+def _splice_fen_window(history, window):
+    """Splice a rolling FEN window onto the remembered game history.
+
+    Like common.utils.reconcile_position_history but on FENs: overlap the
+    longest tail of `history` with the head of `window`. No overlap means
+    the history was wiped (or this is a new game): start over from the
+    window. FENs, not repetition keys, because the policy model needs move
+    numbers/turn too for position_history_from_fens.
+    """
+    if not window:
+        return list(history or [])
+    for overlap in range(min(len(history or []), len(window)), 0, -1):
+        if history[-overlap:] == window[:overlap]:
+            return list(history[:-overlap]) + list(window)
+    return list(window)
+
 
 def compute_ambiguity(sharpness_scan):
     """ How many of the scanned candidates are about as good as the best one.
@@ -91,6 +114,8 @@ def update_info(engine, info_dic, auto_update_analytics=True):
         engine.input_info["position_counts"] = None
     if "base_initial_time" not in info_dic:
         engine.input_info["base_initial_time"] = None
+    if "fens_history" not in info_dic:
+        engine.input_info["fens_history"] = None
 
     # if more than one historic fen and moves are given, then use this movestack to
     # also account for repetition
@@ -120,9 +145,26 @@ def update_info(engine, info_dic, auto_update_analytics=True):
     # (live sessions and simulation batches alike), so when the ply count
     # goes backwards we are in a new game -- resample per-game character.
     ply = engine.current_board.ply()
-    if engine.game_pace_sf is None or (engine._last_seen_ply is not None and ply < engine._last_seen_ply):
+    new_game = (engine._last_seen_ply is not None and ply < engine._last_seen_ply)
+    if engine.game_pace_sf is None or new_game:
         engine._sample_game_character()
     engine._last_seen_ply = ply
+    if new_game:
+        engine._fen_history = []
+
+    # Keep the longest FEN chain we have been given this game, for the
+    # policy-net models' move history / previous boards. The client sends
+    # "fens_history" after a scan history wipe (an unlinkable frame) so the
+    # model does not silently lose context; otherwise we splice the current
+    # window onto what we already hold (the window may be a shorter suffix,
+    # e.g. the simulator's 5-fen window). An unlinkable window replaces it.
+    fh = info_dic.get("fens_history")
+    fens_now = list(engine.input_info.get("fens") or [])
+    if fh and fens_now and fh[-1] == fens_now[-1]:
+        chain = list(fh)
+    else:
+        chain = _splice_fen_window(engine._fen_history, fens_now)
+    engine._fen_history = chain[-FEN_HISTORY_CAP:]
 
     engine.analytics_updated = False
 

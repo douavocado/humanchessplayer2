@@ -243,6 +243,11 @@ class Engine:
         self.game_scramble_fire_sf: Optional[float] = None
         self.game_ponder_width: Optional[int] = None
         self._last_seen_ply: Optional[int] = None
+        # Last FEN window seen this game (longest legally-linked chain we
+        # have been given), used to keep move history / previous boards for
+        # the policy-net models across a client-side history wipe. Reset on
+        # a new game (ply going backwards), like _last_seen_ply.
+        self._fen_history: list = []
         # A bool to track whether we have updated analytics following updating info
         self.analytics_updated = False
 

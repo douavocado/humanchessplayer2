@@ -109,6 +109,22 @@ def _context_for(engine, board, game_phase=None, prev_board=None,
     """Build the MoveContext the prob models consume from engine state."""
     input_info = getattr(engine, "input_info", None) or {}
     fens = input_info.get("fens") or []
+    # The engine remembers the longest FEN chain it has seen this game
+    # (state.update_info), so a client-side history wipe does not strip the
+    # policy-net models of their recent-move / previous-board context. Use
+    # it only when it extends the current window and ends at the same
+    # position (a look-ahead board still gets its own explicit boards).
+    remembered = getattr(engine, "_fen_history", None) or []
+    if len(remembered) > len(fens) and fens:
+        try:
+            same = (chess.Board(remembered[-1]).board_fen()
+                    == chess.Board(fens[-1]).board_fen()
+                    and chess.Board(remembered[-1]).turn
+                    == chess.Board(fens[-1]).turn)
+        except ValueError:
+            same = False
+        if same:
+            fens = remembered
     # Only borrow prev boards from the engine's FEN history when the board
     # asked about IS the engine's current position; a look-ahead board
     # (pondering a reply) gets its prev boards from its caller.

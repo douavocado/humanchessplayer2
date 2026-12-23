@@ -693,6 +693,7 @@ def set_game(starting_time):
     PONDER_DIC = {}
     # reset the full-game position history (repetition awareness)
     POSITION_HISTORY.clear()
+    DYNAMIC_INFO.pop("fens_history", None)
     _sync_position_history()
     return True
 
@@ -723,6 +724,70 @@ def _repetition_key(board: chess.Board) -> str:
         number and halfmove clock are deliberately excluded, which is exactly
         what Board.epd() gives us. """
     return board.epd()
+
+
+def link_fen_chain(fens: list) -> list:
+    """ A maximal legally-linked chain through `fens` (oldest -> newest).
+
+        A history wipe (an unlinkable scan, see update_dynamic_info_from_
+        fullimage) resets DYNAMIC_INFO["fens"] to one position, but the
+        pre-wipe window is still the best evidence of the game's trajectory.
+        The engine's M2 policy-net models consume move history and previous
+        boards reconstructed from the fen chain, so losing it costs the
+        model real context (measured: ~half the probability mass moves when
+        a 4-move history is replaced by zeros).
+
+        Walk the window forward: a step that links legally continues the
+        chain; a step that does not (a misread square, a missed move) ends
+        the old chain and starts a new one at that fen. Both ends are legal
+        positions, so the truncated chain is still a valid chain to
+        reconstruct from -- possibly only one step long, which is the old
+        wipe behaviour.
+    """
+    if not fens:
+        return []
+    chain = [fens[0]]
+    for nxt in fens[1:]:
+        b0 = chess.Board(chain[-1])
+        b1 = chess.Board(nxt)
+        if b0.board_fen() == b1.board_fen() and b0.turn == b1.turn:
+            continue
+        res = patch_fens(chain[-1], nxt)
+        if res is None:
+            # The scraper always claims white to move; a scraped fen whose
+            # turn is off by one still links legally with the other side to
+            # move. Keep the scraped fen as the chain end (it is what the
+            # engine's fens window holds) and use the linked fens before it.
+            b1.turn = not b1.turn
+            probe = patch_fens(chain[-1], b1.fen())
+            if probe is not None:
+                chain.extend(probe[1][1:])
+                chain[-1] = nxt
+                continue
+        if res is None:
+            chain = [nxt]
+        else:
+            chain.extend(res[1][1:])
+    return chain
+
+
+def _record_fen_history_for_wipe(pre_wipe_fens, new_fen):
+    """ Remember the window a wipe is about to discard (including the new
+        fen it was replaced by) so the engine keeps its history.
+
+        The engine input_dic carries this as "fens_history", separate from
+        "fens": the linking logic must keep seeing the wiped window (a stale
+        pre-wipe tail picked up again by patch_fens could breed phantom
+        links), but history reconstruction needs the longer chain
+        `link_fen_chain` yields. If an earlier wipe already left a chain,
+        extend that instead of the short fresh window.
+    """
+    base = DYNAMIC_INFO.get("fens_history") or []
+    if base and pre_wipe_fens and base[-1] == pre_wipe_fens[-1]:
+        base = list(base) + list(pre_wipe_fens)[1:]
+    elif not base:
+        base = list(pre_wipe_fens)
+    DYNAMIC_INFO["fens_history"] = link_fen_chain(base + [new_fen])
 
 
 def _sync_position_history():
@@ -1258,6 +1323,16 @@ def update_dynamic_info_from_fullimage():
             DYNAMIC_INFO["fens"] = DYNAMIC_INFO["fens"][-FEN_NO_CAP:]
             DYNAMIC_INFO["last_moves"].extend(last_moves)
             DYNAMIC_INFO["last_moves"] = DYNAMIC_INFO["last_moves"][-(FEN_NO_CAP-1):]
+            # A wipe left a shortened chain for the engine; keep extending
+            # it as the fresh window links up again, so it does not stay at
+            # the pre-wipe length for the rest of the game.
+            fh = DYNAMIC_INFO.get("fens_history")
+            if fh is not None:
+                if fh and fh[-1] == prev_fen:
+                    fh = fh + changed_fens[1:]
+                else:
+                    fh = link_fen_chain(fh + changed_fens)
+                DYNAMIC_INFO["fens_history"] = fh[-FEN_NO_CAP:]
         else:
             # Unlinkable frames are usually mid-animation misreads, not
             # genuine missed-move resyncs; wiping history off one poisons
@@ -1296,6 +1371,7 @@ def update_dynamic_info_from_fullimage():
             )
             LOG += "ERROR: Couldn't find linking move between fens {} and {}. Debug files saved: {}. Defaulting to singular fen history and wiping last_move history. \n".format(prev_fen, now_fen, debug_files)
             last_moves = []
+            _record_fen_history_for_wipe(DYNAMIC_INFO["fens"][:-1], DYNAMIC_INFO["fens"][-1])
             DYNAMIC_INFO["fens"] = DYNAMIC_INFO["fens"][-1:]
             DYNAMIC_INFO["last_moves"] = []
     

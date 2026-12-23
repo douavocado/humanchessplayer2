@@ -347,5 +347,91 @@ class TestPolicyModelInEngine(unittest.TestCase):
                       board.legal_moves)
 
 
+class TestWipeHistoryMemory(unittest.TestCase):
+    """The engine's per-game FEN memory and _context_for using it after a
+    client-side history wipe (see testing/client/test_wipe_fen_history.py)."""
+
+    class _FakeEngine:
+        def __init__(self, fens, side=chess.WHITE):
+            self.input_info = {"fens": list(fens), "side": side,
+                               "last_moves": []}
+            self._fen_history = []
+
+    def test_splice_window_overlap_and_wipe(self):
+        from engine_components.state import _splice_fen_window
+        a, b, c, d = "fen-a", "fen-b", "fen-c", "fen-d"
+        self.assertEqual(_splice_fen_window([a, b, c], [b, c, d]),
+                         [a, b, c, d])
+        # a wiped window starts a fresh history
+        self.assertEqual(_splice_fen_window([a, b, c], [d]), [d])
+        # unchanged window is a no-op
+        self.assertEqual(_splice_fen_window([a, b, c], [a, b, c]),
+                         [a, b, c])
+
+    def test_context_for_prefers_remembered_chain_after_wipe(self):
+        from engine_components.human_move_logic import _context_for
+        # the full 8-fen chain from the 2026-12-23 wipe, and the wiped
+        # window the client now sends (single fen)
+        fens = [
+            'r1bq1rk1/pp2ppbp/2p2np1/6B1/3PB3/2P2N2/PP2QPPP/R3K2R w KQ - 4 11',
+            'r1bq1rk1/pp2ppbp/2p2np1/6B1/3P4/2PB1N2/PP2QPPP/R3K2R b KQ - 5 11',
+            'r2q1rk1/pp2ppbp/2p2np1/6B1/3P2b1/2PB1N2/PP2QPPP/R3K2R w KQ - 6 12',
+            'r2q1rk1/pp2ppbp/2p2np1/6B1/3P2b1/2PB1N2/PP2QPPP/2KR3R b - - 7 12',
+            'r2qr1k1/pp2ppbp/2p2np1/6B1/3P2b1/2PB1N2/PP2QPPP/2KR3R w - - 8 13',
+            'r2qr1k1/pp2ppbp/2p2np1/6B1/3P2b1/2PB1N1P/PP2QPP1/2KR3R b - - 0 13',
+            'r2qr1k1/pp2ppbp/2p1bnp1/6B1/3P4/2PB1N1P/PP2QPP1/2KR3R w - - 1 14',
+            'r2qr1k1/pp2ppbp/2p1bnp1/6B1/3P4/2PB1N1P/PP2QPP1/1K1R3R b - - 2 14',
+        ]
+        board = chess.Board(fens[-1])
+        eng = self._FakeEngine([fens[-1]], side=chess.BLACK)
+        eng._fen_history = list(fens)
+        ctx = _context_for(eng, board)
+        self.assertEqual(len(ctx.hist), 4)
+        self.assertIsNotNone(ctx.prev_board)
+        self.assertIsNotNone(ctx.prev_prev_board)
+        # without the memory, the wiped window gives no history
+        eng2 = self._FakeEngine([fens[-1]], side=chess.BLACK)
+        ctx2 = _context_for(eng2, board)
+        self.assertIsNone(ctx2.hist)
+        self.assertIsNone(ctx2.prev_board)
+
+    def test_update_info_remembers_the_chain_and_resets_on_new_game(self):
+        from engine_components.state import update_info
+        # a minimal stub engine that only supports what update_info touches
+        from unittest.mock import MagicMock
+        eng = MagicMock()
+        eng.log = ""
+        eng.input_info = {}
+        eng._last_seen_ply = None
+        eng.game_pace_sf = 1.0
+        eng._fen_history = []
+        eng.opening_book_fast_path = False
+
+        start = chess.Board()
+        mv1 = chess.Board()
+        mv1.push_uci("e2e4")
+        mv2 = chess.Board()
+        mv2.push_uci("e2e4")
+        mv2.push_uci("e7e5")
+        update_info(eng, {"fens": [start.fen(), mv1.fen()],
+                          "last_moves": ["e2e4"], "side": chess.BLACK},
+                    auto_update_analytics=False)
+        self.assertEqual(eng._fen_history, [start.fen(), mv1.fen()])
+        # a wiped window of just the current position keeps the memory
+        # (fens_history not set, window not a suffix overlap -> splice starts
+        # over; this is the client's job via fens_history)
+        update_info(eng, {"fens": [start.fen(), mv1.fen(), mv2.fen()],
+                          "last_moves": ["e2e4", "e7e5"], "side": chess.WHITE},
+                    auto_update_analytics=False)
+        self.assertEqual(eng._fen_history,
+                         [start.fen(), mv1.fen(), mv2.fen()])
+        # a new game (ply goes backwards) replaces the memory
+        fresh = chess.Board()
+        update_info(eng, {"fens": [fresh.fen()], "last_moves": [],
+                          "side": chess.WHITE},
+                    auto_update_analytics=False)
+        self.assertEqual(eng._fen_history, [fresh.fen()])
+
+
 if __name__ == "__main__":
     unittest.main()
