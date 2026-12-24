@@ -44,6 +44,21 @@ engine = Engine(prob_model=MyProbModel())   # any ProbModel subclass
 Weights resolution: an absolute path, a path relative to the repo root, or a
 bare filename found in `models/model_weights/`.
 
+Available policy-net checkpoints:
+
+| checkpoint | body | input | notes |
+|---|---|---|---|
+| `policy_m11_full.pt` | CNN | 34 planes | M1.1, no history |
+| `policy_m2_mixed.pt` | CNN | 55 planes | M2 + 4-move history, bullet+blitz mix (default) |
+| `policy_m2b_full.pt` | CNN | 79 planes | + 2 previous-board piece planes |
+| `policy_m2_hist8.pt` | CNN | 75 planes | 8-move history |
+| `policy_tr_mixed_e8.pt` | square-token transformer + GAB (`models/chessformer.py`) | 55 planes | Chessformer-style body, 8 epochs on the bullet+blitz mix; same `PolicyNetProbModel` path |
+
+The transformer checkpoint carries its architecture in the checkpoint config
+(`body="transformer"`, `tr_layers`, `tr_heads`, `tr_gab`), which
+`models/infer.py` passes to `BoardPolicyNet`; no code branch is needed at the
+call site.
+
 ## The contract (`engine_components/prob_models.py`)
 
 `MoveContext` carries everything the engine knows about the position:

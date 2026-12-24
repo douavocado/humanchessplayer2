@@ -111,22 +111,55 @@ class BoardPolicyNet(nn.Module):
     def __init__(self, n_planes, move_feat_dim, channels=64, blocks=4,
                  move_hidden=64, head_hidden=64, square_readout=False,
                  move_feat_from_dim=64, move_feat_to_dim=64,
-                 head_type="mlp"):
+                 head_type="mlp", attn_heads=4, attn_dim=64,
+                 body="cnn", tr_layers=4, tr_heads=4, tr_mlp=None,
+                 tr_gab="gab"):
         """head_type:
              "mlp"       M1/M1.1 per-move feature MLP head (default)
              "plane"     AlphaZero-style 73-plane move conv head only
              "plane_mlp" plane head logits + the MLP head logits
+             "fromto"    Chessformer-style source-destination attention head
+                         (64 from queries x 64 to keys -> 64x64 move logits)
+             "fromto_mlp" fromto logits + the MLP head logits
+        body:
+             "cnn"       conv stem + residual blocks (M1/M2, default)
+             "transformer" 64 square tokens + GAB attention layers (Chessformer);
+                           `channels` is the token width d_model, `tr_layers`
+                           the number of layers, `tr_heads` the attention heads
         """
         super().__init__()
         self.head_type = head_type
+        self.body = body
         self.square_readout = square_readout
         self.move_feat_from_dim = move_feat_from_dim
         self.move_feat_to_dim = move_feat_to_dim
-        self.stem = nn.Conv2d(n_planes, channels, 3, padding=1)
-        self.blocks = nn.ModuleList([ResBlock(channels) for _ in range(blocks)])
+        if body == "transformer":
+            from chessformer import SquareTransformer
+            self.stem = None
+            self.blocks = nn.ModuleList()
+            self.transformer = SquareTransformer(
+                n_planes, d_model=channels, n_heads=tr_heads,
+                layers=tr_layers, mlp_dim=tr_mlp or 2 * channels,
+                gab_mode=tr_gab)
+        else:
+            self.transformer = None
+            self.stem = nn.Conv2d(n_planes, channels, 3, padding=1)
+            self.blocks = nn.ModuleList([ResBlock(channels) for _ in range(blocks)])
         if head_type in ("plane", "plane_mlp"):
             self.move_plane_conv = nn.Conv2d(channels, NUM_MOVE_PLANES, 3, padding=1)
-        if head_type in ("mlp", "plane_mlp"):
+        if head_type in ("fromto", "fromto_mlp"):
+            # From-to attention head (Chessformer 3.3): per-head query/key
+            # projections of the 64 square vectors, scaled dot product gives
+            # one from->to logit per head and square pair, heads are summed.
+            self.attn_heads = attn_heads
+            self.attn_dim = attn_dim
+            self.fq = nn.Linear(channels, attn_heads * attn_dim)
+            self.fk = nn.Linear(channels, attn_heads * attn_dim)
+            self.fscale = attn_dim ** -0.5
+            # promotions: a bias per (promo piece, to-square) added to the
+            # traversal logit (Chessformer A.3); promo type 2..5 -> 0..3
+            self.promo_bias = nn.Linear(channels, 4)
+        if head_type in ("mlp", "plane_mlp", "fromto_mlp"):
             self.board_embed = nn.Sequential(
                 nn.Linear(2 * channels, 128), nn.ReLU())
             self.move_enc = nn.Sequential(
@@ -145,6 +178,8 @@ class BoardPolicyNet(nn.Module):
                 nn.Linear(head_hidden, 1))
 
     def encode_board(self, planes):
+        if self.body == "transformer":
+            return self.transformer.encode_board(planes)  # [B, D, 8, 8]
         x = F.relu(self.stem(planes))
         for blk in self.blocks:
             x = blk(x)
@@ -163,7 +198,30 @@ class BoardPolicyNet(nn.Module):
             # gather over the flattened (plane, position) dim
             logits = torch.gather(mp_flat.reshape(B, -1), 1,
                                   idx.reshape(B, N))       # [B,N]
-        if self.head_type in ("mlp", "plane_mlp"):
+        if self.head_type in ("fromto", "fromto_mlp"):
+            # x [B, C, 8, 8] -> tokens [B, 64, C]; row 0 of the plane is rank
+            # 8 = flat index 0..7, matching the one-hot square encoding below.
+            tok = x.flatten(2).transpose(1, 2)             # [B,64,C]
+            Bx = tok.shape[0]
+            Hh, D = self.attn_heads, self.attn_dim
+            q = self.fq(tok).view(Bx, 64, Hh, D).permute(0, 2, 1, 3)  # [B,H,64,D]
+            k = self.fk(tok).view(Bx, 64, Hh, D).permute(0, 2, 1, 3)
+            m64 = torch.matmul(q, k.transpose(2, 3)) * self.fscale
+            m64 = m64.sum(dim=1)                           # [B,64,64] from x to
+            from_sq = feats[:, :, 0:64].argmax(dim=-1).clamp(0, 63)
+            to_sq = feats[:, :, 64:128].argmax(dim=-1).clamp(0, 63)
+            ar = torch.arange(Bx, device=x.device).unsqueeze(1)
+            ft_logits = m64[ar, from_sq, to_sq]            # [B,N]
+            # promotion bias: per (promo piece, to-square) additive bias,
+            # applied only to promotion moves (Chessformer A.3)
+            to_tok = tok[torch.arange(Bx, device=x.device).unsqueeze(1).expand_as(to_sq), to_sq]
+            pb = self.promo_bias(to_tok)                   # [B,N,4]
+            pflag = feats[:, :, 140] > 0.5
+            ptype = feats[:, :, 141:145].argmax(dim=-1)
+            pb_sel = pb.gather(2, ptype.unsqueeze(-1)).squeeze(-1)
+            ft_logits = ft_logits + torch.where(pflag, pb_sel, torch.zeros_like(pb_sel))
+            logits = ft_logits
+        if self.head_type in ("mlp", "plane_mlp", "fromto_mlp"):
             avg = x.mean(dim=(2, 3))
             mx = x.amax(dim=(2, 3))
             hb = self.board_embed(torch.cat([avg, mx], dim=1))  # [B,128]

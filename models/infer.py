@@ -103,7 +103,14 @@ class PolicyModel:
             self.prev_board_count = int(config.get("prev_board_count", prev_board_count))
         self.net = BoardPolicyNet(n_planes, MOVE_FEATURE_DIM, channels=channels,
                                   blocks=blocks, square_readout=square_readout,
-                                  head_type=head_type).to(self.device)
+                                  head_type=head_type,
+                                  attn_heads=int(config.get("attn_heads", 4)),
+                                  attn_dim=int(config.get("attn_dim", 64)),
+                                  body=config.get("body", "cnn"),
+                                  tr_layers=int(config.get("tr_layers", 4)),
+                                  tr_heads=int(config.get("tr_heads", 4)),
+                                  tr_mlp=config.get("tr_mlp"),
+                                  tr_gab=config.get("tr_gab", "gab")).to(self.device)
         if state is not None:
             self.net.load_state_dict(state)
         self.net.eval()
@@ -124,7 +131,10 @@ class PolicyModel:
             hist=hist if need_hist else None, hist_len=self.hist_len,
             prev_board_count=self.prev_board_count,
             history_planes_on=self.use_history)
-        expected = int(self.net.stem.in_channels)
+        if self.net.body == "transformer":
+            expected = int(self.net.transformer.in_proj.in_channels)
+        else:
+            expected = int(self.net.stem.in_channels)
         if planes.shape[0] != expected:
             raise RuntimeError(
                 "encoding produced %d planes but the checkpoint expects %d "

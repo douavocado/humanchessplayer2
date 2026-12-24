@@ -433,5 +433,43 @@ class TestWipeHistoryMemory(unittest.TestCase):
         self.assertEqual(eng._fen_history, [fresh.fen()])
 
 
+class TestTransformerPolicyCheckpoint(unittest.TestCase):
+    """The Chessformer-style square-token transformer checkpoint loads and
+    runs through the same PolicyNetProbModel / Engine path."""
+
+    WEIGHTS = "policy_tr_mixed_e8.pt"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.model = PolicyNetProbModel(resolve_weights(cls.WEIGHTS))
+
+    def test_loads_transformer_body(self):
+        net = self.model.model.net
+        self.assertEqual(net.body, "transformer")
+        self.assertEqual(net.head_type, "mlp")
+        self.assertTrue(self.model.uses_history)
+        self.assertEqual(self.model.model.hist_len, 4)
+
+    def test_probs_cover_legal_moves_and_normalise(self):
+        board = chess.Board(MIDGAME_FEN)
+        probs = self.model.predict_moves(prob_models.MoveContext(
+            board=board, hist=[], mood="confident"))
+        legal = {m.uci() for m in board.legal_moves}
+        self.assertEqual(set(probs), legal)
+        self.assertAlmostEqual(sum(probs.values()), 1.0, places=6)
+        self.assertEqual(list(probs.values()),
+                         sorted(probs.values(), reverse=True))
+
+    def test_engine_instantiates_with_checkpoint(self):
+        from engine import Engine
+        eng = Engine(log_file=None, prob_model=self.WEIGHTS)
+        try:
+            self.assertIsInstance(eng.prob_model, PolicyNetProbModel)
+            probs = eng.get_human_move_probs(chess.Board(MIDGAME_FEN), log=False)
+            self.assertAlmostEqual(sum(probs.values()), 1.0, places=6)
+        finally:
+            eng.close_engines()
+
+
 if __name__ == "__main__":
     unittest.main()
