@@ -31,18 +31,52 @@ engine.scramble_veto_p (gated on this game's scramble_skill, not a flat
 constant -- a panicky game must still occasionally queue an unsafe premove,
 see its own comment below) was the precedent this generalises.
 """
-import numpy as np
-
 import chess
 import chess.engine
+import numpy as np
 
 from common.board_information import (
-    PIECE_VALS, phase_of_game, calculate_threatened_levels, check_best_takeback_exists,
+    PIECE_VALS,
+    calculate_threatened_levels,
+    check_best_takeback_exists,
+    phase_of_game,
 )
-from common.utils import check_safe_premove
 from common.constants import FLAG_RACE_TIME
 from common.search_constants import PREMOVE_SCAN_MULTIPV
+from common.utils import check_safe_premove
 from engine_components import opening_book
+
+
+def _takeback_capture_candidates(board, side):
+    """Opponent captures that leave us a legal recapture on the capture square.
+
+    Widened from the old ``victim_value - attacker_value > -0.6`` filter,
+    which skipped any opponent capture where the moving piece was worth more
+    than the captured piece (Nxe4 or Rxa2 for a defended pawn, etc). Any
+    capture with a legal recapture is a candidate; sorted so the captures
+    most attractive to the opponent are checked first. A capture with no
+    legal recapture is skipped before spending a Stockfish probe.
+    """
+    out: list[tuple[float, float, chess.Move]] = []
+    for move_obj in board.legal_moves:
+        if not board.is_capture(move_obj):
+            continue
+        target = move_obj.to_square
+        victim = board.piece_type_at(target)
+        if victim is None:
+            # En-passant target is empty on the board; is_takeback() also
+            # ignores it, so it cannot produce a takeback premove.
+            continue
+        probe = board.copy()
+        probe.push(move_obj)
+        if not any(m.to_square == target for m in probe.legal_moves):
+            continue
+        attacker = board.piece_type_at(move_obj.from_square)
+        from_value = PIECE_VALS.get(attacker, 0)
+        to_value = PIECE_VALS.get(victim, 0)
+        out.append((to_value - from_value, to_value, move_obj))
+    out.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in out]
 
 
 def get_premove(engine, board, side, takeback_only=False):
@@ -62,18 +96,14 @@ def get_premove(engine, board, side, takeback_only=False):
     # Next check for takeback premoves
     # We define takebacks here to be moves that the opposition can make that
     # capture material, and it is in our best interest to capture back.
-    for move_obj in board.legal_moves:
-        from_value = PIECE_VALS[board.piece_type_at(move_obj.from_square)]
-        piece_type_to = board.piece_type_at(move_obj.to_square)
-        if piece_type_to is not None:
-            to_value = PIECE_VALS[piece_type_to]
-            if to_value - from_value > -0.6: # roughly similar trade
-                exists, takeback_move_uci = check_best_takeback_exists(board.copy(), move_obj.uci(), engine=engine.stockfish_engine)
-                if exists == True:
-                    # then we have a best takeback
-                    premove_uci = takeback_move_uci
-                    engine.log += "Detected and returning takeback premove: {}. \n".format(premove_uci)
-                    return premove_uci
+    for move_obj in _takeback_capture_candidates(board, side):
+        exists, takeback_move_uci = check_best_takeback_exists(
+            board.copy(), move_obj.uci(), engine=engine.stockfish_engine)
+        if exists == True:
+            # then we have a best takeback
+            premove_uci = takeback_move_uci
+            engine.log += "Detected and returning takeback premove: {}. \n".format(premove_uci)
+            return premove_uci
 
     if takeback_only == True: # if we are only looking for takeback premoves
         return None

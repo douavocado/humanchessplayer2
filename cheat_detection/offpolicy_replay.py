@@ -519,8 +519,11 @@ def _summarize_bucket(rows: list[dict[str, Any]], cfg: AnalysisConfig) -> dict[s
         b_emt = sum(r["b_emt"] for r in emt_rows) / ne
         h_inst = sum(1 for r in emt_rows if r["h_emt"] < cfg.instant_move_secs) / ne
         b_inst = sum(1 for r in emt_rows if r["b_emt"] < cfg.instant_move_secs) / ne
-        h_long = sum(1 for r in emt_rows if r["h_emt"] >= cfg.long_think_secs) / ne
-        b_long = sum(1 for r in emt_rows if r["b_emt"] >= cfg.long_think_secs) / ne
+        # Match features.aggregate_features: a long think is strictly greater
+        # than the threshold. Using >= here turned every 2.0s human clock into
+        # a long think on 1s-quantised PGNs and inflated the human rate 2.5x.
+        h_long = sum(1 for r in emt_rows if r["h_emt"] > cfg.long_think_secs) / ne
+        b_long = sum(1 for r in emt_rows if r["b_emt"] > cfg.long_think_secs) / ne
         emt_corr = _pearson(
             [r["h_emt"] for r in emt_rows],
             [r["b_emt"] for r in emt_rows],

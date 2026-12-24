@@ -20,14 +20,23 @@ So these tests pin the property the sweep actually relied on -- that the knob
 selects genuinely different candidate sets -- so it cannot silently decay into
 a no-op.
 """
+import random
 import re
 import unittest
 
 import chess
+import numpy as np
+import torch
 
 from common.search_constants import REEVAL_ORDER, REEVAL_ORDERS
 from engine import Engine
 from engine_components import ponderer
+
+
+def _seed_all(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
 # Quiet middlegame positions with enough legal moves that the re-evaluation
 # budget cannot cover them all, which is the regime where ordering matters.
@@ -93,6 +102,7 @@ class TestReevalOrder(unittest.TestCase):
         engines = {}
         try:
             for order in REEVAL_ORDERS:
+                _seed_all(4242)  # per-game character draws must match across orders
                 engines[order] = Engine(log_file=None, reeval_order=order)
                 seen[order] = [_reevaluated(engines[order], fen)
                                for fen in POSITIONS]

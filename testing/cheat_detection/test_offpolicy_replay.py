@@ -14,6 +14,7 @@ from cheat_detection.analyze import build_parser
 from cheat_detection.config import AnalysisConfig
 from cheat_detection.engine_analysis import Candidate, PositionEval
 from cheat_detection.offpolicy_replay import (
+    _summarize_bucket,
     evaluate_replays,
     format_offpolicy_markdown,
     load_replays_jsonl,
@@ -164,6 +165,26 @@ class TestOffPolicyReplay(unittest.TestCase):
         self.assertIn("Exact human-move match", md)
         self.assertIn("By Eval Regime", md)
         self.assertIn("75.0%", md)
+
+    def test_long_think_rate_is_strictly_greater_than_threshold(self):
+        # Matches features.aggregate_features: a 2.0s move is not a long
+        # think at the 60+0 threshold. Using >= inflated 1s-PGN human rates.
+        cfg = AnalysisConfig()
+        row = {
+            "exact_match": True, "h_t1": True, "b_t1": True,
+            "h_cp_loss": 0.0, "b_cp_loss": 0.0,
+            "h_wc_loss": 0.0, "b_wc_loss": 0.0,
+            "h_blunder": False, "b_blunder": False,
+            "h_emt": cfg.long_think_secs, "b_emt": cfg.long_think_secs,
+        }
+        res = _summarize_bucket([row], cfg)
+        self.assertEqual(res["human_long_think_rate"], 0.0)
+        self.assertEqual(res["bot_long_think_rate"], 0.0)
+        row2 = dict(row, h_emt=cfg.long_think_secs + 0.01,
+                    b_emt=cfg.long_think_secs + 0.01)
+        res2 = _summarize_bucket([row2], cfg)
+        self.assertEqual(res2["human_long_think_rate"], 1.0)
+        self.assertEqual(res2["bot_long_think_rate"], 1.0)
 
     def test_analyze_cli_parses_replay_subcommand(self):
         parser = build_parser()

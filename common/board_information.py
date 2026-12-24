@@ -15,7 +15,7 @@ from common.constants import (
     PATH_TO_STOCKFISH, FORK_MIN_GAIN, PHASE_BRIDGE_WIDTH,
     PROGRESS_REPEAT_PENALTY, PROGRESS_UNDO_PENALTY, PROGRESS_CAPTURE_BONUS,
     PROGRESS_PAWN_PUSH_BONUS, PROGRESS_PASSED_PAWN_BONUS, PROGRESS_PROMOTION_BONUS,
-    PROGRESS_PAWN_ADVANCE_COEFF,
+    PROGRESS_PAWN_ADVANCE_COEFF, TAKEBACK_PREMOVE_MIN_CP,
 )
 
 PIECE_VALS = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3.5, chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 1000}
@@ -605,10 +605,10 @@ def check_best_takeback_exists(prev_board:chess.Board, last_move_uci:str, engine
         best_move_uci = stockfish_analysis[0]["pv"][0].uci()
         
         if is_takeback(prev_board, last_move_uci, best_move_uci):
-            if cp_diff > 30:
-                return True, best_move_uci                  
+            if cp_diff >= TAKEBACK_PREMOVE_MIN_CP:
+                return True, best_move_uci
             else:
-                return False , None # there is a takeback, but not the best move by ar
+                return False, None  # takeback is best, but not by enough margin
     return False, None
 
 def new_attacked(prev_fen, fen, color):

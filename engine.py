@@ -28,6 +28,7 @@ from common.constants import (PATH_TO_STOCKFISH,
                               AMBIGUITY_FORCED_SNAP_DELTA, AMBIGUITY_MESSY_SNAP_DELTA,
                               OPENING_BOOK_FAST_PATH, GAME_PONDER_WIDTH_BASE,
                               LIQUIDATE_HUMAN_EVAL_CAP,
+                              TAKEBACK_PREMOVE_MIN_SEARCH_PROB,
                               )
 
 from common.board_information import (
@@ -1089,12 +1090,14 @@ class Engine:
                 full_premove_prob = 0.0
             if np.random.random() < min(full_premove_prob * premove_sf, 0.98):
                 return_dic["premove"] = self.get_premove(after_board, self.input_info["side"])
-            elif np.random.random() < premove_sf:
-                # look for takeback premoves only
+            elif np.random.random() < max(premove_sf, TAKEBACK_PREMOVE_MIN_SEARCH_PROB):
+                # look for takeback premoves only; cheap and safe enough to
+                # keep a probability floor even in reluctant-premove games
                 return_dic["premove"] = self.get_premove(after_board, self.input_info["side"], takeback_only=True)
             else:
                 return_dic["premove"] = None
-                self.log += "Skipped premove search this move (premove propensity {:.2f}). \n".format(premove_sf)
+                self.log += "Skipped premove search this move (premove propensity {:.2f}, takeback floor {:.2f}). \n".format(
+                    premove_sf, TAKEBACK_PREMOVE_MIN_SEARCH_PROB)
             premove_end = time.time()
             self.log += "Premove search took {} seconds. \n".format(premove_end-premove_start)
         else:
@@ -1143,8 +1146,10 @@ class Engine:
                 if chess.Move.from_uci(response_move_uci) in b.legal_moves:
                     b.push_uci(response_move_uci)
                     # get premove for the board -- gated by this game's premove
-                    # propensity, like the direct premove searches above
-                    if np.random.random() < (self.game_premove_sf if self.game_premove_sf is not None else 1.0):
+                    # propensity with the same takeback-search floor as the
+                    # direct premove searches above
+                    ponder_premove_sf = self.game_premove_sf if self.game_premove_sf is not None else 1.0
+                    if np.random.random() < max(ponder_premove_sf, TAKEBACK_PREMOVE_MIN_SEARCH_PROB):
                         premove = self.get_premove(b, self.input_info["side"], takeback_only=True)
                     else:
                         premove = None

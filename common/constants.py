@@ -68,6 +68,18 @@ CHECK_SF_DIC = {"confident": 1.2022,
                 "hurry": 1.9,
                 "flagging": 1.6}
 TAKEBACK_SF = 2.6469
+# Widened takeback premove acceptance: the old >30cp margin rejected recaptures
+# that were best by a smaller but still clear margin, and the old capture
+# filter skipped any opponent capture where the moving piece was worth more
+# than the captured piece (e.g. Nxe4 or Rxa2 taking a defended pawn/unit).
+# Requiring the Stockfish top move itself to be a takeback is the safety gate;
+# when it is, even a narrow positive margin is enough to queue the recapture.
+TAKEBACK_PREMOVE_MIN_CP = 0.0
+# A reluctant game (low game_premove_sf) was skipping the takeback-only
+# search on most moves, so obvious recaptures never got queued. Give the
+# cheap takeback search its own probability floor while leaving full premove
+# propensity on the per-game draw.
+TAKEBACK_PREMOVE_MIN_SEARCH_PROB = 0.5
 # Boost for moves that deal with an opponent pawn ONE STEP from promoting
 # (block/capture/cover the promotion square so a promoted piece cannot
 # survive). A human sees a pawn on the 2nd rank like a gun on the table,
