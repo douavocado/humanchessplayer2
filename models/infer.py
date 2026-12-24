@@ -13,7 +13,8 @@ import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from encoding import encode_position, NUM_PLANES, MOVE_FEATURE_DIM  # noqa: E402
+from encoding import (encode_position, NUM_PLANES, NUM_PLANES_V2,  # noqa: E402
+                      MOVE_FEATURE_DIM, MOVE_FEATURE_DIM_V2)
 from policy_net import BoardPolicyNet  # noqa: E402
 
 
@@ -38,6 +39,13 @@ class PolicyModel:
             else:
                 state = obj
         def _infer_from_state(state, channels, blocks, square_readout, head_type):
+            pin_aware = False
+            move_feat_dim = MOVE_FEATURE_DIM_V2
+            if state is not None:
+                w = state.get("move_enc.0.weight")
+                if w is not None:
+                    move_feat_dim = int(w.shape[1])
+                    pin_aware = (move_feat_dim == MOVE_FEATURE_DIM)
             if square_readout is None:
                 square_readout = state is not None and any(
                     k.startswith("sq_readout.") for k in state)
@@ -48,19 +56,20 @@ class PolicyModel:
                     head_type = "plane_mlp"
                 elif has_plane:
                     head_type = "plane"
-            n_planes = NUM_PLANES
+            n_base = NUM_PLANES if pin_aware else NUM_PLANES_V2
+            n_planes = n_base
             use_history = False
             hist_len = None
             prev_board_count = 0
             if state is not None:
                 # plane count: 34 = no history, 34 + 5k + 1 = M2 history with
                 # lookback k (55 for k=4, 75 for k=8), + 12*pb for previous
-                # board piece planes
+                # board piece planes; v3 (pin-aware) adds 4 base planes
                 stem = state.get("stem.weight")
                 if stem is not None:
                     n_planes = int(stem.shape[1])
                     channels = int(stem.shape[0])
-                    extra = n_planes - NUM_PLANES
+                    extra = n_planes - n_base
                     inferred = False
                     for pb in range(0, 5):
                         rest = extra - 12 * pb
@@ -79,7 +88,8 @@ class PolicyModel:
                 if block_idx:
                     blocks = max(block_idx) + 1
             return (n_planes, channels, blocks, square_readout, head_type,
-                    use_history, hist_len, prev_board_count)
+                    use_history, hist_len, prev_board_count, pin_aware,
+                    move_feat_dim)
 
         if square_readout is None and state is not None:
             square_readout = any(k.startswith("sq_readout.") for k in state)
@@ -87,10 +97,12 @@ class PolicyModel:
             head_type = "mlp"
         inferred = _infer_from_state(state, channels, blocks, square_readout,
                                      head_type)
-        n_planes, channels, blocks, square_readout, head_type, use_history, hist_len, prev_board_count = inferred
+        (n_planes, channels, blocks, square_readout, head_type, use_history,
+         hist_len, prev_board_count, pin_aware, move_feat_dim) = inferred
         self.use_history = use_history
         self.hist_len = hist_len
         self.prev_board_count = prev_board_count
+        self.pin_aware = pin_aware
         if config:
             # new format: explicit config saved alongside the weights
             n_planes = int(config.get("n_planes", n_planes))
@@ -101,7 +113,9 @@ class PolicyModel:
             self.use_history = bool(config.get("use_history", use_history))
             self.hist_len = config.get("hist_len", hist_len)
             self.prev_board_count = int(config.get("prev_board_count", prev_board_count))
-        self.net = BoardPolicyNet(n_planes, MOVE_FEATURE_DIM, channels=channels,
+            self.pin_aware = bool(config.get("pin_aware", False))
+            move_feat_dim = int(config.get("move_feat_dim", move_feat_dim))
+        self.net = BoardPolicyNet(n_planes, move_feat_dim, channels=channels,
                                   blocks=blocks, square_readout=square_readout,
                                   head_type=head_type,
                                   attn_heads=int(config.get("attn_heads", 4)),
@@ -110,7 +124,8 @@ class PolicyModel:
                                   tr_layers=int(config.get("tr_layers", 4)),
                                   tr_heads=int(config.get("tr_heads", 4)),
                                   tr_mlp=config.get("tr_mlp"),
-                                  tr_gab=config.get("tr_gab", "gab")).to(self.device)
+                                  tr_gab=config.get("tr_gab", "gab"),
+                                  tr_rating_dim=int(config.get("tr_rating_dim", 0) or 0)).to(self.device)
         if state is not None:
             self.net.load_state_dict(state)
         self.net.eval()
@@ -130,7 +145,7 @@ class PolicyModel:
             board, last_move=last_move, last_move_capture=last_move_capture,
             hist=hist if need_hist else None, hist_len=self.hist_len,
             prev_board_count=self.prev_board_count,
-            history_planes_on=self.use_history)
+            history_planes_on=self.use_history, pin_aware=self.pin_aware)
         if self.net.body == "transformer":
             expected = int(self.net.transformer.in_proj.in_channels)
         else:

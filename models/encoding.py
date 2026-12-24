@@ -24,6 +24,16 @@ bottom of the image, matching the production encoding's SQUARES_180 order):
   30-31 king zones, white then black (3x3 around the king)
   32-33 in check, white then black
 
+Pin-aware planes (v3; appended after the 34 v2 planes, dropped again when
+encoding for a v2 checkpoint):
+  34    attacked_by_pinned_white   squares with at least one pinned white attacker
+  35    attacked_by_pinned_black
+  36    attacked_unpinned_white    squares with at least one UNPINNED white attacker
+  37    attacked_unpinned_black
+(attacked_white/black above include pinned attackers, as python-chess
+`is_attacked_by` does; these two extra pairs let a model tell "attacked" from
+"actually defendable".)
+
 Per-move features [n_legal, MOVE_FEATURE_DIM] float32:
   0-63   from square one-hot
   64-127 to square one-hot
@@ -41,7 +51,23 @@ Per-move features [n_legal, MOVE_FEATURE_DIM] float32:
             captured" gate; equals 151 when the last move was a capture)
   153     is_quiet
   154     moves_piece_attacked (from-square was attacked by the opponent)
-  155     lands_on_attacked_square (to-square attacked by the opponent after the move)
+  155     lands_on_attacked_square (to-square attacked by the opponent after the move;
+            includes attacks by pinned pieces, like python-chess)
+Pin-aware move features (v3; appended after the 156 v2 features):
+  156     lands_attacked_unpinned   after the move the to-square is attacked by an
+            unpinned opponent piece (the "really attacked" test)
+  157     lands_attacked_pinned_only  after the move attacked ONLY by pinned
+            opponent pieces (the Rxe4 pin-exploit signature)
+  158     captures_pinned_defended   capture onto a square whose opponent defenders
+            (pre-move board) are all pinned
+  159     moves_pinned_piece         the moving piece is pinned before the move
+  160     creates_pin_on_opponent     after the move the opponent has more pinned
+            pieces than before
+  161     gives_attacked_to_safe_capture  capture where to-square had a pinned
+            attacker before the move (same motif seen from the pre-move board)
+  162     to_square_defended_count_norm  (own defenders of to-square after move)/8
+  163     to_square_unpinned_attacker_norm  (unpinned opponent attackers of
+            to-square after move)/8
 """
 import chess
 import numpy as np
@@ -49,7 +75,7 @@ import numpy as np
 PIECE_TYPES = [chess.PAWN, chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN,
                chess.KING]
 
-PLANE_NAMES = (
+PLANE_NAMES_V2 = (
     ["white_pawn", "white_knight", "white_bishop", "white_rook", "white_queen",
      "white_king", "black_pawn", "black_knight", "black_bishop", "black_rook",
      "black_queen", "black_king", "side_to_move",
@@ -59,9 +85,16 @@ PLANE_NAMES = (
      "pinned_white", "pinned_black", "passed_white", "passed_black",
      "king_zone_white", "king_zone_black", "in_check_white", "in_check_black"]
 )
+NUM_PLANES_V2 = len(PLANE_NAMES_V2)
+PIN_PLANE_NAMES = (
+    ["attacked_by_pinned_white", "attacked_by_pinned_black",
+     "attacked_unpinned_white", "attacked_unpinned_black"]
+)
+PLANE_NAMES = PLANE_NAMES_V2 + PIN_PLANE_NAMES
 NUM_PLANES = len(PLANE_NAMES)
 
-MOVE_FEATURE_DIM = 156
+MOVE_FEATURE_DIM_V2 = 156
+MOVE_FEATURE_DIM = 164
 FEAT_FROM = 0
 FEAT_TO = 64
 FEAT_PIECE = 128
@@ -79,6 +112,15 @@ FEAT_TAKEBACK = 152
 FEAT_MOVES_ATTACKED = 153
 FEAT_LANDS_ATTACKED = 154
 FEAT_HANGING_CAPTURE = 155  # capture of a piece the opponent currently attacks
+# pin-aware (v3) features
+FEAT_LANDS_ATTACKED_UNPINNED = 156
+FEAT_LANDS_ATTACKED_PINNED_ONLY = 157
+FEAT_CAPTURES_PINNED_DEFENDED = 158
+FEAT_MOVES_PINNED_PIECE = 159
+FEAT_CREATES_PIN = 160
+FEAT_GIVES_ATTACKED_TO_SAFE_CAPTURE = 161
+FEAT_TO_DEFENDERS_NORM = 162
+FEAT_TO_UNPINNED_ATTACKERS_NORM = 163
 
 
 def _orient(board):
@@ -111,8 +153,41 @@ def _is_passed(board, square, colour):
     return True
 
 
-def board_planes(board):
-    """Canonical [NUM_PLANES, 8, 8] float32 planes for `board`."""
+def _pinned_bb(b, colour):
+    """Bitboard of pinned pieces of `colour` on board `b`."""
+    bb = 0
+    for sq in chess.scan_reversed(b.occupied_co[colour]):
+        if b.is_pinned(colour, sq):
+            bb |= chess.BB_SQUARES[sq]
+    return bb
+
+
+def _pin_attack_maps(b):
+    """[4, 8, 8] maps: attacked by pinned (white, black), attacked by
+    unpinned (white, black). A square is "attacked by pinned" when at least
+    one attacker of that colour is pinned; "attacked unpinned" when at least
+    one attacker of that colour is not pinned."""
+    out = []
+    for colour in (chess.WHITE, chess.BLACK):
+        pinned = _pinned_bb(b, colour)
+        pin_att = np.zeros((8, 8), dtype=np.float32)
+        unp_att = np.zeros((8, 8), dtype=np.float32)
+        for sq in chess.SQUARES:
+            att = b.attackers_mask(colour, sq)
+            if att & pinned:
+                pin_att[7 - chess.square_rank(sq), chess.square_file(sq)] = 1.0
+            if att & ~pinned:
+                unp_att[7 - chess.square_rank(sq), chess.square_file(sq)] = 1.0
+        out.append(pin_att)
+        out.append(unp_att)
+    # order: by-pinned white, by-pinned black, unpinned white, unpinned black
+    return np.stack([out[0], out[2], out[1], out[3]], axis=0)
+
+
+def board_planes(board, pin_aware=True):
+    """Canonical [NUM_PLANES or NUM_PLANES_V2, 8, 8] float32 planes for
+    `board`. `pin_aware=False` returns only the 34 v2 planes (for v2
+    checkpoints, which were trained without the pin-aware planes)."""
     b = _orient(board)
     planes = []
 
@@ -185,30 +260,27 @@ def board_planes(board):
         ksq = b.king(colour)
         chk = b.is_attacked_by(not colour, ksq) if ksq is not None else False
         planes.append(full(1.0 if chk else 0.0))
-    assert len(planes) == NUM_PLANES
+    assert len(planes) == NUM_PLANES_V2
+    if pin_aware:
+        planes.extend(_pin_attack_maps(b))
+        assert len(planes) == NUM_PLANES
     return np.stack(planes, axis=0)
 
 
-def move_features(board, moves, last_move=None):
+def move_features(board, moves, last_move=None, last_move_capture=False,
+                  pin_aware=True):
     """Features for `moves` (list of chess.Move in board orientation).
 
     Returns (features [n, MOVE_FEATURE_DIM] float32, canonical_moves list).
-    """
+    `pin_aware=False` keeps only the 156 v2 features."""
     b = _orient(board)
     cmoves = [to_canonical_move(board, m) for m in moves]
     last_cm = to_canonical_move(board, last_move) if last_move is not None else None
-    last_was_capture = False
-    if last_cm is not None:
-        # whether opponent's last move was a capture: in canonical board the
-        # opponent moved into the current position, so check the previous
-        # board is not available here; rely on caller passing last_move and
-        # approximate with "the to-square now holds our/enemy piece"? We use
-        # the explicit flag the caller can pass via last_move_capture below.
-        pass
-    return _build_features(b, cmoves, last_cm, last_move_capture)
+    return _build_features(b, cmoves, last_cm, last_move_capture,
+                           pin_aware=pin_aware)
 
 
-def _build_features(b, cmoves, last_cm, last_move_capture):
+def _build_features(b, cmoves, last_cm, last_move_capture, pin_aware=True):
     rows = np.zeros((len(cmoves), MOVE_FEATURE_DIM), dtype=np.float32)
     for i, cm in enumerate(cmoves):
         row = rows[i]
@@ -245,12 +317,44 @@ def _build_features(b, cmoves, last_cm, last_move_capture):
         row[FEAT_LANDS_ATTACKED] = 1.0 if b2.is_attacked_by(chess.BLACK, cm.to_square) else 0.0
         if cap_pt and b.is_attacked_by(chess.WHITE, cm.to_square):
             row[FEAT_HANGING_CAPTURE] = 1.0
+        if pin_aware:
+            # Post-move board: who attacks the landing square, and is that
+            # attacker pinned? In the canonical board the opponent is BLACK.
+            opp_pinned_b2 = _pinned_bb(b2, chess.BLACK)
+            opp_att = b2.attackers_mask(chess.BLACK, cm.to_square)
+            unpinned_att = (opp_att & ~opp_pinned_b2).bit_count()
+            pinned_att = (opp_att & opp_pinned_b2).bit_count()
+            row[FEAT_LANDS_ATTACKED_UNPINNED] = 1.0 if unpinned_att > 0 else 0.0
+            row[FEAT_LANDS_ATTACKED_PINNED_ONLY] = (
+                1.0 if (pinned_att > 0 and unpinned_att == 0) else 0.0)
+            # capture whose pre-move defenders are only pinned opponent pieces
+            if cap_pt:
+                pre_opp_pinned = _pinned_bb(b, chess.BLACK)
+                pre_def = b.attackers_mask(chess.BLACK, cm.to_square)
+                row[FEAT_CAPTURES_PINNED_DEFENDED] = (
+                    1.0 if (pre_def & ~pre_opp_pinned) == 0 and pre_def != 0 else 0.0)
+                pre_att = b.attackers_mask(chess.BLACK, cm.to_square)
+                row[FEAT_GIVES_ATTACKED_TO_SAFE_CAPTURE] = (
+                    1.0 if (pre_att & pre_opp_pinned) != 0 else 0.0)
+            # moving piece is pinned before the move
+            row[FEAT_MOVES_PINNED_PIECE] = (
+                1.0 if b.is_pinned(chess.WHITE, cm.from_square) else 0.0)
+            # moving creates a pin on the opponent
+            row[FEAT_CREATES_PIN] = (
+                1.0 if _pinned_bb(b2, chess.BLACK).bit_count() > _pinned_bb(b, chess.BLACK).bit_count()
+                else 0.0)
+            own_def = b2.attackers_mask(chess.WHITE, cm.to_square).bit_count()
+            row[FEAT_TO_DEFENDERS_NORM] = min(own_def, 8) / 8.0
+            row[FEAT_TO_UNPINNED_ATTACKERS_NORM] = min(unpinned_att, 8) / 8.0
+    if not pin_aware:
+        rows = rows[:, :MOVE_FEATURE_DIM_V2]
     return rows, cmoves
 
 
-def plane_count(use_history=False, hist_len=None, prev_board_count=0):
+def plane_count(use_history=False, hist_len=None, prev_board_count=0,
+                pin_aware=True):
     """Number of planes board_planes/encode_position return."""
-    n = NUM_PLANES
+    n = NUM_PLANES if pin_aware else NUM_PLANES_V2
     if use_history:
         from history import HISTORY_LEN, history_planes_count
         k = HISTORY_LEN if hist_len is None else hist_len
@@ -261,17 +365,20 @@ def plane_count(use_history=False, hist_len=None, prev_board_count=0):
 
 def encode_position(board, last_move=None, last_move_capture=False,
                     hist=None, rep_count=0, hist_len=None,
-                    prev_board_count=0, history_planes_on=True):
+                    prev_board_count=0, history_planes_on=True,
+                    pin_aware=True):
     """Convenience: planes, move features, canonical moves, legal moves.
 
     If `hist` is not None (a list of move dicts, see history.py) and
-    history_planes_on, the M2 history planes are appended after the base 34
+    history_planes_on, the M2 history planes are appended after the base
     planes. `hist_len` sets the lookback k (default history.HISTORY_LEN = 4).
     `prev_board_count` > 0 appends 12 piece planes per previous board
     (reconstructed from `hist`, oldest first) after the history planes.
+    `pin_aware=False` emits the 34-plane / 156-feature v2 encoding (for v2
+    checkpoints trained before the pin-aware planes were added).
     """
     legal = list(board.legal_moves)
-    planes = board_planes(board)
+    planes = board_planes(board, pin_aware=pin_aware)
     if hist is not None and history_planes_on:
         from history import HISTORY_LEN, history_planes
         k = HISTORY_LEN if hist_len is None else hist_len
@@ -285,5 +392,6 @@ def encode_position(board, last_move=None, last_move_capture=False,
     cmoves = [to_canonical_move(board, m) for m in legal]
     last_cm = to_canonical_move(board, last_move) if last_move is not None else None
     b = _orient(board)
-    feats, cmoves = _build_features(b, cmoves, last_cm, last_move_capture)
+    feats, cmoves = _build_features(b, cmoves, last_cm, last_move_capture,
+                                    pin_aware=pin_aware)
     return planes, feats, cmoves, legal

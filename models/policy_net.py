@@ -113,7 +113,7 @@ class BoardPolicyNet(nn.Module):
                  move_feat_from_dim=64, move_feat_to_dim=64,
                  head_type="mlp", attn_heads=4, attn_dim=64,
                  body="cnn", tr_layers=4, tr_heads=4, tr_mlp=None,
-                 tr_gab="gab"):
+                 tr_gab="gab", tr_rating_dim=0):
         """head_type:
              "mlp"       M1/M1.1 per-move feature MLP head (default)
              "plane"     AlphaZero-style 73-plane move conv head only
@@ -126,6 +126,9 @@ class BoardPolicyNet(nn.Module):
              "transformer" 64 square tokens + GAB attention layers (Chessformer);
                            `channels` is the token width d_model, `tr_layers`
                            the number of layers, `tr_heads` the attention heads
+             tr_rating_dim > 0: add two rating soft-embedding tokens (player
+                           to move, opponent) to the transformer sequence
+                           (Chessformer 4.2); forward gets rating/opp_rating
         """
         super().__init__()
         self.head_type = head_type
@@ -140,7 +143,7 @@ class BoardPolicyNet(nn.Module):
             self.transformer = SquareTransformer(
                 n_planes, d_model=channels, n_heads=tr_heads,
                 layers=tr_layers, mlp_dim=tr_mlp or 2 * channels,
-                gab_mode=tr_gab)
+                gab_mode=tr_gab, rating_dim=tr_rating_dim)
         else:
             self.transformer = None
             self.stem = nn.Conv2d(n_planes, channels, 3, padding=1)
@@ -177,18 +180,20 @@ class BoardPolicyNet(nn.Module):
                 nn.Linear(head_in, head_hidden), nn.ReLU(),
                 nn.Linear(head_hidden, 1))
 
-    def encode_board(self, planes):
+    def encode_board(self, planes, rating=None, opp_rating=None):
         if self.body == "transformer":
-            return self.transformer.encode_board(planes)  # [B, D, 8, 8]
+            return self.transformer.encode_board(
+                planes, rating=rating, opp_rating=opp_rating)  # [B, D, 8, 8]
         x = F.relu(self.stem(planes))
         for blk in self.blocks:
             x = blk(x)
         return x  # [B, C, 8, 8]
 
-    def forward(self, planes, feats, mask):
-        # planes [B,C,8,8], feats [B,N,F], mask [B,N]
+    def forward(self, planes, feats, mask, rating=None, opp_rating=None):
+        # planes [B,C,8,8], feats [B,N,F], mask [B,N]; rating/opp_rating [B]
+        # (only used when the transformer was built with tr_rating_dim > 0)
         B, N, _ = feats.shape
-        x = self.encode_board(planes)                      # [B,C,8,8]
+        x = self.encode_board(planes, rating=rating, opp_rating=opp_rating)
         logits = None
         if self.head_type in ("plane", "plane_mlp"):
             mp = self.move_plane_conv(x)                   # [B,73,8,8]
@@ -202,7 +207,7 @@ class BoardPolicyNet(nn.Module):
             # x [B, C, 8, 8] -> tokens [B, 64, C]; row 0 of the plane is rank
             # 8 = flat index 0..7, matching the one-hot square encoding below.
             tok = x.flatten(2).transpose(1, 2)             # [B,64,C]
-            Bx = tok.shape[0]
+            Bx, _, C = tok.shape
             Hh, D = self.attn_heads, self.attn_dim
             q = self.fq(tok).view(Bx, 64, Hh, D).permute(0, 2, 1, 3)  # [B,H,64,D]
             k = self.fk(tok).view(Bx, 64, Hh, D).permute(0, 2, 1, 3)

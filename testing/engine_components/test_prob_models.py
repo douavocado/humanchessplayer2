@@ -118,7 +118,7 @@ class TestContextAndNormalisation(unittest.TestCase):
 
 class TestFactory(unittest.TestCase):
     def test_default_constant_is_transformer_checkpoint(self):
-        self.assertEqual(PROB_MODEL, "policy_tr_mixed_e8.pt")
+        self.assertEqual(PROB_MODEL, "policy_tr_mixed_pin_e8.pt")
 
     def test_build_legacy(self):
         model = build_prob_model("legacy")
@@ -437,7 +437,7 @@ class TestTransformerPolicyCheckpoint(unittest.TestCase):
     """The Chessformer-style square-token transformer checkpoint loads and
     runs through the same PolicyNetProbModel / Engine path."""
 
-    WEIGHTS = "policy_tr_mixed_e8.pt"
+    WEIGHTS = "policy_tr_mixed_pin_e8.pt"
 
     @classmethod
     def setUpClass(cls):
@@ -449,6 +449,8 @@ class TestTransformerPolicyCheckpoint(unittest.TestCase):
         self.assertEqual(net.head_type, "mlp")
         self.assertTrue(self.model.uses_history)
         self.assertEqual(self.model.model.hist_len, 4)
+        self.assertTrue(self.model.model.pin_aware)
+        self.assertEqual(net.transformer.in_proj.in_channels, 59)
 
     def test_probs_cover_legal_moves_and_normalise(self):
         board = chess.Board(MIDGAME_FEN)

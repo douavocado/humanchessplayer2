@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """Chessformer-style encoder: 64 square tokens + Geometric Attention Bias.
 
 Replaces the conv body (stem + 4 residual blocks) of BoardPolicyNet with an
@@ -22,8 +23,8 @@ works unchanged.
 import math
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
-from torch import nn
 
 
 class GAB(nn.Module):
@@ -84,6 +85,29 @@ class GAB(nn.Module):
         return bias
 
 
+class RatingEmbedding(nn.Module):
+    """Skill soft-embedding (Chessformer 4.2): e_k = g*e_weak + (1-g)*e_strong
+    with g = (5000 - k) / 5000, linear interpolation between a learnable weak
+    embedding (k=0) and a learnable strong embedding (k=5000). One shared
+    table is used for the player to move and the opponent (a player's own
+    rating and the opponent's rating are fed as two tokens)."""
+
+    def __init__(self, dim, strong_rating=5000.0):
+        super().__init__()
+        self.dim = dim
+        self.strong_rating = strong_rating
+        self.e_weak = nn.Parameter(torch.zeros(dim))
+        self.e_strong = nn.Parameter(torch.zeros(dim))
+        nn.init.normal_(self.e_weak, std=0.02)
+        nn.init.normal_(self.e_strong, std=0.02)
+
+    def forward(self, rating):
+        # rating [B] float tensor (elo); clamp to [0, strong_rating]
+        r = rating.float().clamp(0.0, self.strong_rating)
+        g = (self.strong_rating - r).unsqueeze(1) / self.strong_rating  # [B,1]
+        return g * self.e_weak.unsqueeze(0) + (1.0 - g) * self.e_strong.unsqueeze(0)
+
+
 class SquareAttnLayer(nn.Module):
     def __init__(self, d_model, n_heads, mlp_dim=None, gab_mode="gab"):
         super().__init__()
@@ -109,7 +133,13 @@ class SquareAttnLayer(nn.Module):
         k = k.permute(0, 2, 1, 3)
         v = v.permute(0, 2, 1, 3)
         logits = torch.matmul(q, k.transpose(-1, -2)) * (self.hd ** -0.5)
-        logits = logits + self.gab(x)
+        if N == 64:
+            logits = logits + self.gab(x)
+        else:
+            # extra soft-embedding tokens (rating): GAB is defined on the
+            # 64 board squares; pad its bias with zeros for the extra tokens
+            b64 = self.gab(x[:, :64])
+            logits = logits + F.pad(b64, (0, N - 64, 0, N - 64))
         att = logits.softmax(dim=-1)
         out = torch.matmul(att, v).permute(0, 2, 1, 3).reshape(B, N, D)
         x = x + self.proj(out)
@@ -118,10 +148,16 @@ class SquareAttnLayer(nn.Module):
 
 
 class SquareTransformer(nn.Module):
-    """64 square tokens -> d_model, L attention layers with GAB, [B,C,8,8]."""
+    """64 square tokens -> d_model, L attention layers with GAB, [B,C,8,8].
+
+    With `rating_dim` > 0 the sequence gets two extra "soft embedding" tokens
+    (player-to-move rating, opponent rating) concatenated after the 64 square
+    tokens (Chessformer 4.2); the ratings are passed as `rating`/`opp_rating`
+    tensors of shape [B] (elo).
+    """
 
     def __init__(self, n_planes, d_model=128, n_heads=4, layers=4, mlp_dim=256,
-                 gab_mode="gab"):
+                 gab_mode="gab", rating_dim=0):
         super().__init__()
         self.d_model = d_model
         self.in_proj = nn.Conv2d(n_planes, d_model, 1)  # per-square token embed
@@ -129,14 +165,26 @@ class SquareTransformer(nn.Module):
                                                      gab_mode=gab_mode)
                                      for _ in range(layers)])
         self.out_ln = nn.LayerNorm(d_model)
+        self.rating_dim = int(rating_dim or 0)
+        if self.rating_dim > 0:
+            self.rating_emb = RatingEmbedding(self.rating_dim)
+            self.rating_proj = nn.Linear(self.rating_dim, d_model)
+        else:
+            self.rating_emb = None
+            self.rating_proj = None
 
-    def encode_tokens(self, planes):
+    def encode_tokens(self, planes, rating=None, opp_rating=None):
         t = self.in_proj(planes).flatten(2).transpose(1, 2)  # [B, 64, D]
+        if self.rating_emb is not None and rating is not None:
+            r = self.rating_proj(self.rating_emb(rating)).unsqueeze(1)
+            o = (self.rating_proj(self.rating_emb(opp_rating)).unsqueeze(1)
+                 if opp_rating is not None else torch.zeros_like(r))
+            t = torch.cat([t, r, o], dim=1)                  # [B, 66, D]
         for layer in self.layers:
             t = layer(t)
-        return self.out_ln(t)                                # [B, 64, D]
+        return self.out_ln(t)[:, :64]                        # [B, 64, D]
 
-    def encode_board(self, planes):
-        t = self.encode_tokens(planes)
+    def encode_board(self, planes, rating=None, opp_rating=None):
+        t = self.encode_tokens(planes, rating=rating, opp_rating=opp_rating)
         B, _N, D = t.shape
         return t.transpose(1, 2).reshape(B, D, 8, 8)          # [B, D, 8, 8]

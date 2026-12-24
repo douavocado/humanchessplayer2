@@ -156,7 +156,7 @@ class TestTransformerModelHistoryThreading(unittest.TestCase):
     look-ahead (ponder / re-evaluation) node as at the root, via the threaded
     FEN chain, and the distribution actually changes with it."""
 
-    WEIGHTS = "policy_tr_mixed_e8.pt"
+    WEIGHTS = "policy_tr_mixed_pin_e8.pt"
 
     @classmethod
     def setUpClass(cls):

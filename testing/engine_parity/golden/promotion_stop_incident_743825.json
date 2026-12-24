@@ -5,7 +5,7 @@
   ],
   "decide_human_filters": true,
   "decide_resign": false,
-  "lucas_win_prob": 99.99992590890218,
+  "lucas_win_prob": 99.99991358671562,
   "mood": "confident",
   "move_made": "f1e2",
   "ponder_line_count": 2,

@@ -2532,7 +2532,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--prob-model",
         dest="model",
         default=None,
-        help="Probability model checkpoint (e.g. policy_tr_mixed_e8.pt) or 'legacy'",
+        help="Probability model checkpoint (e.g. policy_tr_mixed_pin_e8.pt) or 'legacy'",
     )
     parser.add_argument("--fen", default=None, help="FEN to open immediately")
     parser.add_argument(

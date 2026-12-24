@@ -380,7 +380,7 @@ def main(argv: list[str] | None = None) -> int:
         "--model",
         type=str,
         default=None,
-        help="Optional probability model checkpoint (e.g. policy_tr_mixed_e8.pt, legacy)",
+        help="Optional probability model checkpoint (e.g. policy_tr_mixed_pin_e8.pt, legacy)",
     )
     parser.add_argument(
         "--seed",

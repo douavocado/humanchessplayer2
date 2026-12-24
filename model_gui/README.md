@@ -5,7 +5,7 @@ A PySide6 graphical interface for inspecting and visualising human move-probabil
 ## Features
 
 - **Unified ProbModel support**:
-  - Automatically discovers policy-net checkpoints (`models/model_weights/policy_*.pt`), defaulting to `common.constants.PROB_MODEL` (`policy_tr_mixed_e8.pt`).
+  - Automatically discovers policy-net checkpoints (`models/model_weights/policy_*.pt`), defaulting to `common.constants.PROB_MODEL` (`policy_tr_mixed_pin_e8.pt`).
   - Newer policy checkpoints run in a single forward pass with no phase split or alteration split, and display their architecture, input plane count, and history window (`4-move hist`, `8-move hist`, `prev boards`, or `no history`).
   - Also retains `Legacy (MoveScorer + Alter)` mode (revealing phase weights and alteration/mood controls only when selected) for side-by-side comparison.
 - **Multi-position history support**:
