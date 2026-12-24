@@ -35,6 +35,11 @@ ALTER_MOVE_PROB_WEIGHTS_PTH = 'models/model_weights/alter_move_prob_nn_best.pth'
 #   "legacy"                   -> the original four MoveScorers + phase blend
 #                                 + adjust_human_prob + AlterMoveProbNN (the
 #                                 shipped baseline; bit-for-bit unchanged)
+#   "policy_tr_mixed_e8.pt"    -> default: Chessformer-style square-token
+#                                 transformer + GAB body, MLP head, 55 planes
+#                                 (34 board + 4-move history), 8 epochs on
+#                                 the bullet+blitz mixed cache (best general
+#                                 held-out model in the research workspace).
 #   "policy_m2_mixed.pt" etc.  -> a direct policy net checkpoint under
 #                                 models/model_weights/ (encoding v2, one
 #                                 forward pass, no alteration step). Any
@@ -42,7 +47,7 @@ ALTER_MOVE_PROB_WEIGHTS_PTH = 'models/model_weights/alter_move_prob_nn_best.pth'
 #                                 workspace works: copy it into
 #                                 models/model_weights/ and name it here.
 # The HCP_PROB_MODEL environment variable overrides this without an edit.
-PROB_MODEL = "policy_m2_mixed.pt"
+PROB_MODEL = "policy_tr_mixed_e8.pt"
 
 # Alter move probability model constants
 WEIRD_MOVE_SD_DIC = {"opening" : 0.01,

@@ -17,7 +17,7 @@ one switch, not an engine edit.
 `common/constants.py`:
 
 ```python
-PROB_MODEL = "legacy"          # or "policy_m2_mixed.pt" (a checkpoint name)
+PROB_MODEL = "policy_tr_mixed_e8.pt"   # default; "legacy" or any checkpoint name
 ```
 
 or without editing the file:
@@ -49,10 +49,10 @@ Available policy-net checkpoints:
 | checkpoint | body | input | notes |
 |---|---|---|---|
 | `policy_m11_full.pt` | CNN | 34 planes | M1.1, no history |
-| `policy_m2_mixed.pt` | CNN | 55 planes | M2 + 4-move history, bullet+blitz mix (default) |
+| `policy_m2_mixed.pt` | CNN | 55 planes | M2 + 4-move history, bullet+blitz mix |
 | `policy_m2b_full.pt` | CNN | 79 planes | + 2 previous-board piece planes |
 | `policy_m2_hist8.pt` | CNN | 75 planes | 8-move history |
-| `policy_tr_mixed_e8.pt` | square-token transformer + GAB (`models/chessformer.py`) | 55 planes | Chessformer-style body, 8 epochs on the bullet+blitz mix; same `PolicyNetProbModel` path |
+| `policy_tr_mixed_e8.pt` | square-token transformer + GAB (`models/chessformer.py`) | 55 planes | **default**; Chessformer-style body, MLP head, 8 epochs on the bullet+blitz mix; same `PolicyNetProbModel` path |
 
 The transformer checkpoint carries its architecture in the checkpoint config
 (`body="transformer"`, `tr_layers`, `tr_heads`, `tr_gab`), which
@@ -144,10 +144,11 @@ For a non-policy architecture, subclass `ProbModel` and implement
 - Legacy path equivalence: `get_human_probabilities` raw matches the old
   function exactly (0.0 max diff), full path matches old raw + `AlterMoveProbNN`
   to 1e-9 (`testing/engine_components/test_prob_models.py`).
-- Engine parity harness green with the legacy default; a policy-net swap
+- Engine parity harness green with the transformer default (golden snapshots re-recorded for it); a policy-net swap
   test makes a legal move through `make_move` (`testing/engine_parity`).
-- Policy-net checkpoints present: `policy_m2_mixed.pt`, `policy_m2b_full.pt`,
-  `policy_m2_hist8.pt`, `policy_m11_full.pt`.
+- Policy-net checkpoints present: `policy_tr_mixed_e8.pt` (default),
+  `policy_m2_mixed.pt`, `policy_m2b_full.pt`, `policy_m2_hist8.pt`,
+  `policy_m11_full.pt`.
 
 ## Caveats
 
@@ -184,6 +185,6 @@ For a non-policy architecture, subclass `ProbModel` and implement
   mate-threat probe for legacy). `get_human_move`'s `human_calc_time` is
   dominated by the 0.06 s BUFFER either way, so re-evaluation budgets are
   unaffected; a faster model mostly frees time budget for pondering.
-- The parity golden snapshots were recorded with the legacy model; switching
-  `PROB_MODEL` should be accompanied by re-recording them (or the harness is
-  no longer testing the shipped default).
+- The parity golden snapshots are recorded against the shipped default
+  (`policy_tr_mixed_e8.pt`); switching `PROB_MODEL` should be accompanied by
+  re-recording them (or the harness is no longer testing the shipped default).

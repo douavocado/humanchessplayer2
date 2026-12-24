@@ -151,5 +151,62 @@ class TestTraversalSeams(unittest.TestCase):
             self.assertEqual(c[-1], board_fen)
 
 
+class TestTransformerModelHistoryThreading(unittest.TestCase):
+    """The default transformer checkpoint gets the same 4-move history at a
+    look-ahead (ponder / re-evaluation) node as at the root, via the threaded
+    FEN chain, and the distribution actually changes with it."""
+
+    WEIGHTS = "policy_tr_mixed_e8.pt"
+
+    @classmethod
+    def setUpClass(cls):
+        import os
+
+        from common.platform_compat import REPO_ROOT
+        path = os.path.join(str(REPO_ROOT), "models", "model_weights",
+                            cls.WEIGHTS)
+        if not os.path.isfile(path):
+            raise unittest.SkipTest("transformer checkpoint not present")
+        from engine import Engine
+        cls.engine = Engine(log_file=None, prob_model=cls.WEIGHTS)
+        cls.engine.input_info["fens"] = list(FENS)
+        cls.engine.input_info["side"] = chess.BLACK
+        cls.engine.input_info["last_moves"] = []
+        cls.engine._fen_history = list(FENS)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.close_engines()
+
+    def test_root_gets_four_moves_of_history(self):
+        root = chess.Board(ROOT_FEN)
+        ctx = _context_for(self.engine, root)
+        self.assertEqual(len(ctx.hist), 4)
+
+    def test_lookahead_node_gets_full_history_through_chain(self):
+        root = chess.Board(ROOT_FEN)
+        after = root.copy(); after.push_uci("e8f8")
+        reply = after.copy(); reply.push_uci("g2g4")
+        chain = FENS + [after.fen(), reply.fen()]
+        ctx_chain = _context_for(self.engine, reply, prev_board=after,
+                                 fens_chain=chain)
+        ctx_plain = _context_for(self.engine, reply, prev_board=after)
+        self.assertEqual(len(ctx_chain.hist), 4)
+        self.assertLess(len(ctx_plain.hist or []), 4)
+        # the last move in the threaded history is the move played into `reply`
+        self.assertEqual(ctx_chain.hist[-1]["to"], chess.G4)
+
+    def test_transformer_output_depends_on_history(self):
+        root = chess.Board(ROOT_FEN)
+        after = root.copy(); after.push_uci("e8f8")
+        reply = after.copy(); reply.push_uci("g2g4")
+        chain = FENS + [after.fen(), reply.fen()]
+        p_chain = self.engine.get_human_move_probs(
+            reply, prev_board=after, fens_chain=chain, log=False)
+        p_plain = self.engine.get_human_move_probs(
+            reply, prev_board=after, log=False)
+        self.assertNotEqual(p_chain, p_plain)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -9,8 +9,8 @@
   "mood": "hurry",
   "move_made": "e8g8",
   "ponder_line_count": 3,
-  "premove": "d7d6",
-  "sharpness": 0.011042759109301525,
+  "premove": null,
+  "sharpness": 0.014716031941141128,
   "stockfish_move": "d7d6",
   "stockfish_ponder_line_count": 2,
   "time_take": 0.1
