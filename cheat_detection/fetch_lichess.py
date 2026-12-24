@@ -9,9 +9,11 @@ one raises the rate limit if you set LICHESS_TOKEN.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import urllib.request
+from datetime import UTC, datetime
 from typing import Callable, Optional, Sequence
 
 _API = "https://lichess.org/api/games/user/{user}"
@@ -49,6 +51,137 @@ def _filter_pgn_by_tc(pgn_text: str, tc: tuple[int, int]) -> tuple[str, int, int
     return "".join(kept), len(kept), dropped
 
 
+def _fmt_centis_clk(cs: int) -> str:
+    """Format centiseconds as ``H:MM:SS.cc`` for PGN ``[%clk ...]`` comments."""
+    total_s, rem = divmod(max(0, int(cs)), 100)
+    mins, secs = divmod(total_s, 60)
+    hrs, mins = divmod(mins, 60)
+    return f"{hrs}:{mins:02d}:{secs:02d}.{rem:02d}"
+
+
+def ndjson_game_to_pgn(g: dict) -> str:
+    """Convert one Lichess NDJSON game object into PGN with 0.01s ``[%clk]`` tags."""
+    gid = str(g.get("id") or "")
+    rated = bool(g.get("rated"))
+    speed = str(g.get("speed") or g.get("perf") or "bullet")
+    tour_id = g.get("tournament") or (
+        g.get("arenaTour").get("id") if isinstance(g.get("arenaTour"), dict) else g.get("arenaTour")
+    )
+    is_arena = bool(tour_id) or str(g.get("source") or "").lower() == "arena"
+    if is_arena:
+        tour_url = f" https://lichess.org/tournament/{tour_id}" if isinstance(tour_id, str) and tour_id else ""
+        event = f"{'Rated' if rated else 'Casual'} {speed} tournament{tour_url}"
+    else:
+        event = f"{'Rated' if rated else 'Casual'} {speed} game"
+
+    players = g.get("players") or {}
+    w_obj = players.get("white") or {}
+    b_obj = players.get("black") or {}
+    w_name = (w_obj.get("user") or {}).get("name") or "?"
+    b_name = (b_obj.get("user") or {}).get("name") or "?"
+    w_elo = w_obj.get("rating")
+    b_elo = b_obj.get("rating")
+    w_diff = w_obj.get("ratingDiff")
+    b_diff = b_obj.get("ratingDiff")
+
+    winner = g.get("winner")
+    status = str(g.get("status") or "")
+    if winner == "white":
+        result = "1-0"
+    elif winner == "black":
+        result = "0-1"
+    elif status in ("draw", "stalemate", "insufficientMaterialClaim"):
+        result = "1/2-1/2"
+    else:
+        result = "*"
+
+    created_ms = g.get("createdAt")
+    if created_ms is not None:
+        dt = datetime.fromtimestamp(float(created_ms) / 1000.0, tz=UTC)
+        date_s = dt.strftime("%Y.%m.%d")
+        time_s = dt.strftime("%H:%M:%S")
+    else:
+        date_s, time_s = "????.??.??", "00:00:00"
+
+    clk_cfg = g.get("clock") or {}
+    if "initial" in clk_cfg:
+        tc_str = f"{int(clk_cfg['initial'])}+{int(clk_cfg.get('increment', 0))}"
+    else:
+        tc_str = "-"
+
+    headers = [
+        ("Event", event),
+        ("Site", f"https://lichess.org/{gid}" if gid else "https://lichess.org"),
+        ("Date", date_s),
+        ("Round", "-"),
+        ("White", w_name),
+        ("Black", b_name),
+        ("Result", result),
+        ("GameId", gid),
+        ("UTCDate", date_s),
+        ("UTCTime", time_s),
+    ]
+    if w_elo is not None:
+        headers.append(("WhiteElo", str(int(w_elo))))
+    if b_elo is not None:
+        headers.append(("BlackElo", str(int(b_elo))))
+    if w_diff is not None:
+        sign = "+" if int(w_diff) >= 0 else ""
+        headers.append(("WhiteRatingDiff", f"{sign}{int(w_diff)}"))
+    if b_diff is not None:
+        sign = "+" if int(b_diff) >= 0 else ""
+        headers.append(("BlackRatingDiff", f"{sign}{int(b_diff)}"))
+    headers.append(("Variant", str(g.get("variant") or "Standard").capitalize()))
+    headers.append(("TimeControl", tc_str))
+    headers.append(("Termination", "Time forfeit" if status == "outoftime" else "Normal"))
+
+    moves = (g.get("moves") or "").split()
+    clocks = g.get("clocks") or []
+    init_s = int(clk_cfg["initial"]) if "initial" in clk_cfg else None
+    w_berserk = bool(w_obj.get("berserk")) or (
+        is_arena and init_s is not None and init_s >= 20 and len(clocks) >= 1
+        and clocks[0] is not None and float(clocks[0]) / 100.0 <= init_s * 0.5 + 0.5
+    )
+    b_berserk = bool(b_obj.get("berserk")) or (
+        is_arena and init_s is not None and init_s >= 20 and len(clocks) >= 2
+        and clocks[1] is not None and float(clocks[1]) / 100.0 <= init_s * 0.5 + 0.5
+    )
+    if w_berserk:
+        headers.append(("WhiteBerserk", "true"))
+    if b_berserk:
+        headers.append(("BlackBerserk", "true"))
+
+    hdr_block = "\n".join(f'[{k} "{v}"]' for k, v in headers)
+
+    tokens: list[str] = []
+    for i, san in enumerate(moves):
+        move_no = i // 2 + 1
+        if i % 2 == 0:
+            tokens.append(f"{move_no}. {san}")
+        else:
+            tokens.append(f"{move_no}... {san}")
+        if i < len(clocks) and clocks[i] is not None:
+            tokens.append(f"{{ [%clk {_fmt_centis_clk(clocks[i])}] }}")
+    tokens.append(result)
+    return f"{hdr_block}\n\n{' '.join(tokens)}\n\n"
+
+
+def ndjson_to_pgn(ndjson_text: str) -> str:
+    """Convert a Lichess NDJSON stream (one JSON game per line) to PGN text."""
+    out: list[str] = []
+    for line in ndjson_text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            g = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(g, dict) and g.get("moves") and str(g.get("variant") or "standard").lower() == "standard":
+            out.append(ndjson_game_to_pgn(g))
+    return "".join(out)
+
+
 def fetch_user_games(
     username: str,
     out_path: str,
@@ -60,6 +193,7 @@ def fetch_user_games(
     since: Optional[float] = None,
     until: Optional[float] = None,
     on_log: Optional[Callable[[str], None]] = None,
+    centiseconds: bool = False,
 ) -> int:
     """Stream a user's games to ``out_path`` as PGN. Returns games written.
 
@@ -91,8 +225,9 @@ def fetch_user_games(
     query = "&".join(f"{k}={v}" for k, v in params)
     url = f"{_API.format(user=username)}?{query}"
 
+    accept = "application/x-ndjson" if centiseconds else "application/x-chess-pgn"
     req = urllib.request.Request(url, headers={
-        "Accept": "application/x-chess-pgn",
+        "Accept": accept,
         "User-Agent": "humanchessplayer2-cheat_detection",
     })
     token = os.environ.get("LICHESS_TOKEN")
@@ -102,7 +237,7 @@ def fetch_user_games(
     log(f"Requesting up to {max_games} {perf_type} games for '{username}'...")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
 
-    if tc is None:
+    if tc is None and not centiseconds:
         written = 0
         with urllib.request.urlopen(req, timeout=180) as resp, \
                 open(out_path, "wb") as fh:
@@ -112,9 +247,15 @@ def fetch_user_games(
         log(f"Wrote {written} games -> {out_path}")
         return written
 
-    # Exact-TC mode: buffer, filter, then write only matching games.
     with urllib.request.urlopen(req, timeout=180) as resp:
-        text = resp.read().decode("utf-8", errors="replace")
+        raw_text = resp.read().decode("utf-8", errors="replace")
+    text = ndjson_to_pgn(raw_text) if centiseconds else raw_text
+    if tc is None:
+        with open(out_path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        written = text.count("[Event ")
+        log(f"Wrote {written} games -> {out_path}")
+        return written
     filtered, written, dropped = _filter_pgn_by_tc(text, tc)
     with open(out_path, "w", encoding="utf-8") as fh:
         fh.write(filtered)
@@ -142,6 +283,7 @@ def fetch_games_by_ids(
     time_control: Optional[str] = None,
     on_log: Optional[Callable[[str], None]] = None,
     _post_ids: Optional[Callable[[list[str]], str]] = None,
+    centiseconds: bool = False,
 ) -> int:
     """Export specific Lichess games by ID (or URL) as PGN with clocks.
 
@@ -180,7 +322,7 @@ def fetch_games_by_ids(
             url,
             data=",".join(batch).encode("utf-8"),
             headers={
-                "Accept": "application/x-chess-pgn",
+                "Accept": "application/x-ndjson" if centiseconds else "application/x-chess-pgn",
                 "Content-Type": "text/plain",
                 "User-Agent": "humanchessplayer2-cheat_detection",
             },
@@ -190,7 +332,8 @@ def fetch_games_by_ids(
         if token:
             req.add_header("Authorization", f"Bearer {token}")
         with urllib.request.urlopen(req, timeout=180) as resp:
-            return resp.read().decode("utf-8", errors="replace")
+            raw = resp.read().decode("utf-8", errors="replace")
+            return ndjson_to_pgn(raw) if centiseconds else raw
 
     post_fn = _post_ids or _default_post
     log(f"Exporting {len(clean_ids)} Lichess games by ID...")

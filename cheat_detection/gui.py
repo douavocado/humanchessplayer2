@@ -1650,8 +1650,9 @@ class DiagnosticGUI(QMainWindow):
         )
         if len(peers) > 6:
             peer_str += f", +{len(peers) - 6} more"
+        n_features = len(audit.get("lopo_features") or [])
         t_str = (
-            f"Target {target['player']}: {target['n_outliers']}/28 outliers, "
+            f"Target {target['player']}: {target['n_outliers']}/{n_features} outliers, "
             f"mean|pz|={target['mean_abs_pz']:.2f}, max|pz|={target['max_abs_pz']:.2f}  ·  "
             if target
             else ""

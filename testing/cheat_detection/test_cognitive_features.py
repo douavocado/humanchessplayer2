@@ -13,7 +13,10 @@ from cheat_detection.features import (
     FEATURE_KEYS,
     MoveFeatures,
     aggregate_features,
+    compute_timing_sufficient_stats,
     extract_move_features,
+    sum_timing_stats,
+    timing_effects_from_stats,
 )
 from cheat_detection.offpolicy_replay import ReplayMove, _infer_prev_squares
 from cheat_detection.pgn_loader import parse_game
@@ -129,6 +132,61 @@ class TestCognitiveFeatures(unittest.TestCase):
         self.assertGreater(agg["opening_transition_excess"], 0.5)
         self.assertAlmostEqual(agg["scramble_same_piece_rate"], 0.75)
 
+    def _pooled_timing_moves(self, n: int, offset: int) -> list[MoveFeatures]:
+        import math
+
+        moves: list[MoveFeatures] = []
+        for i in range(n):
+            k = i + offset
+            m = _mk_move(
+                10 + i,
+                phase="middlegame",
+                emt=0.6 + 0.3 * (1 + math.sin(k * 1.7)) + 0.04 * i,
+                clock_before=40.0 - 0.2 * i,
+                sharpness=0.05 + 0.15 * (1 + math.cos(k * 0.9)) / 2,
+                ambiguity=1 + (k % 5),
+                recapture_available=(k % 7 == 0),
+            )
+            m.policy_entropy_ratio = 0.2 + 0.55 * (1 + math.sin(k * 2.3 + 1.0)) / 2
+            m.n_legal = 12 + (k * 3) % 17
+            moves.append(m)
+        return moves
+
+    def test_timing_sufficient_stats_match_direct_regression_and_pool(self):
+        cfg = AnalysisConfig(initial_time=60.0)
+        game_a = self._pooled_timing_moves(24, 0)
+        game_b = self._pooled_timing_moves(22, 37)
+
+        agg_a = aggregate_features(game_a, cfg)
+        stats_a = compute_timing_sufficient_stats(game_a, cfg)
+        effects_a = timing_effects_from_stats(stats_a)
+        for key in (
+            "timing_beta_policy_entropy",
+            "timing_partial_policy_entropy",
+            "timing_dr2_policy_entropy",
+            "timing_beta_complexity",
+            "timing_partial_complexity",
+            "timing_hard_minus_easy",
+        ):
+            self.assertIsNotNone(agg_a[key], key)
+            self.assertIsNotNone(effects_a[key], key)
+            self.assertAlmostEqual(agg_a[key], effects_a[key], places=6, msg=key)
+
+        stats_b = compute_timing_sufficient_stats(game_b, cfg)
+        pooled = timing_effects_from_stats(sum_timing_stats([stats_a, stats_b]))
+        direct_ab = timing_effects_from_stats(
+            compute_timing_sufficient_stats(game_a + game_b, cfg)
+        )
+        # Policy-entropy observations are not rescaled per game, so summing the
+        # per-game sufficient statistics must equal one regression on both games.
+        for key in (
+            "timing_beta_policy_entropy",
+            "timing_partial_policy_entropy",
+            "timing_dr2_policy_entropy",
+        ):
+            self.assertIsNotNone(pooled[key], key)
+            self.assertAlmostEqual(pooled[key], direct_ab[key], places=6, msg=key)
+
     def test_extract_move_features_recapture_and_same_piece(self):
         cfg = AnalysisConfig(initial_time=60.0)
         pgn = (
@@ -185,6 +243,7 @@ class TestCognitiveFeatures(unittest.TestCase):
     def test_fetch_corpus_max_per_player_and_seed_dedup(self):
         import json
         import tempfile
+
         from cheat_detection import fetch_corpus, outlier_check
 
         g_tmpl = (

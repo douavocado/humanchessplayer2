@@ -245,11 +245,12 @@ def parse_game(game: chess.pgn.Game) -> Optional[GameRecord]:
 
         if emt is None and clock_after is not None and prev_clock[mover] is not None:
             # On Lichess, clocks don't tick (and increment isn't added) on move 1.
+            # NDJSON centisecond clocks can report initial + 0.03s (e.g. 60.03s on 60+0).
             if (
                 ply < 2
                 and is_lichess
                 and side_init[mover] is not None
-                and abs(clock_after - side_init[mover]) < 1e-3
+                and abs(clock_after - side_init[mover]) <= 0.15
             ):
                 emt = 0.0
             else:

@@ -2,7 +2,7 @@
 
 Watches ``logs/game_history.jsonl`` on 1 low-priority background thread
 (``os.nice(10)``, 1 Stockfish thread, 64 MB hash), fetches & caches each
-finished game's ground-truth PGN with clocks, evaluates all 28 features
+finished game's ground-truth PGN with clocks, evaluates all current human-likeness features
 against the multi-factor ``ContextBaselineIndex``, and persists results to
 ``logs/cheat_audit.json`` so both the Controller GUI (History tab) and
 Cheat Detection GUI update automatically.
@@ -16,8 +16,11 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import threading
 import time
+import urllib.error
+import urllib.request
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC
@@ -52,7 +55,14 @@ from .danger_score import (
     score_game_against_index,
 )
 from .engine_analysis import EngineAnalyzer
-from .features import MoveFeatures, aggregate_features, extract_move_features
+from .features import (
+    MoveFeatures,
+    aggregate_features,
+    compute_timing_sufficient_stats,
+    extract_move_features,
+    get_policy_model,
+)
+from .fetch_lichess import ndjson_game_to_pgn
 from .pgn_loader import GameRecord as PgnGameRecord
 from .pgn_loader import parse_game
 
@@ -142,6 +152,72 @@ def save_audit_results(
         tmp.replace(path)
 
 
+_SUBSEC_CLK_RE = re.compile(r"\[%clk\s+\d+:\d+:\d+\.\d+\]")
+
+
+def pgn_has_subsec_clocks(pgn_text: str) -> bool:
+    """Return True if *pgn_text* carries fractional-second ``[%clk ...]`` tags."""
+    return bool(pgn_text and _SUBSEC_CLK_RE.search(pgn_text))
+
+
+def _fetch_lichess_games_cs(
+    urls: Sequence[str],
+    token: str | None = None,
+) -> dict[str, str]:
+    """Fetch Lichess games as 0.01s centisecond PGNs via NDJSON export-by-ID.
+
+    Falls back to standard 1-second ``fetch_lichess_games`` for any IDs not
+    returned by the NDJSON endpoint.
+    """
+    ids = list(dict.fromkeys(i for i in (_lichess_game_id(u) for u in urls) if i))
+    if not ids:
+        return {}
+
+    out: dict[str, str] = {}
+    tok = token or os.environ.get("LICHESS_TOKEN")
+    headers = {
+        "Accept": "application/x-ndjson",
+        "Content-Type": "text/plain",
+        "User-Agent": "humanchessplayer2-auto-audit/1.0",
+    }
+    if tok:
+        headers["Authorization"] = f"Bearer {tok}"
+
+    url = "https://lichess.org/api/games/export/_ids?clocks=true&evals=false&opening=false"
+    for i in range(0, len(ids), 300):
+        batch = ids[i : i + 300]
+        try:
+            req = urllib.request.Request(
+                url,
+                data=",".join(batch).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raw = ""
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict) or not obj.get("moves"):
+                continue
+            gid = str(obj.get("id") or "")
+            if gid:
+                out[gid] = ndjson_game_to_pgn(obj).strip() + "\n"
+
+    missing_urls = [u for u in urls if (gid := _lichess_game_id(u)) and gid not in out]
+    if missing_urls:
+        fallback = fetch_lichess_games(missing_urls, token=tok)
+        out.update(fallback)
+    return out
+
+
 def _cached_pgn_path(game_id: str, cache_dir: Path = DEFAULT_PGN_CACHE_DIR) -> Path:
     return Path(cache_dir) / f"{game_id}.pgn"
 
@@ -151,22 +227,32 @@ def fetch_or_load_game_pgn(
     *,
     account_hint: str = "",
     pgn_cache_dir: Path = DEFAULT_PGN_CACHE_DIR,
+    upgrade_1s_cache: bool = True,
 ) -> str | None:
-    """Load cached PGN for *rec* or fetch from Lichess / Chess.com."""
+    """Load cached PGN for *rec* or fetch from Lichess (0.01s NDJSON) / Chess.com."""
     cpath = _cached_pgn_path(rec.game_id, pgn_cache_dir)
+    cached_txt = ""
     if cpath.is_file():
-        txt = cpath.read_text(encoding="utf-8", errors="replace").strip()
-        if txt:
-            return txt
+        cached_txt = cpath.read_text(encoding="utf-8", errors="replace").strip()
+        if cached_txt:
+            needs_cs_upgrade = (
+                upgrade_1s_cache
+                and rec.site == "lichess"
+                and bool(rec.url)
+                and "[%clk " in cached_txt
+                and not pgn_has_subsec_clocks(cached_txt)
+            )
+            if not needs_cs_upgrade:
+                return cached_txt
 
     if not rec.url:
-        return None
+        return cached_txt or None
 
     pgn_text: str | None = None
     if rec.site == "lichess":
         lid = _lichess_game_id(rec.url)
         if lid:
-            fetched = fetch_lichess_games([rec.url])
+            fetched = _fetch_lichess_games_cs([rec.url])
             pgn_text = fetched.get(lid)
     elif rec.site == "chess_com":
         cid = _chess_com_game_id(rec.url)
@@ -182,7 +268,7 @@ def fetch_or_load_game_pgn(
         cpath.parent.mkdir(parents=True, exist_ok=True)
         cpath.write_text(pgn_text.strip() + "\n", encoding="utf-8")
         return pgn_text
-    return None
+    return cached_txt or None
 
 
 def prefetch_pgns_batch(
@@ -190,13 +276,21 @@ def prefetch_pgns_batch(
     *,
     account_hint: str = "",
     pgn_cache_dir: Path = DEFAULT_PGN_CACHE_DIR,
+    upgrade_1s_cache: bool = True,
 ) -> int:
-    """Batch-export missing Lichess & Chess.com PGNs in minimal HTTP calls."""
+    """Batch-export missing (or 1s-cached Lichess) PGNs in minimal HTTP calls."""
     Path(pgn_cache_dir).mkdir(parents=True, exist_ok=True)
     li_missing: list[HistoryRecord] = []
     cc_missing: list[HistoryRecord] = []
     for r in records:
-        if not r.url or _cached_pgn_path(r.game_id, pgn_cache_dir).is_file():
+        if not r.url:
+            continue
+        cpath = _cached_pgn_path(r.game_id, pgn_cache_dir)
+        if cpath.is_file():
+            if upgrade_1s_cache and r.site == "lichess":
+                cached_txt = cpath.read_text(encoding="utf-8", errors="replace")
+                if "[%clk " in cached_txt and not pgn_has_subsec_clocks(cached_txt):
+                    li_missing.append(r)
             continue
         if r.site == "lichess":
             li_missing.append(r)
@@ -205,7 +299,7 @@ def prefetch_pgns_batch(
 
     saved = 0
     if li_missing:
-        fetched = fetch_lichess_games([r.url for r in li_missing])
+        fetched = _fetch_lichess_games_cs([r.url for r in li_missing])
         for r in li_missing:
             lid = _lichess_game_id(r.url)
             if lid and lid in fetched:
@@ -252,8 +346,11 @@ def _extract_side_features(
     analyzer: EngineAnalyzer,
     base_cfg: AnalysisConfig,
     eff_init_secs: float,
-) -> tuple[int, dict[str, float | None]]:
+    *,
+    include_timing_stats: bool = False,
+) -> tuple[int, dict[str, float | None]] | tuple[int, dict[str, float | None], dict[str, object]]:
     side_cfg = replace(base_cfg, initial_time=float(eff_init_secs))
+    policy_model = get_policy_model()
     mfeats: list[MoveFeatures] = []
     last_halfmove_ply: int | None = None
     last_halfmove_to_sq: int | None = None
@@ -287,6 +384,7 @@ def _extract_side_features(
                 side_cfg,
                 prev_opp_to_sq=prev_opp_sq,
                 prev_own_to_sq=prev_own_sq,
+                policy_model=policy_model,
             )
             if mf is not None:
                 mfeats.append(mf)
@@ -297,8 +395,11 @@ def _extract_side_features(
         last_own_to_sq = cur_to_sq
 
     if not mfeats:
-        return 0, {}
-    return len(mfeats), aggregate_features(mfeats, side_cfg)
+        return (0, {}, {}) if include_timing_stats else (0, {})
+    feats = aggregate_features(mfeats, side_cfg)
+    if include_timing_stats:
+        return len(mfeats), feats, compute_timing_sufficient_stats(mfeats, side_cfg)
+    return len(mfeats), feats
 
 
 def audit_single_record(
@@ -426,9 +527,14 @@ def audit_single_record(
     if dynamic_expand_tc and not index.has_tc(eff_tc, min_units=40):
         index = ensure_tc_indexed(index, eff_tc, cfg=cfg, index_path=index_path)
 
-    n_moves, feats = _extract_side_features(parsed, color, analyzer, cfg, eff_secs)
+    n_moves, feats, timing_stats = _extract_side_features(
+        parsed, color, analyzer, cfg, eff_secs, include_timing_stats=True
+    )
     analyzer.flush()
 
+    baseline_site = (
+        "lichess_cs" if (rec.site == "lichess" and pgn_has_subsec_clocks(pgn_text)) else rec.site
+    )
     res = score_game_against_index(
         index=index,
         game_id=rec.game_id,
@@ -439,8 +545,10 @@ def audit_single_record(
         self_elo=self_elo,
         opp_elo=opp_elo,
         site=rec.site,
+        baseline_site=baseline_site,
         account=rec.account or (parsed.white if color == chess.WHITE else parsed.black),
         speed=speed,
+        timing_stats=timing_stats,
         audited_at=now,
     )
     return res, index

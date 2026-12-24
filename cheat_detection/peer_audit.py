@@ -7,7 +7,7 @@ Answers two questions that single-baseline summary tables cannot:
      flagged (``|player_z| >= 2`` or outside band when ``between_std`` is noisy,
      and ``|player_z| >= 3``) on each feature?
   2. **Side-by-Side Human Peer Comparison:**
-     How does a target bot/account compare across all 28 features against ``K``
+     How does a target bot/account compare across all human-likeness features against ``K``
      randomly sampled real human accounts from the rating band and/or specific
      requested usernames (drawn from the corpus or fetched live from Lichess /
      Chess.com)?
@@ -710,6 +710,7 @@ def format_peer_audit_markdown(audit: dict[str, Any]) -> str:
     hs = audit["human_account_summary"]
     target = audit.get("target")
     peers = audit.get("selected_peers") or []
+    n_features = len(audit.get("lopo_features") or []) or len(FEATURE_KEYS)
     lines = [
         "# Human Peer Comparison & LOPO Metric Robustness Audit",
         "",
@@ -720,7 +721,7 @@ def format_peer_audit_markdown(audit: dict[str, Any]) -> str:
         ),
         (
             f"- Held-out innocent human account distribution: "
-            f"outliers/28 median `{hs['outliers_median']:.1f}` (mean `{hs['outliers_mean']:.2f}`, "
+            f"outliers/{n_features} median `{hs['outliers_median']:.1f}` (mean `{hs['outliers_mean']:.2f}`, "
             f"p95 `{hs['outliers_p95']:.1f}`), median `mean|pz| = {hs['mean_abs_pz_median']:.2f}`, "
             f"p95 `max|pz| = {hs['max_abs_pz_p95']:.2f}`"
         ),
@@ -739,7 +740,7 @@ def format_peer_audit_markdown(audit: dict[str, Any]) -> str:
         lines.extend([
             "## Account Summary: Target vs. Selected Real Human Peers",
             "",
-            "| Account | Role | Elo | Games | Outliers (/28) | mean\\|pz\\| | max\\|pz\\| | Top Divergent Feature |",
+            f"| Account | Role | Elo | Games | Outliers (/{n_features}) | mean\\|pz\\| | max\\|pz\\| | Top Divergent Feature |",
             "|---|---|---:|---:|---:|---:|---:|---|",
         ])
         for a in accts_to_show:

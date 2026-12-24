@@ -1,6 +1,6 @@
 """Multi-factor context-conditioned human baseline index.
 
-Conditions all 28 human-likeness features jointly on four game-context axes:
+Conditions all human-likeness features jointly on four game-context axes:
 1. ``effective_tc``: mover's actual starting clock + increment (e.g. ``60+0``,
    ``90+0`` for a berserked ``180+0``/``180+2`` arena game, ``180+0``, ``180+2``,
    ``300+0``, ``30+0``).
@@ -41,7 +41,9 @@ from .features import (
     FEATURE_KEYS,
     MoveFeatures,
     aggregate_features,
+    compute_timing_sufficient_stats,
     extract_move_features,
+    get_policy_model,
 )
 from .pgn_loader import GameRecord as PgnGameRecord
 from .pgn_loader import iter_games
@@ -143,8 +145,18 @@ def tc_speed_category(effective_tc: str) -> str:
     return "classical"
 
 
-def cell_key(effective_tc: str, berserk_mode: str, self_band: str, diff_bucket: str) -> str:
-    return f"{effective_tc}|{berserk_mode}|{self_band}|{diff_bucket}"
+def cell_key(
+    effective_tc: str,
+    berserk_mode: str,
+    self_band: str,
+    diff_bucket: str,
+    site: str = "lichess",
+) -> str:
+    base = f"{effective_tc}|{berserk_mode}|{self_band}|{diff_bucket}"
+    s = (site or "lichess").strip().lower()
+    if s and s != "lichess":
+        return f"site:{s}|{base}"
+    return base
 
 
 @dataclass
@@ -156,6 +168,8 @@ class IndexedUnit:
     effective_tc: str
     berserk_mode: str
     features: dict[str, float | None]
+    site: str = "lichess"
+    timing_stats: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -170,6 +184,8 @@ class IndexedUnit:
             effective_tc=str(d.get("effective_tc", "60+0")),
             berserk_mode=str(d.get("berserk_mode", "equal_clock")),
             features=dict(d.get("features") or {}),
+            site=str(d.get("site", "lichess") or "lichess"),
+            timing_stats=dict(d.get("timing_stats") or {}),
         )
 
 
@@ -301,13 +317,14 @@ class ContextBaselineIndex:
     def indexed_tcs(self) -> list[str]:
         tcs = set()
         for k in self.cells:
-            tc = k.split("|", 1)[0]
+            parts = k.split("|")
+            tc = parts[1] if parts[0].startswith("site:") and len(parts) > 1 else parts[0]
             if not tc.startswith("speed:") and tc != "any":
                 tcs.add(tc)
         return sorted(tcs)
 
-    def has_tc(self, effective_tc: str, min_units: int = 40) -> bool:
-        c = self.cells.get(cell_key(effective_tc, "any", "any", "any"))
+    def has_tc(self, effective_tc: str, min_units: int = 40, site: str = "lichess") -> bool:
+        c = self.cells.get(cell_key(effective_tc, "any", "any", "any", site=site))
         return c is not None and c.n_units >= min_units
 
     def resolve(
@@ -317,6 +334,7 @@ class ContextBaselineIndex:
         berserk_mode: str = "equal_clock",
         self_elo: int | None = None,
         opp_elo: int | None = None,
+        site: str = "lichess",
         shrinkage_k: float = 25.0,
     ) -> ResolvedExpectation | None:
         """Resolve context-conditioned feature priors with smooth hierarchical shrinkage."""
@@ -326,34 +344,49 @@ class ContextBaselineIndex:
         band = classify_self_band(self_elo)
         diff = classify_diff_bucket(self_elo, opp_elo)
         spd = tc_speed_category(effective_tc)
+        norm_site = (site or "lichess").strip().lower()
 
-        # Hierarchy of candidate cells from finest (level 0) to broadest (level 6)
-        candidates: list[tuple[int, str]] = []
-        if diff != "any":
-            candidates.append((0, cell_key(effective_tc, berserk_mode, band, diff)))
-            if berserk_mode == "both_berserk":
-                candidates.append((1, cell_key(effective_tc, "equal_clock", band, diff)))
-            candidates.append((1, cell_key(effective_tc, "any", band, diff)))
-        candidates.append((2, cell_key(effective_tc, berserk_mode, band, "any")))
-        candidates.append((3, cell_key(effective_tc, "any", band, "any")))
-        if diff != "any":
-            candidates.append((4, cell_key(effective_tc, "any", "any", diff)))
-        candidates.append((4, cell_key(effective_tc, "any", "any", "any")))
-        if diff != "any":
-            candidates.append((5, cell_key(f"speed:{spd}", "any", band, diff)))
-        candidates.append((5, cell_key(f"speed:{spd}", "any", band, "any")))
-        candidates.append((6, cell_key(f"speed:{spd}", "any", "any", "any")))
-        candidates.append((7, cell_key("any", "any", "any", "any")))
+        def _candidates_for(s: str) -> list[tuple[int, str]]:
+            cands: list[tuple[int, str]] = []
+            if diff != "any":
+                cands.append((0, cell_key(effective_tc, berserk_mode, band, diff, site=s)))
+                if berserk_mode == "both_berserk":
+                    cands.append((1, cell_key(effective_tc, "equal_clock", band, diff, site=s)))
+                cands.append((1, cell_key(effective_tc, "any", band, diff, site=s)))
+            cands.append((2, cell_key(effective_tc, berserk_mode, band, "any", site=s)))
+            cands.append((3, cell_key(effective_tc, "any", band, "any", site=s)))
+            if diff != "any":
+                cands.append((4, cell_key(effective_tc, "any", "any", diff, site=s)))
+            cands.append((4, cell_key(effective_tc, "any", "any", "any", site=s)))
+            if diff != "any":
+                cands.append((5, cell_key(f"speed:{spd}", "any", band, diff, site=s)))
+            cands.append((5, cell_key(f"speed:{spd}", "any", band, "any", site=s)))
+            cands.append((6, cell_key(f"speed:{spd}", "any", "any", "any", site=s)))
+            cands.append((7, cell_key("any", "any", "any", "any", site=s)))
+            return cands
 
-        present: list[tuple[int, ContextCell]] = []
-        seen_keys: set[str] = set()
-        for lvl, ck in candidates:
-            if ck in seen_keys:
-                continue
-            seen_keys.add(ck)
-            cell = self.cells.get(ck)
-            if cell is not None and cell.n_units >= 8:
-                present.append((lvl, cell))
+        def _collect_present(cands: list[tuple[int, str]]) -> list[tuple[int, ContextCell]]:
+            out: list[tuple[int, ContextCell]] = []
+            seen: set[str] = set()
+            for lvl, ck in cands:
+                if ck in seen:
+                    continue
+                seen.add(ck)
+                cell = self.cells.get(ck)
+                if cell is not None and cell.n_units >= 8:
+                    out.append((lvl, cell))
+            return out
+
+        # Prefer site-specific cells (preserving clock precision, e.g. 0.1s on chess.com
+        # or 0.01s on lichess_cs vs 1s on lichess) without blending across incompatible
+        # clock granularities. Only stay on norm_site if it has a TC- or speed-specific
+        # cell (level <= 6), so a bullet-only site baseline never shadows a blitz cell.
+        present_site = _collect_present(_candidates_for(norm_site)) if norm_site != "lichess" else []
+        present_base = _collect_present(_candidates_for("lichess"))
+        if present_site and (not present_base or present_site[0][0] <= 6 or present_base[0][0] >= 7):
+            present = present_site
+        else:
+            present = present_base
 
         if not present:
             return None
@@ -503,18 +536,19 @@ def build_index_from_units(
         band = classify_self_band(u.elo)
         diff = classify_diff_bucket(u.elo, u.opp_elo)
         spd = f"speed:{tc_speed_category(tc)}"
+        s = (u.site or "lichess").strip().lower()
 
         keys = {
-            cell_key(tc, bm, band, diff),
-            cell_key(tc, "any", band, diff),
-            cell_key(tc, bm, band, "any"),
-            cell_key(tc, "any", band, "any"),
-            cell_key(tc, "any", "any", diff),
-            cell_key(tc, "any", "any", "any"),
-            cell_key(spd, "any", band, diff),
-            cell_key(spd, "any", band, "any"),
-            cell_key(spd, "any", "any", "any"),
-            cell_key("any", "any", "any", "any"),
+            cell_key(tc, bm, band, diff, site=s),
+            cell_key(tc, "any", band, diff, site=s),
+            cell_key(tc, bm, band, "any", site=s),
+            cell_key(tc, "any", band, "any", site=s),
+            cell_key(tc, "any", "any", diff, site=s),
+            cell_key(tc, "any", "any", "any", site=s),
+            cell_key(spd, "any", band, diff, site=s),
+            cell_key(spd, "any", band, "any", site=s),
+            cell_key(spd, "any", "any", "any", site=s),
+            cell_key("any", "any", "any", "any", site=s),
         }
         for k in keys:
             buckets[k].append(u)
@@ -611,6 +645,7 @@ def _indexed_units_for_game(
     min_moves: int = 10,
 ) -> list[IndexedUnit]:
     out: list[IndexedUnit] = []
+    policy_model = get_policy_model()
     for color, name, elo, opp_elo in (
         (chess.WHITE, game.white, game.white_elo, game.black_elo),
         (chess.BLACK, game.black, game.black_elo, game.white_elo),
@@ -658,6 +693,7 @@ def _indexed_units_for_game(
                     side_cfg,
                     prev_opp_to_sq=prev_opp_sq,
                     prev_own_to_sq=prev_own_sq,
+                    policy_model=policy_model,
                 )
                 if mf is not None:
                     mfeats.append(mf)
@@ -679,6 +715,7 @@ def _indexed_units_for_game(
                 effective_tc=eff_tc,
                 berserk_mode=b_mode,
                 features=aggregate_features(mfeats, side_cfg),
+                timing_stats=compute_timing_sufficient_stats(mfeats, side_cfg),
             )
         )
     return out

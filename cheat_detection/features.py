@@ -14,13 +14,54 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional
 
 import chess
+import numpy as np
 
 from .config import AnalysisConfig
 from .engine_analysis import PositionEval
 from .pgn_loader import MoveRecord
+
+_POLICY_MODEL = None
+_POLICY_MODEL_FAILED = False
+
+
+def get_policy_model():
+    """Lazily load the human policy net used for position-complexity timing."""
+    global _POLICY_MODEL, _POLICY_MODEL_FAILED
+    if _POLICY_MODEL is not None:
+        return _POLICY_MODEL
+    if _POLICY_MODEL_FAILED:
+        return None
+    try:
+        import torch
+        torch.set_num_threads(1)
+        from models.infer import PolicyModel
+
+        weights = Path(__file__).resolve().parent.parent / "models" / "model_weights" / "policy_m11_full.pt"
+        _POLICY_MODEL = PolicyModel(str(weights), device="cpu")
+        return _POLICY_MODEL
+    except Exception:  # noqa: BLE001
+        _POLICY_MODEL_FAILED = True
+        return None
+
+
+def policy_entropy_ratio(board: chess.Board, policy_model) -> float | None:
+    """Normalized human-policy entropy (0 = forced move, 1 = uniform legal choices)."""
+    if policy_model is None:
+        return None
+    try:
+        probs = policy_model(board)
+        ps = [float(v) for v in probs.values() if v is not None and float(v) > 0.0]
+        if not ps:
+            return None
+        ent = -sum(p * math.log(p) for p in ps)
+        n_legal = max(board.legal_moves.count(), 2)
+        return float(ent / math.log(n_legal))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def winning_chances(cp: int) -> float:
@@ -71,6 +112,11 @@ class MoveFeatures:
     kind: Optional[str] = None  # engine/premove/ponder_hit/... -- see MoveRecord.kind
     recapture_available: bool = False
     same_piece_as_prev: bool | None = None
+    best_cp: int = 0
+    is_recapture: bool = False
+    is_quiet: bool = True
+    best_gap_wc: float = 0.0
+    policy_entropy_ratio: float | None = None
 
 
 def extract_move_features(
@@ -81,6 +127,7 @@ def extract_move_features(
     *,
     prev_opp_to_sq: int | None = None,
     prev_own_to_sq: int | None = None,
+    policy_model=None,
 ) -> MoveFeatures | None:
     if not pe.candidates:
         return None
@@ -108,6 +155,11 @@ def extract_move_features(
     # candidate. High when a position has both great and bad plausible moves.
     worst_wc = min(winning_chances(c.cp) for c in pe.candidates)
     sharpness = best_wc - worst_wc
+    best_gap_wc = (
+        max(0.0, best_wc - winning_chances(pe.candidates[1].cp))
+        if len(pe.candidates) >= 2
+        else 0.0
+    )
 
     recapture_available = (
         any(
@@ -119,12 +171,21 @@ def extract_move_features(
     )
 
     same_piece_as_prev: bool | None = None
-    if prev_own_to_sq is not None:
-        try:
-            played_move = chess.Move.from_uci(rec.move_uci)
+    is_recapture = False
+    is_quiet = True
+    try:
+        played_move = chess.Move.from_uci(rec.move_uci)
+        if prev_own_to_sq is not None:
             same_piece_as_prev = played_move.from_square == prev_own_to_sq
-        except ValueError:
-            same_piece_as_prev = None
+        is_cap = board.is_capture(played_move)
+        is_recapture = bool(
+            prev_opp_to_sq is not None
+            and played_move.to_square == prev_opp_to_sq
+            and is_cap
+        )
+        is_quiet = not is_cap and not board.gives_check(played_move)
+    except ValueError:
+        same_piece_as_prev = None
 
     return MoveFeatures(
         ply=rec.ply,
@@ -145,6 +206,11 @@ def extract_move_features(
         kind=rec.kind,
         recapture_available=recapture_available,
         same_piece_as_prev=same_piece_as_prev,
+        best_cp=int(best_cp),
+        is_recapture=is_recapture,
+        is_quiet=is_quiet,
+        best_gap_wc=best_gap_wc,
+        policy_entropy_ratio=policy_entropy_ratio(board, policy_model),
     )
 
 
@@ -211,12 +277,289 @@ def _partial_corr(
     return sum(a * b for a, b in zip(r1, r2)) / math.sqrt(s1 * s2)
 
 
+def _quantile(xs: list[float], q: float) -> float | None:
+    if not xs:
+        return None
+    s = sorted(xs)
+    pos = q * (len(s) - 1)
+    lo = math.floor(pos)
+    hi = min(len(s) - 1, lo + 1)
+    frac = pos - lo
+    return s[lo] * (1.0 - frac) + s[hi] * frac
+
+
+def _ols_beta_delta_r2(
+    y: list[float], x: list[float], controls: list[list[float]], min_n: int = 15
+) -> tuple[float | None, float | None]:
+    """OLS coefficient on *x* and incremental R^2 over controls-only model."""
+    n = len(y)
+    if n < min_n or len(x) != n:
+        return None, None
+    yy = np.asarray(y, dtype=float)
+    xx = np.asarray(x, dtype=float)
+    cols = [np.ones(n)] + [np.asarray(c, dtype=float) for c in controls]
+    C0 = np.column_stack(cols)
+    C = np.column_stack(cols + [xx])
+    try:
+        beta, *_ = np.linalg.lstsq(C, yy, rcond=None)
+        b0, *_ = np.linalg.lstsq(C0, yy, rcond=None)
+    except np.linalg.LinAlgError:
+        return None, None
+    resid = yy - C @ beta
+    res0 = yy - C0 @ b0
+    ss_tot = float(((yy - yy.mean()) ** 2).sum())
+    if ss_tot <= 1e-12:
+        return float(beta[-1]), None
+    ss_res = float((resid * resid).sum())
+    ss0 = float((res0 * res0).sum())
+    return float(beta[-1]), float((ss0 - ss_res) / ss_tot)
+
+
+TIMING_FEATURE_KEYS: tuple[str, ...] = (
+    "timing_beta_policy_entropy",
+    "timing_partial_policy_entropy",
+    "timing_dr2_policy_entropy",
+    "timing_beta_complexity",
+    "timing_partial_complexity",
+    "timing_hard_minus_easy",
+)
+
+_TIMING_CONTROL_COUNT = 5  # log_clock, opening, quiet, recapture, ply
+_TIMING_DESIGN_COLS = 1 + _TIMING_CONTROL_COUNT + 1  # intercept + controls + x
+
+
+def _pack_upper(mat: np.ndarray) -> list[float]:
+    n = mat.shape[0]
+    return [float(mat[i, j]) for i in range(n) for j in range(i, n)]
+
+
+def _unpack_sym(vals: list[float], n: int) -> np.ndarray:
+    mat = np.zeros((n, n), dtype=float)
+    k = 0
+    for i in range(n):
+        for j in range(i, n):
+            v = float(vals[k])
+            mat[i, j] = v
+            mat[j, i] = v
+            k += 1
+    return mat
+
+
+def _timing_regression_arrays(moves: list[MoveFeatures], cfg: AnalysisConfig) -> dict | None:
+    """Shared pre-move complexity timing sample for per-game features and pooled stats."""
+    normal_timed = [
+        m for m in moves
+        if m.emt is not None
+        and (m.clock_before is None or m.clock_before >= cfg.time_pressure_secs)
+    ]
+    nt = [m for m in normal_timed if m.emt is not None and m.emt > 0.001]
+    if len(nt) < 15:
+        return None
+    log_emt = [math.log(m.emt + 0.05) for m in nt if m.emt is not None]
+    log_clock = [
+        math.log(max(m.clock_before if m.clock_before is not None else cfg.initial_time, 1.0))
+        for m in nt
+    ]
+    controls = [
+        log_clock,
+        [1.0 if m.ply < cfg.opening_plies else 0.0 for m in nt],
+        [1.0 if m.is_quiet else 0.0 for m in nt],
+        [1.0 if m.is_recapture else 0.0 for m in nt],
+        [float(m.ply) for m in nt],
+    ]
+    pe_vals = [m.policy_entropy_ratio for m in nt]
+    pe_list: list[float] | None = None
+    if all(v is not None for v in pe_vals):
+        pe_list = [float(v) for v in pe_vals if v is not None]
+
+    comp_parts: list[np.ndarray] = []
+    raw_complexity = [
+        ("sharpness", [float(m.sharpness) for m in nt]),
+        ("ambiguity", [float(m.ambiguity) for m in nt]),
+        ("policy", [float(v) if v is not None else None for v in pe_vals]),
+        ("log_n_legal", [math.log(max(m.n_legal, 2)) for m in nt]),
+    ]
+    for _name, vals in raw_complexity:
+        if any(v is None for v in vals):
+            continue
+        arr = np.asarray(vals, dtype=float)
+        sd = float(arr.std())
+        if sd > 1e-12:
+            comp_parts.append((arr - arr.mean()) / sd)
+    comp: np.ndarray | None = None
+    comp_list: list[float] | None = None
+    if len(comp_parts) >= 2:
+        comp = np.mean(comp_parts, axis=0)
+        comp_list = comp.tolist()
+
+    return {
+        "nt": nt,
+        "log_emt": log_emt,
+        "controls": controls,
+        "policy": pe_list,
+        "complexity": comp_list,
+        "complex": comp,
+    }
+
+
+def _timing_design_matrix(controls: list[list[float]], x: list[float]) -> np.ndarray:
+    n = len(x)
+    return np.column_stack(
+        [np.ones(n, dtype=float)]
+        + [np.asarray(c, dtype=float) for c in controls]
+        + [np.asarray(x, dtype=float)]
+    )
+
+
+def _effects_from_timing_gram(
+    gram: np.ndarray, xty: np.ndarray, yty: float, n: int
+) -> dict[str, float | None]:
+    """Recover OLS slope, partial correlation and incremental R^2 from sufficient stats."""
+    if n <= 0 or gram.shape != (_TIMING_DESIGN_COLS, _TIMING_DESIGN_COLS):
+        return {"beta": None, "partial": None, "dr2": None}
+    x_idx = _TIMING_DESIGN_COLS - 1
+    c_ct = gram[:x_idx, :x_idx]
+    c_tx = gram[:x_idx, x_idx]
+    c_ty = xty[:x_idx]
+    x_tx = float(gram[x_idx, x_idx])
+    x_ty = float(xty[x_idx])
+    try:
+        a, *_ = np.linalg.lstsq(c_ct, c_tx, rcond=None)
+        b, *_ = np.linalg.lstsq(c_ct, c_ty, rcond=None)
+    except np.linalg.LinAlgError:
+        return {"beta": None, "partial": None, "dr2": None}
+    resid_x2 = max(0.0, x_tx - float(c_tx @ a))
+    resid_y2_c = max(0.0, yty - float(c_ty @ b))
+    resid_xy = x_ty - float(c_tx @ b)
+    if resid_x2 <= 1e-12:
+        return {"beta": None, "partial": None, "dr2": None}
+    beta = resid_xy / resid_x2
+    partial = (
+        resid_xy / math.sqrt(max(1e-12, resid_x2) * max(1e-12, resid_y2_c))
+        if resid_y2_c > 1e-12
+        else None
+    )
+    y_sum = float(xty[0])
+    ss_tot = yty - (y_sum * y_sum) / max(n, 1)
+    dr2 = None
+    if ss_tot > 1e-12:
+        ss_resid_full = max(0.0, resid_y2_c - (resid_xy * resid_xy) / resid_x2)
+        dr2 = (resid_y2_c - ss_resid_full) / ss_tot
+    return {"beta": float(beta), "partial": partial, "dr2": dr2}
+
+
+def compute_timing_sufficient_stats(
+    moves: list[MoveFeatures], cfg: AnalysisConfig
+) -> dict[str, object]:
+    """Compact additive timing-regression statistics for pooling over rolling windows."""
+    sample = _timing_regression_arrays(moves, cfg)
+    if sample is None:
+        return {}
+    y_arr = np.asarray(sample["log_emt"], dtype=float)
+    controls = sample["controls"]
+    out: dict[str, object] = {}
+    for group, x in (
+        ("policy_entropy", sample["policy"]),
+        ("complexity", sample["complexity"]),
+    ):
+        if x is None:
+            continue
+        design = _timing_design_matrix(controls, x)
+        gram = design.T @ design
+        xty = design.T @ y_arr
+        out[group] = {
+            "n": len(y_arr),
+            "g": _pack_upper(gram),
+            "b": [float(v) for v in xty],
+            "yy": float(y_arr @ y_arr),
+        }
+    comp = sample["complex"]
+    if comp is not None:
+        log_emt = sample["log_emt"]
+        lo_q, hi_q = np.percentile(comp, [25.0, 75.0])
+        hi_t = [log_emt[i] for i in range(len(log_emt)) if comp[i] >= hi_q]
+        lo_t = [log_emt[i] for i in range(len(log_emt)) if comp[i] <= lo_q]
+        if hi_t and lo_t:
+            out["hard_easy"] = {
+                "nh": len(hi_t),
+                "sh": float(sum(hi_t)),
+                "nl": len(lo_t),
+                "sl": float(sum(lo_t)),
+            }
+    return out
+
+
+def sum_timing_stats(stats_seq: list[dict[str, object]]) -> dict[str, object]:
+    """Add per-game sufficient-statistic dictionaries into one pooled dictionary."""
+    combined: dict[str, object] = {}
+    for group in ("policy_entropy", "complexity"):
+        parts = [s[group] for s in stats_seq if isinstance(s.get(group), dict)]
+        if not parts:
+            continue
+        total_n = sum(int(p.get("n", 0)) for p in parts)
+        gram_sum = [0.0] * (_TIMING_DESIGN_COLS * (_TIMING_DESIGN_COLS + 1) // 2)
+        xty_sum = [0.0] * _TIMING_DESIGN_COLS
+        yy_sum = 0.0
+        for p in parts:
+            for i, v in enumerate(p.get("g") or []):
+                if i < len(gram_sum):
+                    gram_sum[i] += float(v)
+            for i, v in enumerate(p.get("b") or []):
+                if i < len(xty_sum):
+                    xty_sum[i] += float(v)
+            yy_sum += float(p.get("yy", 0.0))
+        combined[group] = {"n": total_n, "g": gram_sum, "b": xty_sum, "yy": yy_sum}
+    he_parts = [s["hard_easy"] for s in stats_seq if isinstance(s.get("hard_easy"), dict)]
+    if he_parts:
+        combined["hard_easy"] = {
+            "nh": sum(int(p.get("nh", 0)) for p in he_parts),
+            "sh": sum(float(p.get("sh", 0.0)) for p in he_parts),
+            "nl": sum(int(p.get("nl", 0)) for p in he_parts),
+            "sl": sum(float(p.get("sl", 0.0)) for p in he_parts),
+        }
+    return combined
+
+
+def timing_effects_from_stats(stats: dict[str, object]) -> dict[str, float | None]:
+    """Compute the six timing features from (per-game or pooled) sufficient stats."""
+    out: dict[str, float | None] = {k: None for k in TIMING_FEATURE_KEYS}
+    for group, prefix in (("policy_entropy", "policy_entropy"), ("complexity", "complexity")):
+        p = stats.get(group)
+        if not isinstance(p, dict):
+            continue
+        n = int(p.get("n", 0))
+        g_vals = p.get("g") or []
+        b_vals = p.get("b") or []
+        if n <= 0 or len(g_vals) != _TIMING_DESIGN_COLS * (_TIMING_DESIGN_COLS + 1) // 2:
+            continue
+        if len(b_vals) != _TIMING_DESIGN_COLS:
+            continue
+        effects = _effects_from_timing_gram(
+            _unpack_sym([float(v) for v in g_vals], _TIMING_DESIGN_COLS),
+            np.asarray([float(v) for v in b_vals], dtype=float),
+            float(p.get("yy", 0.0)),
+            n,
+        )
+        out[f"timing_beta_{prefix}"] = effects["beta"]
+        out[f"timing_partial_{prefix}"] = effects["partial"]
+        if group == "policy_entropy":
+            out["timing_dr2_policy_entropy"] = effects["dr2"]
+    he = stats.get("hard_easy")
+    if isinstance(he, dict):
+        nh, nl = int(he.get("nh", 0)), int(he.get("nl", 0))
+        if nh > 0 and nl > 0:
+            out["timing_hard_minus_easy"] = (
+                float(he.get("sh", 0.0)) / nh - float(he.get("sl", 0.0)) / nl
+            )
+    return out
+
+
 # The feature keys the report and baseline compare on. Keep names stable.
 FEATURE_KEYS = [
     "t1_rate", "t2_rate", "t3_rate",
-    "t1_rate_ambiguous", "t1_rate_forced",
+    "t1_rate_ambiguous", "t1_rate_forced", "t1_rate_quiet",
     "acpl", "acpl_opening", "acpl_middlegame", "acpl_endgame",
-    "acpl_timepressure", "blunder_rate_timepressure",
+    "acpl_timepressure", "blunder_rate_timepressure", "acpl_when_behind",
     "mean_wc_loss", "blunder_rate",
     "movetime_mean", "movetime_std", "movetime_cv",
     "instant_move_rate", "long_think_rate", "instant_in_sharp_rate",
@@ -225,7 +568,11 @@ FEATURE_KEYS = [
     "emt_lag1_autocorr",
     "opening_to_mid_emt_ratio", "opening_transition_excess",
     "scramble_same_piece_rate",
+    "recapture_emt_ratio", "emt_skew_ratio", "emt_floor_p10",
     "mean_ambiguity",
+    "timing_beta_policy_entropy", "timing_partial_policy_entropy",
+    "timing_dr2_policy_entropy", "timing_beta_complexity",
+    "timing_partial_complexity", "timing_hard_minus_easy",
 ]
 
 
@@ -235,7 +582,7 @@ def aggregate_features(moves: list[MoveFeatures], cfg: AnalysisConfig) -> dict[s
         return {k: None for k in FEATURE_KEYS}
 
     n = len(moves)
-    out: dict[str, Optional[float]] = {}
+    out: dict[str, Optional[float]] = {k: None for k in FEATURE_KEYS}
 
     # Engine-match rates (the classic cheat signal: high top-1 agreement).
     out["t1_rate"] = sum(m.matched_top1 for m in moves) / n
@@ -376,5 +723,72 @@ def aggregate_features(moves: list[MoveFeatures], cfg: AnalysisConfig) -> dict[s
         if len(scram) >= 3
         else None
     )
+
+    # 6. Quiet-move top-1 accuracy (non-capture, non-check, post-opening).
+    quiet = [m for m in moves if m.ply >= 8 and m.is_quiet]
+    out["t1_rate_quiet"] = (
+        (sum(m.matched_top1 for m in quiet) / len(quiet)) if len(quiet) >= 5 else None
+    )
+
+    # 7. Comeback / rage-toggle accuracy when materially behind (-500..-120 cp).
+    behind = [m for m in moves if -500 <= m.best_cp <= -120]
+    out["acpl_when_behind"] = _mean([m.cp_loss for m in behind]) if len(behind) >= 4 else None
+
+    # 8. Reflexive recapture vs non-recapture move-time ratio (normal clock, ply >= 6).
+    post_open_timed = [m for m in normal_timed if m.ply >= 6]
+    recap_t = [m.emt for m in post_open_timed if m.is_recapture]
+    non_recap_t = [m.emt for m in post_open_timed if not m.is_recapture]
+    if len(recap_t) >= 2 and len(non_recap_t) >= 5:
+        nr_mean = _mean(non_recap_t)
+        out["recapture_emt_ratio"] = (
+            (_mean(recap_t) / nr_mean) if (nr_mean is not None and nr_mean >= 0.25) else None
+        )
+    else:
+        out["recapture_emt_ratio"] = None
+
+    # 9. Move-time tail skewness and latency floor (normal clock, ply >= 6).
+    po_times = [m.emt for m in post_open_timed]
+    if len(po_times) >= 8:
+        p10 = _quantile(po_times, 0.10)
+        p50 = _quantile(po_times, 0.50)
+        p90 = _quantile(po_times, 0.90)
+        assert p10 is not None and p50 is not None and p90 is not None
+        out["emt_skew_ratio"] = (p90 - p50) / max(p50 - p10, 0.15)
+    else:
+        out["emt_skew_ratio"] = None
+
+    pos_times = [t for t in po_times if t > 0.0]
+    out["emt_floor_p10"] = _quantile(pos_times, 0.10) if len(pos_times) >= 6 else None
+
+    # 10. Pre-move complexity-conditioned timing (human thinking vs. position difficulty).
+    # Humans slow down when the position is ambiguous / the human policy is uncertain;
+    # engine/relay players show a flat or absent timing-vs-difficulty slope.
+    sample = _timing_regression_arrays(moves, cfg)
+    if sample is not None:
+        log_emt = sample["log_emt"]
+        controls = sample["controls"]
+        if sample["policy"] is not None:
+            pe_list = sample["policy"]
+            beta, dr2 = _ols_beta_delta_r2(log_emt, pe_list, controls)
+            out["timing_beta_policy_entropy"] = beta
+            out["timing_dr2_policy_entropy"] = dr2
+            out["timing_partial_policy_entropy"] = _partial_corr(
+                log_emt, pe_list, controls, min_n=15
+            )
+        if sample["complexity"] is not None:
+            comp = sample["complex"]
+            comp_list = sample["complexity"]
+            beta, _dr2 = _ols_beta_delta_r2(log_emt, comp_list, controls)
+            out["timing_beta_complexity"] = beta
+            out["timing_partial_complexity"] = _partial_corr(
+                log_emt, comp_list, controls, min_n=15
+            )
+            lo_q, hi_q = np.percentile(comp, [25.0, 75.0])
+            hi_t = [log_emt[i] for i in range(len(log_emt)) if comp[i] >= hi_q]
+            lo_t = [log_emt[i] for i in range(len(log_emt)) if comp[i] <= lo_q]
+            if hi_t and lo_t:
+                out["timing_hard_minus_easy"] = float(
+                    sum(hi_t) / len(hi_t) - sum(lo_t) / len(lo_t)
+                )
 
     return out

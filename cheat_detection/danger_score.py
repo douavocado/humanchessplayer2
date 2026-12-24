@@ -21,43 +21,62 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .context_index import ContextBaselineIndex, ResolvedExpectation
+from .features import (
+    TIMING_FEATURE_KEYS,
+    sum_timing_stats,
+    timing_effects_from_stats,
+)
 
 DEFAULT_ROLLING_WINDOW = 10
 
 # (feature_key, family, direction, weight, short_label)
 # direction:
-#   +1 : higher than human expectation is suspicious (e.g. t1_ambiguous, instant_sharp_rate)
-#   -1 : lower than human expectation is suspicious (e.g. acpl, time_pressure_blunder_rate, emt_lag1_autocorr)
-#    0 : two-sided deviation from human prior is suspicious (e.g. long_think_rate, opening_transition_excess)
+#   +1 : higher than human expectation is suspicious (e.g. t1_rate_forced, opening_to_mid_emt_ratio)
+#   -1 : lower than human expectation is suspicious (e.g. partial_corr_time_wcloss, movetime_cv, acpl)
+#    0 : two-sided deviation from human prior is suspicious
+# Calibrated against cross-site labelled ban benchmarks (Lichess tosViolation +
+# Chess.com closed:fair_play_violations): only features with consistent cross-site
+# signal and verified sign are included.
 RISK_FEATURES: tuple[tuple[str, str, int, float, str], ...] = (
-    # 1. Selective Accuracy
+    # 1. Selective & Forced Accuracy
+    ("t1_rate_forced", "accuracy", +1, 1.30, "T1 forced"),
+    ("mean_wc_loss", "accuracy", -1, 1.10, "low WC loss"),
+    ("blunder_rate", "accuracy", -1, 1.05, "low blunders"),
+    ("acpl_middlegame", "accuracy", -1, 1.00, "midgame ACPL"),
     ("t1_rate", "accuracy", +1, 1.00, "T1 match"),
-    ("t2_rate", "accuracy", +1, 0.75, "T2 match"),
-    ("t1_rate_ambiguous", "accuracy", +1, 1.25, "T1 ambiguous"),
-    ("acpl", "accuracy", -1, 1.00, "low ACPL"),
-    ("mean_wc_loss", "accuracy", -1, 0.90, "low WC loss"),
-    ("blunder_rate", "accuracy", -1, 0.80, "low blunders"),
-    # 2. Time-Pressure / Scramble Realism
-    ("acpl_timepressure", "scramble", -1, 1.15, "scramble ACPL"),
-    ("blunder_rate_timepressure", "scramble", -1, 1.15, "scramble blunders"),
-    ("scramble_same_piece_rate", "scramble", 0, 0.85, "scramble inertia"),
+    ("t2_rate", "accuracy", +1, 0.95, "T2 match"),
+    ("t1_rate_quiet", "accuracy", +1, 0.95, "T1 quiet"),
+    ("acpl_when_behind", "accuracy", -1, 0.95, "ACPL behind"),
+    ("acpl", "accuracy", -1, 0.90, "low ACPL"),
+    ("t1_rate_ambiguous", "accuracy", +1, 0.90, "T1 ambiguous"),
+    ("t3_rate", "accuracy", +1, 0.80, "T3 match"),
+    # 2. Time-Error Coupling (real humans hesitate before mistakes; engines do not)
+    ("partial_corr_time_wcloss", "coupling", -1, 1.35, "partial time-loss"),
+    ("corr_time_cploss", "coupling", -1, 1.35, "time-loss corr"),
     # 3. Pacing & Tail Distribution
-    ("movetime_cv", "pacing", -1, 1.10, "metronomic CV"),
-    ("instant_move_rate", "pacing", 0, 0.90, "instant rate"),
-    ("instant_in_sharp_rate", "pacing", +1, 1.25, "instant in sharp"),
-    ("long_think_rate", "pacing", 0, 1.10, "long-think tail"),
-    ("movetime_mean", "pacing", 0, 0.80, "mean move time"),
-    # 4. Difficulty Coupling & Mistake Signature
-    ("corr_time_sharpness", "coupling", -1, 1.05, "sharpness coupling"),
-    ("calm_mistake_time_excess", "coupling", +1, 1.20, "calm-error pause"),
-    ("partial_corr_time_wcloss", "coupling", +1, 1.05, "partial time-loss"),
-    # 5. Sequential & Phase Pacing
-    ("emt_lag1_autocorr", "cognitive", -1, 1.20, "lag-1 autocorr"),
-    ("opening_to_mid_emt_ratio", "cognitive", 0, 0.95, "open/mid ratio"),
-    ("opening_transition_excess", "cognitive", 0, 1.15, "opening cliff"),
+    ("movetime_cv", "pacing", -1, 1.25, "metronomic CV"),
+    ("movetime_std", "pacing", -1, 1.15, "flat move-time SD"),
+    ("long_think_rate", "pacing", -1, 1.15, "no long thinks"),
+    ("emt_skew_ratio", "pacing", -1, 1.05, "move-time skew"),
+    ("emt_floor_p10", "pacing", +1, 0.95, "move-time floor"),
+    # 4. Sequential & Phase Pacing
+    ("opening_to_mid_emt_ratio", "cognitive", +1, 1.15, "open/mid ratio"),
+    ("emt_lag1_autocorr", "cognitive", +1, 1.00, "lag-1 autocorr"),
+    ("timing_beta_policy_entropy", "cognitive", -1, 0.90, "time-policy entropy slope"),
+    ("recapture_emt_ratio", "cognitive", +1, 0.90, "recapture pace"),
+    # 5. Time-Pressure / Scramble Realism
+    ("blunder_rate_timepressure", "scramble", -1, 0.80, "scramble blunders"),
 )
 
-FAMILIES: tuple[str, ...] = ("accuracy", "scramble", "pacing", "coupling", "cognitive")
+FAMILIES: tuple[str, ...] = ("accuracy", "coupling", "pacing", "cognitive", "scramble")
+
+FAMILY_WEIGHTS: dict[str, float] = {
+    "accuracy": 1.15,
+    "coupling": 1.35,
+    "pacing": 1.15,
+    "cognitive": 0.95,
+    "scramble": 0.55,
+}
 
 
 def risk_tier(score: float | None) -> str:
@@ -157,6 +176,10 @@ class GameAuditResult:
     residuals: dict[str, float] = field(default_factory=dict)
     # Ratio between_std / within_std for calibrated multi-game rolling player_z
     bt_ratios: dict[str, float] = field(default_factory=dict)
+    # Additive per-game sufficient stats for window-pooled timing regressions
+    timing_stats: dict[str, Any] = field(default_factory=dict)
+    # Baseline prior moments for timing features (mean/within_std/between_std)
+    timing_priors: dict[str, dict[str, float]] = field(default_factory=dict)
     audited_at: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
@@ -191,9 +214,20 @@ def score_single_game(
     speed: str = "unknown",
     self_elo: int | None = None,
     opp_elo: int | None = None,
+    timing_stats: dict[str, Any] | None = None,
     audited_at: float = 0.0,
 ) -> GameAuditResult:
     """Compute context-standardized residuals and single-game danger score (0-100)."""
+    timing_priors: dict[str, dict[str, float]] = {}
+    for fk in TIMING_FEATURE_KEYS:
+        prior = expectation.features.get(fk)
+        if prior is not None:
+            timing_priors[fk] = {
+                "mean": float(prior.mean),
+                "within_std": float(prior.within_std),
+                "between_std": float(prior.between_std),
+            }
+    timing_stats = dict(timing_stats or {})
     if n_moves < 10:
         return GameAuditResult(
             game_id=game_id,
@@ -211,6 +245,8 @@ def score_single_game(
             cell_n_units=expectation.n_units,
             n_moves=n_moves,
             features=dict(features),
+            timing_stats=timing_stats,
+            timing_priors=timing_priors,
             audited_at=audited_at,
         )
 
@@ -224,7 +260,7 @@ def score_single_game(
         residuals[fk] = round(max(-6.0, min(6.0, z)), 4)
         bt_ratios[fk] = round(prior.between_std / max(prior.within_std, 1e-9), 4)
 
-    by_family: dict[str, list[float]] = {fam: [] for fam in FAMILIES}
+    by_family: dict[str, list[tuple[float, float]]] = {fam: [] for fam in FAMILIES}
     tells: list[TellDetail] = []
 
     for fk, fam, direction, weight, label in RISK_FEATURES:
@@ -232,28 +268,26 @@ def score_single_game(
             continue
         z = residuals[fk]
         prior = expectation.features[fk]
-        anom = _directional_anomaly(z, direction, rolling=False) * weight
-        by_family[fam].append(anom)
+        raw_anom = _directional_anomaly(z, direction, rolling=False)
+        by_family[fam].append((raw_anom, weight))
         tells.append(
             TellDetail(
                 feature=fk,
                 label=label,
                 family=fam,
                 z=z,
-                anomaly=round(anom, 3),
+                anomaly=round(raw_anom * weight, 3),
                 value=features.get(fk),
                 expected=round(prior.mean, 4),
             )
         )
 
     fam_scores: dict[str, float] = {}
-    for fam, vals in by_family.items():
-        if not vals:
+    for fam, items in by_family.items():
+        if not items:
             continue
-        vals_sorted = sorted(vals, reverse=True)
-        top2 = vals_sorted[:2]
-        rms = math.sqrt(sum(v * v for v in top2) / len(top2))
-        fam_scores[fam] = round(0.6 * vals_sorted[0] + 0.4 * rms, 3)
+        wsum = sum(w for _, w in items)
+        fam_scores[fam] = round(sum(v * w for v, w in items) / max(wsum, 1e-9), 3)
 
     if not fam_scores:
         return GameAuditResult(
@@ -269,14 +303,15 @@ def score_single_game(
 
     fvals = list(fam_scores.values())
     rms_all = math.sqrt(sum(v * v for v in fvals) / len(fvals))
-    max_fam = max(fvals)
+    tw = sum(FAMILY_WEIGHTS.get(fam, 1.0) for fam in fam_scores)
+    wmean = sum(fam_scores[fam] * FAMILY_WEIGHTS.get(fam, 1.0) for fam in fam_scores) / max(tw, 1e-9)
     # Sample-size shrinkage so a 12-move miniature doesn't spike purely from small-n noise.
     shrink = math.sqrt(n_moves / (n_moves + 12.0))
-    raw_comp = shrink * (0.52 * rms_all + 0.48 * max_fam)
+    raw_comp = shrink * (0.70 * wmean + 0.30 * rms_all)
 
-    # Calibrated across all 20 features on 2,250 real human games so median ~26 (Low),
-    # 85th pct ~51 (Watch), 95th pct ~67 (Elevated, ~6% FPR), 99th pct ~86 (High).
-    game_risk = _map_composite_to_0_100(raw_comp, midpoint=1.62, slope=1.80)
+    # Calibrated on single human games so median ~24 (Low), 85th pct ~49 (Watch),
+    # 95th pct ~65 (Elevated, ~5% FPR), 99th pct ~82 (High).
+    game_risk = _map_composite_to_0_100(raw_comp, midpoint=0.52, slope=3.80)
 
     tells.sort(key=lambda t: t.anomaly, reverse=True)
     top_tells_dicts = [asdict(t) for t in tells[:4] if t.anomaly >= 0.35]
@@ -301,6 +336,8 @@ def score_single_game(
         features=dict(features),
         residuals=residuals,
         bt_ratios=bt_ratios,
+        timing_stats=timing_stats,
+        timing_priors=timing_priors,
         audited_at=audited_at,
     )
 
@@ -325,31 +362,83 @@ def compute_window_risk(
             top_tells=[],
         )
 
-    by_family: dict[str, list[float]] = {fam: [] for fam in FAMILIES}
+    timing_groups: dict[str, str] = {
+        "timing_beta_policy_entropy": "policy_entropy",
+        "timing_partial_policy_entropy": "policy_entropy",
+        "timing_dr2_policy_entropy": "policy_entropy",
+        "timing_beta_complexity": "complexity",
+        "timing_partial_complexity": "complexity",
+        "timing_hard_minus_easy": "hard_easy",
+    }
+    timing_stats_list = [a.timing_stats for a in valid if a.timing_stats]
+    pooled_timing: dict[str, float | None] = {}
+    if timing_stats_list:
+        pooled_timing = timing_effects_from_stats(sum_timing_stats(timing_stats_list))
+
+    by_family: dict[str, list[tuple[float, float]]] = {fam: [] for fam in FAMILIES}
     tells: list[TellDetail] = []
     low_var_penalties: list[float] = []
 
     for fk, fam, direction, weight, label in RISK_FEATURES:
         zs = [a.residuals[fk] for a in valid if fk in a.residuals]
         m = len(zs)
-        if m == 0:
-            continue
-        ratios = [a.bt_ratios.get(fk, 0.22) for a in valid if fk in a.residuals]
-        mean_ratio = sum(ratios) / len(ratios) if ratios else 0.22
-        mean_z = sum(zs) / m
-        # Finite-sample predictive SD of a real human account's mean residual over m games
-        pred_sd = math.sqrt(mean_ratio * mean_ratio + 1.0 / m)
-        player_z = mean_z / max(pred_sd, 1e-6)
+        ratios: list[float] = []
+        mean_ratio = 0.22
+        mean_z = 0.0
+        if m > 0:
+            ratios = [a.bt_ratios.get(fk, 0.22) for a in valid if fk in a.residuals]
+            mean_ratio = sum(ratios) / len(ratios) if ratios else 0.22
+            mean_z = sum(zs) / m
+        pooled_player_z: float | None = None
+        if fk in timing_groups:
+            group = timing_groups[fk]
+            pv = pooled_timing.get(fk)
+            contrib = [
+                a for a in valid
+                if fk in a.timing_priors
+                and isinstance(a.timing_stats.get(group), dict)
+            ]
+            if pv is not None and contrib:
+                weights: list[float] = []
+                for a in contrib:
+                    g = a.timing_stats.get(group)
+                    if group == "hard_easy" and isinstance(g, dict):
+                        w = float(int(g.get("nh", 0)) + int(g.get("nl", 0)))
+                    elif isinstance(g, dict):
+                        w = float(int(g.get("n", 0)))
+                    else:
+                        w = 1.0
+                    weights.append(max(w, 1.0))
+                wsum = sum(weights)
+                mean = sum(w * a.timing_priors[fk]["mean"] for w, a in zip(weights, contrib)) / wsum
+                within = sum(
+                    w * a.timing_priors[fk]["within_std"] for w, a in zip(weights, contrib)
+                ) / wsum
+                between = sum(
+                    w * a.timing_priors[fk]["between_std"] for w, a in zip(weights, contrib)
+                ) / wsum
+                if within > 1e-9:
+                    ratio = between / within
+                    pred_sd = math.sqrt(ratio * ratio + 1.0 / len(contrib))
+                    pooled_player_z = ((float(pv) - mean) / within) / max(pred_sd, 1e-6)
+        if pooled_player_z is not None:
+            player_z = pooled_player_z
+        else:
+            if m == 0:
+                continue
+            # Finite-sample predictive SD of a real human account's mean residual over m games
+            pred_sd = math.sqrt(mean_ratio * mean_ratio + 1.0 / m)
+            player_z = mean_z / max(pred_sd, 1e-6)
 
-        anom = _directional_anomaly(player_z, direction, rolling=True) * weight
-        by_family[fam].append(anom)
+        raw_anom = _directional_anomaly(player_z, direction, rolling=True)
+        by_family[fam].append((raw_anom, weight))
         tells.append(
             TellDetail(
                 feature=fk,
                 label=label,
                 family=fam,
                 z=round(player_z, 2),
-                anomaly=round(anom, 3),
+                anomaly=round(raw_anom * weight, 3),
             )
         )
 
@@ -363,13 +452,11 @@ def compute_window_risk(
                 low_var_penalties.append((0.58 - ratio_sd) * math.sqrt(m / 6.0))
 
     fam_scores: dict[str, float] = {}
-    for fam, vals in by_family.items():
-        if not vals:
+    for fam, items in by_family.items():
+        if not items:
             continue
-        vals_sorted = sorted(vals, reverse=True)
-        top2 = vals_sorted[:2]
-        rms = math.sqrt(sum(v * v for v in top2) / len(top2))
-        fam_scores[fam] = round(0.6 * vals_sorted[0] + 0.4 * rms, 3)
+        wsum = sum(w for _, w in items)
+        fam_scores[fam] = round(sum(v * w for v, w in items) / max(wsum, 1e-9), 3)
 
     if not fam_scores:
         return RollingRiskSnapshot(
@@ -384,17 +471,19 @@ def compute_window_risk(
 
     fvals = list(fam_scores.values())
     rms_all = math.sqrt(sum(v * v for v in fvals) / len(fvals))
-    max_fam = max(fvals)
+    tw = sum(FAMILY_WEIGHTS.get(fam, 1.0) for fam in fam_scores)
+    wmean = sum(fam_scores[fam] * FAMILY_WEIGHTS.get(fam, 1.0) for fam in fam_scores) / max(tw, 1e-9)
     consistency_pen = round(min(0.85, sum(sorted(low_var_penalties, reverse=True)[:3]) * 0.45), 3)
 
     # Gentle warm-up shrinkage when fewer than 3 games exist in the pool so game #1
     # doesn't masquerade as a full multi-game account profile.
     warmup = math.sqrt(m_total / (m_total + 1.5))
-    raw_comp = warmup * (0.50 * rms_all + 0.50 * max_fam + consistency_pen)
+    raw_comp = warmup * (0.75 * wmean + 0.25 * rms_all + 0.10 * consistency_pen)
 
-    # Calibrated against 150 real human 10-game LOPO windows across all 20 features:
-    # median ~30 (Low), 85th pct ~52 (Watch), 95th pct ~64 (Elevated, ~5% FPR), 99th pct ~78.
-    rolling_risk = _map_composite_to_0_100(raw_comp, midpoint=1.82, slope=1.75)
+    # Calibrated against cross-site labelled ban benchmarks (Lichess + Chess.com):
+    # clean median ~26 (Low), 85th pct ~45 (Watch), 95th pct ~65 (Elevated, ~5% FPR),
+    # 99th pct ~82 (High, ~1-2% FPR).
+    rolling_risk = _map_composite_to_0_100(raw_comp, midpoint=0.69, slope=3.80)
     tells.sort(key=lambda t: t.anomaly, reverse=True)
 
     return RollingRiskSnapshot(
@@ -445,8 +534,10 @@ def score_game_against_index(
     self_elo: int | None = None,
     opp_elo: int | None = None,
     site: str = "lichess",
+    baseline_site: str | None = None,
     account: str = "",
     speed: str = "unknown",
+    timing_stats: dict[str, Any] | None = None,
     audited_at: float = 0.0,
 ) -> GameAuditResult:
     exp = index.resolve(
@@ -454,6 +545,7 @@ def score_game_against_index(
         berserk_mode=berserk_mode,
         self_elo=self_elo,
         opp_elo=opp_elo,
+        site=baseline_site or site,
     )
     if exp is None:
         return GameAuditResult(
@@ -481,5 +573,6 @@ def score_game_against_index(
         speed=speed,
         self_elo=self_elo,
         opp_elo=opp_elo,
+        timing_stats=timing_stats,
         audited_at=audited_at,
     )

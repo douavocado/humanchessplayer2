@@ -33,7 +33,12 @@ from cheat_detection.danger_score import (
     risk_tier,
     score_game_against_index,
 )
-from cheat_detection.features import FEATURE_KEYS
+from cheat_detection.features import (
+    FEATURE_KEYS,
+    compute_timing_sufficient_stats,
+    sum_timing_stats,
+    timing_effects_from_stats,
+)
 from cheat_detection.pgn_loader import parse_game
 from common.game_history import GameRecord as HistoryRecord
 
@@ -247,13 +252,23 @@ class TestContextIndexAndDangerScore(unittest.TestCase):
             effective_tc="90+0", berserk_mode="self_berserk", self_elo=2420, opp_elo=1800
         )
         assert exp is not None
-        # Mild persistent +1.4 sigma bias across 10 games should escalate rolling danger
+        # Mild persistent ~1.5 sigma bias across multiple families over 10 games should escalate rolling danger
         biased_feats = {k: pr.mean for k, pr in exp.features.items()}
+        biased_feats["t1_rate"] = (
+            exp.features["t1_rate"].mean + 1.5 * exp.features["t1_rate"].within_std
+        )
         biased_feats["t1_rate_ambiguous"] = (
             exp.features["t1_rate_ambiguous"].mean + 1.5 * exp.features["t1_rate_ambiguous"].within_std
         )
-        biased_feats["instant_in_sharp_rate"] = (
-            exp.features["instant_in_sharp_rate"].mean + 1.5 * exp.features["instant_in_sharp_rate"].within_std
+        biased_feats["acpl"] = (
+            exp.features["acpl"].mean - 1.5 * exp.features["acpl"].within_std
+        )
+        biased_feats["partial_corr_time_wcloss"] = (
+            exp.features["partial_corr_time_wcloss"].mean
+            - 1.5 * exp.features["partial_corr_time_wcloss"].within_std
+        )
+        biased_feats["movetime_cv"] = (
+            exp.features["movetime_cv"].mean - 1.5 * exp.features["movetime_cv"].within_std
         )
         biased_feats["emt_lag1_autocorr"] = (
             exp.features["emt_lag1_autocorr"].mean - 1.5 * exp.features["emt_lag1_autocorr"].within_std
@@ -304,6 +319,171 @@ class TestContextIndexAndDangerScore(unittest.TestCase):
         # Single-window helper agrees
         direct = compute_window_risk([audit_map[f"blitz_{i}"] for i in range(10)], window_target=10)
         self.assertEqual(direct.rolling_risk, blitz_last.rolling_risk)
+
+    def test_window_risk_pools_timing_sufficient_stats(self) -> None:
+        import math
+
+        from cheat_detection.features import MoveFeatures
+
+        def game_moves(offset: int) -> list[MoveFeatures]:
+            out: list[MoveFeatures] = []
+            for i in range(24):
+                k = i + offset
+                m = MoveFeatures(
+                    ply=10 + i,
+                    phase="middlegame",
+                    rank=1,
+                    within_topk=True,
+                    matched_top1=True,
+                    matched_top2=True,
+                    matched_top3=True,
+                    cp_loss=0.0,
+                    wc_loss=0.0,
+                    ambiguity=2,
+                    sharpness=0.1,
+                    n_legal=20 + (k % 7),
+                    is_blunder=False,
+                    emt=0.6 + 0.25 * (1 + math.sin(k * 1.7)) + 0.03 * i,
+                    clock_before=40.0 - 0.2 * i,
+                    is_quiet=(k % 3 != 0),
+                    recapture_available=(k % 5 == 0),
+                    is_recapture=False,
+                    policy_entropy_ratio=0.2 + 0.5 * (1 + math.sin(k * 2.1)) / 2,
+                )
+                out.append(m)
+            return out
+
+        from cheat_detection.config import AnalysisConfig
+
+        cfg = AnalysisConfig(initial_time=60.0)
+        s1 = compute_timing_sufficient_stats(game_moves(0), cfg)
+        s2 = compute_timing_sufficient_stats(game_moves(31), cfg)
+        prior = {"mean": 0.2, "within_std": 1.1, "between_std": 0.25}
+        pooled_stats = [s1, s2] * 4
+        expected_beta = timing_effects_from_stats(sum_timing_stats(pooled_stats))[
+            "timing_beta_policy_entropy"
+        ]
+        assert expected_beta is not None
+        n_games = len(pooled_stats)
+        expected_z = (expected_beta - prior["mean"]) / prior["within_std"] / math.sqrt(
+            (prior["between_std"] / prior["within_std"]) ** 2 + 1.0 / n_games
+        )
+
+        audits = [
+            GameAuditResult(
+                game_id=f"pooled_{i}",
+                status="ok",
+                n_moves=24,
+                residuals={"t1_rate": 0.0, "timing_beta_policy_entropy": 0.0},
+                bt_ratios={"t1_rate": 0.2, "timing_beta_policy_entropy": 0.2},
+                timing_stats=s,
+                timing_priors={"timing_beta_policy_entropy": dict(prior)},
+            )
+            for i, s in enumerate(pooled_stats)
+        ]
+        snap = compute_window_risk(audits, game_id="pooled_7", window_target=n_games)
+        tell = next(t for t in snap.top_tells if t.feature == "timing_beta_policy_entropy")
+        self.assertAlmostEqual(tell.z, round(expected_z, 2), places=2)
+        self.assertIsNotNone(snap.family_scores.get("cognitive"))
+
+    def test_site_conditioned_resolution_isolates_clock_precision(self) -> None:
+        # Build a mixed index where chess_com has 0.1s-like instant_move_rate (~0.70)
+        # while lichess has 1s-like instant_move_rate (~0.35).
+        cc_units: list[IndexedUnit] = []
+        for u in self.units:
+            if u.effective_tc == "60+0":
+                f = dict(u.features)
+                f["instant_move_rate"] = 0.72
+                f["movetime_cv"] = 0.95
+                cc_units.append(
+                    IndexedUnit(
+                        player=f"cc_{u.player}",
+                        elo=u.elo,
+                        opp_elo=u.opp_elo,
+                        n_moves=u.n_moves,
+                        effective_tc=u.effective_tc,
+                        berserk_mode=u.berserk_mode,
+                        features=f,
+                        site="chess_com",
+                    )
+                )
+        mixed_idx = build_index_from_units(self.units + cc_units)
+        li_exp = mixed_idx.resolve(effective_tc="60+0", self_elo=2550, opp_elo=2540, site="lichess")
+        cc_exp = mixed_idx.resolve(effective_tc="60+0", self_elo=2550, opp_elo=2540, site="chess_com")
+        assert li_exp is not None and cc_exp is not None
+        self.assertFalse(li_exp.matched_key.startswith("site:"))
+        self.assertTrue(cc_exp.matched_key.startswith("site:chess_com|"))
+        self.assertLess(li_exp.features["instant_move_rate"].mean, 0.50)
+        self.assertGreater(cc_exp.features["instant_move_rate"].mean, 0.65)
+
+        # A bullet-only site baseline (chess_com / lichess_cs) must NOT shadow an
+        # exact blitz cell in the base index via its level-7 `any` catch-all.
+        blitz_exp = mixed_idx.resolve(effective_tc="180+0", self_elo=2420, opp_elo=2400, site="chess_com")
+        assert blitz_exp is not None
+        self.assertTrue(blitz_exp.matched_key.startswith("180+0|"))
+
+        # baseline_site lets live Lichess 0.01s games score against site:lichess_cs
+        # while keeping GameAuditResult.site == "lichess".
+        res = score_game_against_index(
+            index=mixed_idx,
+            game_id="cs_game",
+            features={k: pr.mean for k, pr in cc_exp.features.items()},
+            n_moves=30,
+            effective_tc="60+0",
+            self_elo=2550,
+            opp_elo=2540,
+            site="lichess",
+            baseline_site="chess_com",
+            speed="bullet",
+        )
+        self.assertEqual(res.site, "lichess")
+        self.assertTrue(res.matched_cell.startswith("site:chess_com|"))
+
+    def test_lichess_ndjson_centiseconds_and_arena_berserk(self) -> None:
+        import io
+
+        import chess
+        import chess.pgn
+
+        from cheat_detection.auto_audit import pgn_has_subsec_clocks
+        from cheat_detection.fetch_lichess import ndjson_game_to_pgn
+        from cheat_detection.pgn_loader import parse_game
+
+        # Arena 180+0 game where White berserked (90.03s starting clock)
+        ndjson_obj = {
+            "id": "T3cI4MUt",
+            "rated": True,
+            "variant": "standard",
+            "speed": "blitz",
+            "perf": "blitz",
+            "arenaTour": {"id": "abc12345"},
+            "clock": {"initial": 180, "increment": 0},
+            "players": {
+                "white": {"user": {"name": "WhitePlayer"}, "rating": 2329, "ratingDiff": 1},
+                "black": {"user": {"name": "BlackPlayer"}, "rating": 1753, "ratingDiff": -1},
+            },
+            "winner": "white",
+            "status": "mate",
+            "moves": "Nf3 d5 g3 e6",
+            "clocks": [9003, 18003, 8971, 17899],
+        }
+        pgn_txt = ndjson_game_to_pgn(ndjson_obj)
+        self.assertTrue(pgn_has_subsec_clocks(pgn_txt))
+        self.assertFalse(pgn_has_subsec_clocks('1. e4 { [%clk 0:01:00] } 1... e5 { [%clk 0:01:00] }'))
+        self.assertIn('[WhiteBerserk "true"]', pgn_txt)
+        self.assertNotIn('[BlackBerserk "true"]', pgn_txt)
+
+        game = chess.pgn.read_game(io.StringIO(pgn_txt))
+        assert game is not None
+        parsed = parse_game(game)
+        assert parsed is not None
+        self.assertTrue(parsed.did_berserk(chess.WHITE))
+        self.assertFalse(parsed.did_berserk(chess.BLACK))
+        self.assertEqual(parsed.effective_initial_time(chess.WHITE), 90.0)
+        self.assertEqual(parsed.effective_initial_time(chess.BLACK), 180.0)
+        # Move 1 clock is 90.03s (Lichess NDJSON +0.03s quirk): must be emt=0.0, not 89.97s
+        self.assertEqual(parsed.moves[0].emt, 0.0)
+        self.assertAlmostEqual(parsed.moves[2].emt or 0.0, 0.32, places=2)
 
     def test_sparse_cell_inherits_positive_between_std_and_broader_parent(self) -> None:
         from cheat_detection.context_index import CellFeatureStats, ContextCell

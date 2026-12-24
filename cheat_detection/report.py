@@ -80,7 +80,54 @@ FEATURE_META: dict[str, tuple[str, str]] = {
         "fraction of time-pressure moves continuing with the piece moved on the "
         "previous turn; reflects physical cursor inertia in scrambles",
     ),
+    "t1_rate_quiet": (
+        "Top-1 match rate (quiet non-opening moves)",
+        "engine agreement on non-capture, non-check moves at ply >= 8",
+    ),
+    "acpl_when_behind": (
+        "ACPL when materially behind",
+        "average centipawn loss when evaluation is between -500 and -120 cp",
+    ),
+    "recapture_emt_ratio": (
+        "Recapture vs non-recapture pace ratio",
+        "mean emt on played recaptures / mean emt on non-recaptures under normal clock",
+    ),
+    "emt_skew_ratio": (
+        "Move-time right-tail skewness ratio",
+        "(p90 - p50) / max(p50 - p10, 0.15) under normal clock; humans are right-skewed",
+    ),
+    "emt_floor_p10": (
+        "Move-time 10th-percentile floor (s)",
+        "10th percentile of positive normal-clock move times (catches relay latency floors)",
+    ),
     "mean_ambiguity": ("Mean position ambiguity", "avg count of near-equal good moves faced"),
+    "timing_beta_policy_entropy": (
+        "Time vs. human-policy entropy slope",
+        ("OLS slope of log move time on normalized human-policy entropy, "
+         "controlling clock/phase/quiet/recapture/ply; humans slow down in "
+         "positions where the human move prior is uncertain"),
+    ),
+    "timing_partial_policy_entropy": (
+        "Partial correlation: time vs. human-policy entropy",
+        "partial corr(log emt, human-policy entropy | clock, phase, quiet, recapture, ply)",
+    ),
+    "timing_dr2_policy_entropy": (
+        "Incremental R^2 of human-policy entropy for timing",
+        "added R^2 predicting log move time from human-policy entropy over clock/phase controls",
+    ),
+    "timing_beta_complexity": (
+        "Time vs. composite position complexity slope",
+        ("OLS slope of log move time on a composite pre-move difficulty score "
+         "(policy entropy, ambiguity, sharpness, legal-move count)"),
+    ),
+    "timing_partial_complexity": (
+        "Partial correlation: time vs. composite complexity",
+        "partial corr(log emt, composite pre-move difficulty | clock, phase, quiet, recapture, ply)",
+    ),
+    "timing_hard_minus_easy": (
+        "Hard-vs-easy position thinking time",
+        "mean log emt on top-quartile difficulty positions minus bottom quartile",
+    ),
 }
 
 
