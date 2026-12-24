@@ -16,10 +16,9 @@ if str(REPO_ROOT) not in sys.path:
 def check_dependencies() -> Tuple[bool, str]:
     """Check if all required dependencies are installed."""
     try:
-        import PySide6  # noqa: F401
         import cairosvg  # noqa: F401
         import chess  # noqa: F401
-        import joblib  # noqa: F401
+        import PySide6  # noqa: F401
         import torch  # noqa: F401
 
         return True, "All dependencies found"
@@ -42,9 +41,10 @@ def install_dependencies() -> Tuple[bool, str]:
 
 
 def check_model_weights() -> Tuple[bool, str]:
-    """Check if model weights are available."""
+    """Check if at least one policy-net checkpoint or legacy weight set is available."""
     weights_dir = REPO_ROOT / "models" / "model_weights"
-    weight_files = [
+    policy_files = sorted(weights_dir.glob("policy_*.pt")) if weights_dir.is_dir() else []
+    legacy_files = [
         "piece_selector_opening_weights.pth",
         "piece_to_opening_weights.pth",
         "piece_selector_midgame_weights.pth",
@@ -54,12 +54,18 @@ def check_model_weights() -> Tuple[bool, str]:
         "piece_selector_defensive_tactics_weights.pth",
         "piece_to_defensive_tactics_weights.pth",
     ]
+    has_legacy = all((weights_dir / name).is_file() for name in legacy_files)
 
-    missing = [name for name in weight_files if not (weights_dir / name).is_file()]
-    if missing:
-        return False, f"Missing model weights in {weights_dir}: {', '.join(missing)}"
+    if policy_files:
+        msg = f"Found {len(policy_files)} policy checkpoint(s)"
+        if has_legacy:
+            msg += " + legacy weights"
+        return True, msg
 
-    return True, "Model weights found"
+    if has_legacy:
+        return True, "Legacy model weights found"
+
+    return False, f"No policy_*.pt checkpoints or legacy weights found in {weights_dir}"
 
 
 def _report_error(title: str, message: str) -> None:
@@ -69,7 +75,7 @@ def _report_error(title: str, message: str) -> None:
     try:
         from PySide6.QtWidgets import QApplication, QMessageBox
 
-        app = QApplication.instance() or QApplication(sys.argv[:1])
+        _app = QApplication.instance() or QApplication(sys.argv[:1])  # noqa: F841
         QMessageBox.critical(None, title, message)
     except Exception:
         pass

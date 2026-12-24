@@ -5,14 +5,16 @@ current machine and compares them against the repo's reference baselines:
 
   - System summary (OS, CPU, cores, RAM, Linux power profile)
   - Stockfish UCI bench (1 thread and configured STOCKFISH_THREADS / 4 threads)
-  - PyTorch MoveScorer NN inference latency across thread counts
-  - Full Engine.update_info + make_move compute wall time (skipped with --quick)
+  - PyTorch ProbModel NN inference latency across thread counts
+  - Full Engine.update_info + make_move compute wall time with NN vs Stockfish
+    breakdown (reproducibly seeded by default; skipped with --quick)
   - Board vision pipeline (remove_background_colours, get_fen_from_image,
     turn detection, clock OCR)
   - Optional live-session [PERF] log percentiles (--log logs/latest/client.log)
 
 Usage:
     venv/bin/python -m scripts.utilities.benchmark_machine
+    venv/bin/python -m scripts.utilities.benchmark_machine --model policy_m2_mixed.pt
     venv/bin/python -m scripts.utilities.benchmark_machine --quick
     venv/bin/python -m scripts.utilities.benchmark_machine --profile xephyr --log logs/latest/client.log
 """
@@ -22,6 +24,7 @@ from __future__ import annotations
 import argparse
 import os
 import platform
+import random
 import re
 import subprocess
 import sys
@@ -209,15 +212,29 @@ def bench_vision(profile: str | None = None, runs: int = 25) -> dict:
     }
 
 
-def bench_engine(quick: bool = False) -> dict:
-    """Benchmark MoveScorer NN inference and (optionally) full Engine.make_move."""
+def bench_engine(
+    quick: bool = False,
+    prob_model: str | None = None,
+    seed: int | None = 42,
+) -> dict:
+    """Benchmark ProbModel NN inference and (optionally) full Engine.make_move."""
     from engine import Engine
 
+    if seed is not None:
+        random.seed(seed)
+        np.random.seed(seed)
+
     t_init = time.perf_counter()
-    eng = Engine(playing_level=2)
+    eng = Engine(playing_level=2, prob_model=prob_model)
     init_ms = (time.perf_counter() - t_init) * 1000.0
 
     try:
+        model_name = getattr(eng.prob_model, "name", type(eng.prob_model).__name__)
+        model_desc = (
+            eng.prob_model.describe()
+            if hasattr(eng.prob_model, "describe")
+            else str(model_name)
+        )
         board = chess.Board(BENCH_POSITIONS[1][1])
         # Time the installed probability model through its portable entry
         # point (works for the legacy scorer blend and a policy net alike).
@@ -243,6 +260,37 @@ def bench_engine(quick: bool = False) -> dict:
 
         make_move_rows = []
         if not quick:
+            # Instrument NN vs Stockfish time inside update_info + make_move.
+            counters = {"nn_calls": 0, "nn_ms": 0.0, "sf_calls": 0, "sf_ms": 0.0}
+            orig_predict = eng.prob_model.predict_moves
+            orig_sf_analyse = eng.stockfish_engine.analyse
+            orig_ponder_analyse = eng.ponder_stockfish_engine.analyse
+
+            def _timed_predict(*a, **kw):
+                t0 = time.perf_counter()
+                out = orig_predict(*a, **kw)
+                counters["nn_ms"] += (time.perf_counter() - t0) * 1000.0
+                counters["nn_calls"] += 1
+                return out
+
+            def _timed_sf_analyse(*a, **kw):
+                t0 = time.perf_counter()
+                out = orig_sf_analyse(*a, **kw)
+                counters["sf_ms"] += (time.perf_counter() - t0) * 1000.0
+                counters["sf_calls"] += 1
+                return out
+
+            def _timed_ponder_analyse(*a, **kw):
+                t0 = time.perf_counter()
+                out = orig_ponder_analyse(*a, **kw)
+                counters["sf_ms"] += (time.perf_counter() - t0) * 1000.0
+                counters["sf_calls"] += 1
+                return out
+
+            eng.prob_model.predict_moves = _timed_predict
+            eng.stockfish_engine.analyse = _timed_sf_analyse
+            eng.ponder_stockfish_engine.analyse = _timed_ponder_analyse
+
             eng.update_info(
                 {
                     "side": True,
@@ -258,6 +306,10 @@ def bench_engine(quick: bool = False) -> dict:
                 auto_update_analytics=False,
             )
             for label, fen, own_t, opp_t in BENCH_POSITIONS:
+                counters["nn_calls"] = 0
+                counters["nn_ms"] = 0.0
+                counters["sf_calls"] = 0
+                counters["sf_ms"] = 0.0
                 t0 = time.perf_counter()
                 eng.update_info(
                     {
@@ -277,11 +329,18 @@ def bench_engine(quick: bool = False) -> dict:
                         "update_ms": upd_ms,
                         "make_move_ms": mk_ms,
                         "total_ms": upd_ms + mk_ms,
+                        "nn_calls": counters["nn_calls"],
+                        "nn_ms": counters["nn_ms"],
+                        "sf_calls": counters["sf_calls"],
+                        "sf_ms": counters["sf_ms"],
                         "decided_s": float(out["time_take"]),
                     }
                 )
 
         return {
+            "model_name": model_name,
+            "model_desc": model_desc,
+            "seed": seed,
             "init_ms": init_ms,
             "default_torch_threads": orig_threads,
             "nn_by_threads": nn_results,
@@ -316,6 +375,18 @@ def main(argv: list[str] | None = None) -> int:
         type=str,
         default=None,
         help="Optional live client.log path to summarize real-game [PERF] timings",
+    )
+    parser.add_argument(
+        "--model",
+        type=str,
+        default=None,
+        help="Optional probability model checkpoint (e.g. policy_tr_mixed_e8.pt, legacy)",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="RNG seed for reproducible Engine.make_move runs (default: 42; use -1 for unseeded)",
     )
     parser.add_argument(
         "--quick",
@@ -358,19 +429,28 @@ def main(argv: list[str] | None = None) -> int:
 
     # 3. NN + Engine
     print("\n--- Neural Net & Engine Compute ---")
-    eng = bench_engine(quick=args.quick)
+    seed = None if args.seed is not None and args.seed < 0 else args.seed
+    eng = bench_engine(quick=args.quick, prob_model=args.model, seed=seed)
+    seed_str = f"seed={eng['seed']}" if eng["seed"] is not None else "unseeded"
+    print(f"  Prob model:      {eng['model_desc']} ({seed_str})")
     print(f"  Engine.__init__: {eng['init_ms']:.0f} ms (default torch threads={eng['default_torch_threads']})")
     for nth, ms in eng["nn_by_threads"].items():
-        print(f"  MoveScorer NN ({nth}T): p50={ms:5.1f} ms")
+        print(f"  ProbModel NN ({nth}T): p50={ms:5.2f} ms")
     if eng["make_move"]:
         totals = [r["total_ms"] for r in eng["make_move"]]
+        nn_totals = [r["nn_ms"] for r in eng["make_move"]]
+        sf_totals = [r["sf_ms"] for r in eng["make_move"]]
         for r in eng["make_move"]:
             print(
-                f"  make_move [{r['label']:10s}]: update={r['update_ms']:5.0f} ms  "
-                f"make_move={r['make_move_ms']:5.0f} ms  total={r['total_ms']:5.0f} ms  "
+                f"  make_move [{r['label']:10s}]: update={r['update_ms']:4.0f} ms  "
+                f"make_move={r['make_move_ms']:4.0f} ms  total={r['total_ms']:4.0f} ms  "
+                f"[NN: {r['nn_calls']:2d}c {r['nn_ms']:5.1f} ms | SF: {r['sf_calls']:2d}c {r['sf_ms']:4.0f} ms]  "
                 f"(decided {r['decided_s']:.2f}s)"
             )
-        print(f"  Overall compute: p50={np.median(totals):.0f} ms, mean={np.mean(totals):.0f} ms")
+        print(
+            f"  Overall compute: p50={np.median(totals):.0f} ms, mean={np.mean(totals):.0f} ms "
+            f"(NN mean={np.mean(nn_totals):.1f} ms, SF mean={np.mean(sf_totals):.0f} ms)"
+        )
 
     # 4. Optional live log stats
     if args.log:

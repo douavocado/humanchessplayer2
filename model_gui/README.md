@@ -1,46 +1,29 @@
-# Chess Move Scorer GUI
+# Model Explorer GUI
 
-A graphical user interface for visualising the outputs of the MoveScorer model, which predicts human-like chess moves.
+A PySide6 graphical interface for inspecting and visualising human move-probability models.
 
 ## Features
 
-- Input chess positions using FEN notation
-- Visualise the chess board
-- Display top human-like moves with their probabilities
-- Support for both white and black to move positions
-
-## Installation
-
-1. Install the required dependencies:
-
-```bash
-pip install -r requirements.txt
-```
-
-2. Ensure the model weights are in the correct location:
-   - The weights should be in `models/model_weights/` folder.
-   - If your weights are in a different location, update the paths in `app.py`
+- **Unified ProbModel support**:
+  - Automatically discovers policy-net checkpoints (`models/model_weights/policy_*.pt`), defaulting to `common.constants.PROB_MODEL` (`policy_tr_mixed_e8.pt`).
+  - Newer policy checkpoints run in a single forward pass with no phase split or alteration split, and display their architecture, input plane count, and history window (`4-move hist`, `8-move hist`, `prev boards`, or `no history`).
+  - Also retains `Legacy (MoveScorer + Alter)` mode (revealing phase weights and alteration/mood controls only when selected) for side-by-side comparison.
+- **Multi-position history support**:
+  - **Play moves**: Enter SAN or UCI move sequences (e.g. `e4 e5 Nf3 Nc6 Bb5`) or double-click any predicted move in the table to play it and extend the history chain.
+  - **FEN sequence**: Paste consecutive FENs (oldest to newest, one per line) to reconstruct the full move history for history-aware models (including 8-move history and previous-board models).
+  - **Past Games (local history/logs)**: Browse recorded games from `logs/game_history.jsonl` or any `logs/sessions/<session>/` directory, reconstruct the full position/move sequence directly from `client.log`/`engine.log`, step through positions (or jump between bot moves with `Bot <` / `Bot >`), compare what the bot actually played against the active model's ranking, and copy any contiguous FEN sequence into the History tab.
+  - **PGN navigation**: Stepping through a loaded PGN feeds the full preceding move history up to the current ply.
+  - **Use History toggle**: Toggle history on/off to compare cold-position vs history-conditioned predictions.
+- **Board & probability visualisation**: SVG board with top-move probability arrows, last-move highlight, single-move highlight, and position KPIs.
 
 ## Usage
 
-1. Run the application:
-
 ```bash
-python model_gui/run.py
+venv/bin/python model_gui/run.py
 ```
 
-2. Enter a valid FEN string in the input box
-3. Click "Analyse Position" to visualise the board and see the move probabilities
-4. The moves are displayed in SAN (Standard Algebraic Notation) with their associated probabilities
+Or launch directly with CLI options:
 
-## Examples
-
-Try these FEN positions:
-
-- Starting position: `rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1`
-- Middle game example: `r1bqkbnr/ppp2ppp/2np4/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 0 4`
-- Complex position: `3q1rk1/pr2bpp1/1p2pn1B/n3N3/8/2NP4/PPQ1PP1P/R3K1R1 b Q - 0 17`
-
-## Note
-
-For positions where black is to move, the board will be mirrored internally for analysis as the model was trained on white-to-move positions. This is handled automatically by the application. 
+```bash
+venv/bin/python model_gui/app.py --model policy_tr_mixed_e8.pt --moves "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6"
+```

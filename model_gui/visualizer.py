@@ -1,10 +1,10 @@
-import chess
-import chess.svg
 import os
 import sys
-import matplotlib.cm as cm
+
+import chess
+import chess.svg
+import matplotlib
 import matplotlib.colors as mcolors
-import numpy as np
 
 # Add the parent directory to sys.path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -32,9 +32,8 @@ def get_move_arrows(board, move_probs, max_arrows=5):
     # Get the maximum probability for normalization
     max_prob = max(sorted_moves[0][1], 0.5)
     
-    # Create a colourmap - 'hot_r' provides red->yellow->white
-    # Other good choices: 'viridis', 'plasma', 'inferno'
-    colormap = cm.get_cmap('plasma')
+    # Create a colourmap - 'plasma' provides purple->orange->yellow
+    colormap = matplotlib.colormaps["plasma"]
     
     # Create arrows with colours based on probability
     arrows = []
@@ -90,8 +89,8 @@ def render_board_with_moves(board, move_probs, size=400, max_arrows=5):
 
 if __name__ == "__main__":
     # Example usage. Run from the repo root: python -m model_gui.visualizer
-    from models.models import MoveScorer
     from common.constants import MOVE_FROM_WEIGHTS_MID_PTH, MOVE_TO_WEIGHTS_MID_PTH
+    from models.models import MoveScorer
 
     board = chess.Board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1")
     move_scorer = MoveScorer(MOVE_FROM_WEIGHTS_MID_PTH, MOVE_TO_WEIGHTS_MID_PTH)
