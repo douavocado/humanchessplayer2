@@ -39,13 +39,14 @@ from common.search_constants import (
     STOCKFISH_THREADS, STOCKFISH_HASH_MB, MIDGAME_PREMOVE_VETO_P,
     OPENING_BREADTH_STRENGTH_BONUS, MIDGAME_BREADTH_STRENGTH_BONUS,
     REEVAL_ORDER, REEVAL_ORDERS,
+    HUMAN_SEARCH_MODE, HUMAN_SEARCH_MODES,
     FAST_PONDER_TIME_ALLOWED, FAST_PONDER_WIDTH_OFFSET,
     FAST_PONDER_MAX_WIDTH, FAST_PONDER_MIN_CLOCK,
 )
 from common.utils import cap_winning_mate_score
 from common import strength_profiles
 from common.logging import get_logger, LogLevel, LegacyLoggerAdapter
-from engine_components import simple_decisions, state, mood_manager, stockfish_move_logic, human_move_logic, decision_logic, game_character, premover, ponderer, opening_book, liquidation, prob_models
+from engine_components import simple_decisions, state, mood_manager, stockfish_move_logic, human_move_logic, decision_logic, game_character, premover, ponderer, opening_book, liquidation, prob_models, human_search
 
 # TODO: Intelligent premoves
 
@@ -58,7 +59,7 @@ class Engine:
         All other history related data to do with past moves etc are not handled
         in the Engine instance. They are handled in the client wrapper
     """
-    def __init__(self, playing_level:int = DIFFICULTY, log_file: Optional[str] = None, opening_book_path:str = "assets/data/Opening_books/bullet.bin", repertoire_book_path:str = OPENING_REPERTOIRE_PATH, quickness: Optional[float] = None, eval_noise_scale: Optional[float] = None, moderate_sharpness_breadth_bonus: Optional[int] = None, midgame_premove_veto_p: Optional[float] = None, opening_breadth_strength_bonus: Optional[int] = None, midgame_breadth_strength_bonus: Optional[int] = None, ambiguity_forced_snap_delta: Optional[float] = None, ambiguity_messy_snap_delta: Optional[float] = None, opening_book_fast_path: Optional[bool] = None, ponder_time_per_position: Optional[float] = None, game_ponder_width_base: Optional[float] = None, target_rating: Optional[int] = None, reeval_order: Optional[str] = None, prob_model=None):
+    def __init__(self, playing_level:int = DIFFICULTY, log_file: Optional[str] = None, opening_book_path:str = "assets/data/Opening_books/bullet.bin", repertoire_book_path:str = OPENING_REPERTOIRE_PATH, quickness: Optional[float] = None, eval_noise_scale: Optional[float] = None, moderate_sharpness_breadth_bonus: Optional[int] = None, midgame_premove_veto_p: Optional[float] = None, opening_breadth_strength_bonus: Optional[int] = None, midgame_breadth_strength_bonus: Optional[int] = None, ambiguity_forced_snap_delta: Optional[float] = None, ambiguity_messy_snap_delta: Optional[float] = None, opening_book_fast_path: Optional[bool] = None, ponder_time_per_position: Optional[float] = None, game_ponder_width_base: Optional[float] = None, target_rating: Optional[int] = None, reeval_order: Optional[str] = None, prob_model=None, human_search_mode: Optional[str] = None):
         # Target-rating dial (common/strength_profiles.py): resolves a
         # requested playing strength to the knobs whose rating mapping has
         # actually been fitted. Precedence is
@@ -111,6 +112,14 @@ class Engine:
             raise ValueError(
                 "reeval_order must be one of {}, got {!r}".format(
                     REEVAL_ORDERS, self.reeval_order))
+        _hsm = human_search_mode if human_search_mode is not None else (
+            os.environ.get("HCP_HUMAN_SEARCH_MODE") or HUMAN_SEARCH_MODE
+        )
+        if _hsm not in HUMAN_SEARCH_MODES:
+            raise ValueError(
+                "human_search_mode must be one of {}, got {!r}".format(
+                    HUMAN_SEARCH_MODES, _hsm))
+        self.human_search_mode = _hsm
         # Per-instance breadth bonus for the moderate-sharpness band (see
         # decide_breadth / search_constants.py); None keeps the global
         # MODERATE_SHARPNESS_BREADTH_BONUS. Overridable so an Elo-delta
@@ -400,12 +409,27 @@ class Engine:
         """
         return human_move_logic.alter_move_probabilties(self, move_dic, board, prev_board=prev_board, prev_prev_board=prev_prev_board, log=log)
 
+    def set_human_search_mode(self, mode: str) -> str:
+        """Swap the human move-selection / tree-traversal mode at runtime."""
+        if mode not in HUMAN_SEARCH_MODES:
+            raise ValueError(
+                "human_search_mode must be one of {}, got {!r}".format(
+                    HUMAN_SEARCH_MODES, mode))
+        self.human_search_mode = mode
+        if getattr(self, "log", None) is not None:
+            self.log += f"Switched human search mode: {self.human_search_mode}\n"
+        return self.human_search_mode
+
     def _decide_breadth(self, total_time=None):
         """ Given our current board information and amount of time, decide how many of our human moves
             to consider and pass onto the engine.
 
             Returns integer
         """
+        if self.human_search_mode == "recalibrated":
+            return human_search.decide_breadth_recalibrated(self, total_time=total_time)
+        if self.human_search_mode == "myopic_tree":
+            return human_search.decide_breadth_myopic(self, total_time=total_time)
         return decision_logic.decide_breadth(self, total_time=total_time)
 
     def get_human_move(self, target_time:float = 0.5):
@@ -414,7 +438,11 @@ class Engine:
             on self.current_board
             
             Return move_uci of move made
-        """        
+        """
+        if self.human_search_mode == "recalibrated":
+            return human_search.get_human_move_recalibrated(self, target_time=target_time)
+        if self.human_search_mode == "myopic_tree":
+            return human_search.get_human_move_myopic(self, target_time=target_time)
         start = time.time()
         
         game_phase = phase_of_game(self.current_board)
@@ -1138,15 +1166,40 @@ class Engine:
         if time_left > time_per_position*search_width * 1.15:
             self.log += "Have enough time to ponder for he next position. Time taken so far: {} \n".format(time_spent)
             ponder_start = time.time()
-            ponder_dic = self.ponder(after_board, time_left/1.15, search_width, time_per_position=time_per_position, prev_board=self.current_board.copy(), fens_chain=self.current_fen_chain() + [after_board.fen()])
+            if self.human_search_mode == "myopic_tree":
+                max_p = self.game_ponder_width if self.game_ponder_width is not None else (3 if (self.input_info.get("self_initial_time") or 60) <= 180 else 4)
+                if max_p <= 0:
+                    ponder_dic = None
+                else:
+                    vars_allowed = max(1, int((time_left / 1.15) / max(time_per_position, 1e-3)))
+                    p_width = 1
+                    for i in range(max_p):
+                        cand_w = max_p - i
+                        if round(vars_allowed / max(cand_w * max(search_width, 1), 1)) >= 2:
+                            p_width = cand_w
+                            break
+                    ponder_dic = human_search.human_fast_ponder(
+                        self, after_board, max_opp_replies=min(p_width, 4),
+                        fens_chain=self.current_fen_chain() + [after_board.fen()],
+                        myopic=True,
+                    )
+            else:
+                ponder_dic = self.ponder(after_board, time_left/1.15, search_width, time_per_position=time_per_position, prev_board=self.current_board.copy(), fens_chain=self.current_fen_chain() + [after_board.fen()])
             ponder_end = time.time()
             self.log += "Took {} seconds for pondering. \n".format(ponder_end - ponder_start)
         elif own_time > FAST_PONDER_MIN_CLOCK and (self.game_ponder_width or 0) > FAST_PONDER_WIDTH_OFFSET:
             fast_width = min((self.game_ponder_width or 0) - FAST_PONDER_WIDTH_OFFSET,
                              FAST_PONDER_MAX_WIDTH)
             ponder_start = time.time()
-            ponder_dic = self.stockfish_ponder(after_board, FAST_PONDER_TIME_ALLOWED,
-                                               fast_width, use_ponder=True)
+            if self.human_search_mode in ("recalibrated", "myopic_tree"):
+                ponder_dic = human_search.human_fast_ponder(
+                    self, after_board, max_opp_replies=fast_width,
+                    fens_chain=self.current_fen_chain() + [after_board.fen()],
+                    myopic=(self.human_search_mode == "myopic_tree"),
+                )
+            else:
+                ponder_dic = self.stockfish_ponder(after_board, FAST_PONDER_TIME_ALLOWED,
+                                                   fast_width, use_ponder=True)
             ponder_end = time.time()
             self.log += "Quick-pondered (width {}) in {:.3f}s after brisk move. \n".format(
                 fast_width, ponder_end - ponder_start)

@@ -103,7 +103,9 @@ class TestReevalOrder(unittest.TestCase):
         try:
             for order in REEVAL_ORDERS:
                 _seed_all(4242)  # per-game character draws must match across orders
-                engines[order] = Engine(log_file=None, reeval_order=order)
+                engines[order] = Engine(
+                    log_file=None, reeval_order=order, human_search_mode="legacy"
+                )
                 seen[order] = [_reevaluated(engines[order], fen)
                                for fen in POSITIONS]
         finally:
@@ -178,7 +180,9 @@ class TestOrderReachesTheSearch(unittest.TestCase):
     def test_logged_order_is_the_executed_order(self):
         checked = 0
         for order in ("human", "eval"):
-            engine = Engine(log_file=None, reeval_order=order)
+            engine = Engine(
+                log_file=None, reeval_order=order, human_search_mode="legacy"
+            )
             try:
                 for fen in POSITIONS:
                     shortlist, executed = _shortlist_and_executed(engine, fen)

@@ -73,6 +73,7 @@ class BotSpec:
     target_rating: int = None                  # None -> no dial; see common/strength_profiles.py
     reeval_order: str = None                   # None -> REEVAL_ORDER
     prob_model: str = None                     # None -> PROB_MODEL ("legacy" or a policy checkpoint)
+    human_search_mode: str = None              # None -> HUMAN_SEARCH_MODE ("legacy", "recalibrated", "myopic_tree")
 
     def __post_init__(self):
         from common.constants import (DIFFICULTY, MOUSE_QUICKNESS, QUICKNESS,
@@ -86,7 +87,8 @@ class BotSpec:
                                              OPENING_BREADTH_STRENGTH_BONUS,
                                              MIDGAME_BREADTH_STRENGTH_BONUS,
                                              PONDER_TIME_PER_POSITION,
-                                             REEVAL_ORDER)
+                                             REEVAL_ORDER,
+                                             HUMAN_SEARCH_MODE)
         if self.difficulty is None:
             self.difficulty = DIFFICULTY
         if self.quickness is None:
@@ -115,6 +117,8 @@ class BotSpec:
             self.game_ponder_width_base = GAME_PONDER_WIDTH_BASE
         if self.reeval_order is None:
             self.reeval_order = REEVAL_ORDER
+        if self.human_search_mode is None:
+            self.human_search_mode = HUMAN_SEARCH_MODE
 
 
 @dataclass

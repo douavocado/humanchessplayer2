@@ -72,7 +72,8 @@ class LauncherConfig:
     opening_book_fast_path: bool = False
     reeval_order: str = ""  # "" | "human" | "random" | "eval"
     midgame_breadth_bonus: str = ""
-    prob_model: str = ""  # "" = default (legacy) | checkpoint filename
+    prob_model: str = ""  # "" = default | checkpoint filename
+    human_search_mode: str = ""  # "" = default (myopic_tree) | myopic_tree | recalibrated | legacy
 
     # Logging & Audio
     log_level: str = "PERF"
@@ -315,6 +316,9 @@ def build_play_cmd(python_exe: str, cfg: LauncherConfig) -> Tuple[List[str], Dic
 
     if cfg.prob_model.strip():
         cmd.extend(["--prob-model", cfg.prob_model.strip()])
+
+    if cfg.human_search_mode.strip():
+        cmd.extend(["--human-search-mode", cfg.human_search_mode.strip()])
 
     breadth = _parse_optional_int(cfg.midgame_breadth_bonus, "Midgame breadth bonus")
     if breadth is not None:

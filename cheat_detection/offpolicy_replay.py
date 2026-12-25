@@ -353,6 +353,7 @@ def _replay_worker(task: tuple) -> list[ReplayUnit]:
             target_rating=bot_spec.target_rating,
             reeval_order=bot_spec.reeval_order,
             prob_model=bot_spec.prob_model,
+            human_search_mode=bot_spec.human_search_mode,
         )
         try:
             for gi, game, side, unit_seed in jobs:

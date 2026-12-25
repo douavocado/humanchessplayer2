@@ -42,6 +42,7 @@ def capture_defaults() -> Dict[str, Any]:
         "midgame_breadth_bonus": search_constants.MIDGAME_BREADTH_STRENGTH_BONUS,
         "opening_book_fast_path": constants.OPENING_BOOK_FAST_PATH,
         "prob_model": constants.PROB_MODEL,
+        "human_search_mode": search_constants.HUMAN_SEARCH_MODE,
         "sounds_enabled": platform_compat.is_sounds_enabled(),
     }
 
@@ -180,6 +181,22 @@ def apply_live_params(
             new_desc = engine.set_prob_model(val_pm)
             if new_desc != old_desc:
                 changes.append(f"prob_model={new_desc}")
+
+    # 6c. Human search mode -> engine.set_human_search_mode
+    if "human_search_mode" in params:
+        raw_sm = params["human_search_mode"]
+        default_sm = str(defs.get("human_search_mode", search_constants.HUMAN_SEARCH_MODE))
+        val_sm = default_sm if raw_sm is None else str(raw_sm).strip()
+        if not val_sm:
+            val_sm = default_sm
+        if val_sm not in search_constants.HUMAN_SEARCH_MODES:
+            raise ValueError(
+                f"human_search_mode must be one of {search_constants.HUMAN_SEARCH_MODES}, got {val_sm!r}"
+            )
+        search_constants.HUMAN_SEARCH_MODE = val_sm
+        if engine is not None and getattr(engine, "human_search_mode", None) != val_sm:
+            new_sm = engine.set_human_search_mode(val_sm)
+            changes.append(f"human_search_mode={new_sm}")
 
     # 7. Log level -> logger._client.min_level & logger._engine.min_level
     if "log_level" in params and logger is not None:

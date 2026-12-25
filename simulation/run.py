@@ -85,7 +85,8 @@ def _play_chunk(task: tuple) -> list:
                           game_ponder_width_base=cfg.bot_a.game_ponder_width_base,
                           target_rating=cfg.bot_a.target_rating,
                           reeval_order=cfg.bot_a.reeval_order,
-                          prob_model=cfg.bot_a.prob_model)
+                          prob_model=cfg.bot_a.prob_model,
+                          human_search_mode=cfg.bot_a.human_search_mode)
         engine_b = Engine(playing_level=cfg.bot_b.difficulty,
                           quickness=cfg.bot_b.quickness,
                           eval_noise_scale=cfg.bot_b.eval_noise_scale,
@@ -100,7 +101,8 @@ def _play_chunk(task: tuple) -> list:
                           game_ponder_width_base=cfg.bot_b.game_ponder_width_base,
                           target_rating=cfg.bot_b.target_rating,
                           reeval_order=cfg.bot_b.reeval_order,
-                          prob_model=cfg.bot_b.prob_model)
+                          prob_model=cfg.bot_b.prob_model,
+                          human_search_mode=cfg.bot_b.human_search_mode)
         if progress_q is not None:
             progress_q.put({"type": "loaded", "worker": worker_id,
                             "n_seeds": len(jobs)})
@@ -189,11 +191,15 @@ def main(argv=None) -> int:
                    help="probability of vetting an ordinary premove with "
                         "check_safe_premove, for both bots (default "
                         "common.search_constants.MIDGAME_PREMOVE_VETO_P)")
-    from common.search_constants import REEVAL_ORDERS
+    from common.search_constants import REEVAL_ORDERS, HUMAN_SEARCH_MODES
     p.add_argument("--prob-model", default=None,
                    help="move-probability model: 'legacy' (default) or a "
                         "policy checkpoint name in models/model_weights/ "
                         "(e.g. policy_m2_mixed.pt)")
+    p.add_argument("--human-search-mode", choices=HUMAN_SEARCH_MODES, default=None,
+                   help="human move-selection / tree-traversal mode: "
+                        "'legacy', 'recalibrated' (Option A), or "
+                        "'myopic_tree' (Option B)")
     p.add_argument("--reeval-order", choices=REEVAL_ORDERS,
                    help="which root moves get the deeper second look when "
                         "there is not time for all of them (default "
@@ -260,6 +266,10 @@ def main(argv=None) -> int:
         p.add_argument(f"--{tag}-prob-model", dest=f"{tag}_prob_model", default=None,
                        help=f"bot {tag}'s move-probability model "
                             "(overrides --prob-model)")
+        p.add_argument(f"--{tag}-human-search-mode", dest=f"{tag}_human_search_mode",
+                       choices=HUMAN_SEARCH_MODES, default=None,
+                       help=f"bot {tag}'s human search mode "
+                            "(overrides --human-search-mode)")
         p.add_argument(f"--{tag}-opening-book-fast-path", dest=f"{tag}_opening_book_fast_path",
                        action="store_true", default=None,
                        help=f"bot {tag}'s opening-book fast path "
@@ -337,6 +347,8 @@ def main(argv=None) -> int:
             reeval_order=args.reeval_order,
             prob_model=(g("prob_model") if g("prob_model") is not None
                         else args.prob_model),
+            human_search_mode=(g("human_search_mode") if g("human_search_mode") is not None
+                               else args.human_search_mode),
             opening_book_fast_path=(
                 g("opening_book_fast_path") if g("opening_book_fast_path") is not None
                 else args.opening_book_fast_path),

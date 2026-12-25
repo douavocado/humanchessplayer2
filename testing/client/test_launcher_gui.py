@@ -47,6 +47,7 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
                 reeval_order="eval",
                 midgame_breadth_bonus="2",
                 prob_model="policy_m2_mixed.pt",
+                human_search_mode="recalibrated",
             )
             original.save(cfg_path)
             loaded = LauncherConfig.load(cfg_path)
@@ -62,9 +63,10 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
         names = discover_prob_models()
         self.assertIn("policy_m2_mixed.pt", names)
         self.assertTrue(all(n.endswith(".pt") for n in names))
-        cfg = LauncherConfig(prob_model="")
+        cfg = LauncherConfig(prob_model="", human_search_mode="")
         cmd, _ = build_play_cmd("venv/bin/python", cfg)
         self.assertNotIn("--prob-model", cmd)
+        self.assertNotIn("--human-search-mode", cmd)
 
     def test_discover_profiles(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -147,6 +149,7 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
             reeval_order="human",
             midgame_breadth_bonus="1",
             prob_model="policy_m2_mixed.pt",
+            human_search_mode="legacy",
             log_level="DEBUG",
             verbose=True,
         )
@@ -169,6 +172,8 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
         self.assertIn("2700", cmd)
         self.assertIn("--prob-model", cmd)
         self.assertEqual(cmd[cmd.index("--prob-model") + 1], "policy_m2_mixed.pt")
+        self.assertIn("--human-search-mode", cmd)
+        self.assertEqual(cmd[cmd.index("--human-search-mode") + 1], "legacy")
 
         casual_auto = LauncherConfig(arena=False, auto_start=True)
         auto_cmd, _ = build_play_cmd("venv/bin/python", casual_auto)

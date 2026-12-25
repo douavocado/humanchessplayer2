@@ -51,11 +51,18 @@ class _DummyEngine:
         self.book_fast_move = "e2e4"
         self.prob_model = _DummyProbModel("legacy")
         self.prob_model_swaps = []
+        self.human_search_mode = "myopic_tree"
+        self.human_search_swaps = []
 
     def set_prob_model(self, spec):
         self.prob_model_swaps.append(spec)
         self.prob_model = _DummyProbModel(str(spec))
         return self.prob_model.describe()
+
+    def set_human_search_mode(self, mode):
+        self.human_search_swaps.append(mode)
+        self.human_search_mode = str(mode)
+        return self.human_search_mode
 
 
 class TestApplyLiveParams(unittest.TestCase):
@@ -69,6 +76,7 @@ class TestApplyLiveParams(unittest.TestCase):
         self._saved_search = (
             search_constants.REEVAL_ORDER,
             search_constants.MIDGAME_BREADTH_STRENGTH_BONUS,
+            search_constants.HUMAN_SEARCH_MODE,
         )
         self.defaults = {
             "difficulty": 3,
@@ -77,6 +85,7 @@ class TestApplyLiveParams(unittest.TestCase):
             "reeval_order": "human",
             "midgame_breadth_bonus": 0,
             "opening_book_fast_path": False,
+            "human_search_mode": "myopic_tree",
         }
         self.engine = _DummyEngine()
         self.mp = types.SimpleNamespace(DIFFICULTY=3, QUICKNESS=2.5, MOUSE_QUICKNESS=4.0)
@@ -92,6 +101,7 @@ class TestApplyLiveParams(unittest.TestCase):
         (
             search_constants.REEVAL_ORDER,
             search_constants.MIDGAME_BREADTH_STRENGTH_BONUS,
+            search_constants.HUMAN_SEARCH_MODE,
         ) = self._saved_search
 
     def test_updates_all_engine_pacing_and_logging_fields(self):
@@ -203,6 +213,7 @@ class TestApplyLiveParams(unittest.TestCase):
             {"quickness": -1.0},
             {"mouse_quickness": 0},
             {"reeval_order": "bogus"},
+            {"human_search_mode": "bogus"},
             {"log_level": "VERBOSE"},
         ):
             with self.assertRaises(ValueError):
@@ -235,6 +246,39 @@ class TestApplyLiveParams(unittest.TestCase):
             self.assertIn("prob_model=legacy", changes)
         finally:
             constants.PROB_MODEL = saved
+
+    def test_human_search_mode_swaps_and_reverts_on_none(self):
+        changes = apply_live_params(
+            {"human_search_mode": "legacy"},
+            engine=self.engine,
+            mp_module=self.mp,
+            logger=self.logger,
+            defaults=self.defaults,
+        )
+        self.assertEqual(self.engine.human_search_mode, "legacy")
+        self.assertEqual(self.engine.human_search_swaps, ["legacy"])
+        self.assertIn("human_search_mode=legacy", changes)
+        self.assertEqual(search_constants.HUMAN_SEARCH_MODE, "legacy")
+
+        # Identical re-application produces no duplicate change event
+        self.assertEqual(
+            apply_live_params(
+                {"human_search_mode": "legacy"},
+                engine=self.engine,
+                defaults=self.defaults,
+            ),
+            [],
+        )
+
+        # None reverts to captured default ("myopic_tree")
+        changes = apply_live_params(
+            {"human_search_mode": None},
+            engine=self.engine,
+            defaults=self.defaults,
+        )
+        self.assertEqual(self.engine.human_search_mode, "myopic_tree")
+        self.assertIn("human_search_mode=myopic_tree", changes)
+        self.assertEqual(search_constants.HUMAN_SEARCH_MODE, "myopic_tree")
 
 
 class TestStdinListenerAndManagedProcessPipe(unittest.TestCase):

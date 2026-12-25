@@ -215,6 +215,7 @@ def run_position_suite(
                 target_rating=spec.target_rating,
                 reeval_order=spec.reeval_order,
                 prob_model=spec.prob_model,
+                human_search_mode=spec.human_search_mode,
             )
             try:
                 def _factory(side: bool, rng: random.Random, init_t: float) -> SimClient:

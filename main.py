@@ -102,6 +102,13 @@ parser.add_argument("--prob-model", default=None,
                          "phase-scorer blend + alteration, default) or a "
                          "policy checkpoint name in models/model_weights/ "
                          "(e.g. policy_m2_mixed.pt)")
+parser.add_argument("--human-search-mode",
+                    choices=("legacy", "recalibrated", "myopic_tree"),
+                    default=None,
+                    help="Human move-selection / tree-traversal strategy "
+                         "(default common.search_constants.HUMAN_SEARCH_MODE): "
+                         "'myopic_tree' (tension-guided human quiescence), "
+                         "'recalibrated', or 'legacy'")
 parser.add_argument("--midgame-breadth-bonus", type=int, default=None,
                     help="Extra midgame search breadth (default "
                          "common.search_constants."
@@ -193,6 +200,10 @@ if args.prob_model is not None:
     constants.PROB_MODEL = args.prob_model
     # The env var would otherwise shadow the explicit CLI flag in Engine.
     os.environ.pop("HCP_PROB_MODEL", None)
+if args.human_search_mode is not None:
+    import common.search_constants as _search_constants
+    _search_constants.HUMAN_SEARCH_MODE = args.human_search_mode
+    os.environ.pop("HCP_HUMAN_SEARCH_MODE", None)
 
 # Configure which calibration file should be used BEFORE importing gameplay modules.
 # This is picked up by auto_calibration.config.get_config() and thus by chessimage/image_scrape_utils.

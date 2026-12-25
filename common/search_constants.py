@@ -402,6 +402,18 @@ STOCKFISH_HASH_MB = 128
 REEVAL_ORDER = "human"
 REEVAL_ORDERS = ("random", "human", "eval")
 
+# Human move-selection / tree-traversal strategy (engine_components/human_search.py):
+#   "myopic_tree"  -- tension-guided human quiescence (common/tension.py) with
+#                     TT-clean shallow Stockfish leaf glance + residual-tension
+#                     glance noise + all-position human log-prior (default)
+#   "recalibrated" -- TC-normalised breadth with reduced floors, stochastic
+#                     nucleus root sampling, funnelled opponent reply widths
+#                     without full-width optimism clamping, and human log-prior
+#   "legacy"       -- original hard top-k slice + 20ms leaf Stockfish re_evaluate
+#                     + optimism cap + argmax over Gaussian cp noise
+HUMAN_SEARCH_MODE = "myopic_tree"
+HUMAN_SEARCH_MODES = ("legacy", "recalibrated", "myopic_tree")
+
 # Maximum centipawns that human-filtered re-evaluation may add on top of a
 # candidate's already-computed full-width Stockfish eval. Re-evaluation
 # narrows the opponent's replies to the human top-k, which is deliberate

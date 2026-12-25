@@ -89,6 +89,7 @@ TC_PRESETS = [
 
 RATING_OPTIONS = ["Default", "2200", "2450", "2700", "2850"]
 REEVAL_OPTIONS = ["Default", "human", "random", "eval"]
+HUMAN_SEARCH_OPTIONS = ["Default", "myopic_tree", "recalibrated", "legacy"]
 LOG_LEVEL_OPTIONS = ["PERF", "INFO", "DEBUG", "WARN", "ERROR"]
 RESOLUTION_OPTIONS = ["1920x1080", "2560x1440", "1600x900", "1280x720"]
 BROWSER_OPTIONS = ["auto", "chrome", "chromium", "firefox", "none"]
@@ -488,6 +489,14 @@ class HumanChessLauncherApp(QMainWindow):
         self.cmb_prob_model.addItems(["Default"] + discover_prob_models())
         self.cmb_prob_model.currentIndexChanged.connect(self._on_live_instant_changed)
 
+        self.cmb_human_search_mode = QComboBox()
+        self.cmb_human_search_mode.addItems(HUMAN_SEARCH_OPTIONS)
+        self.cmb_human_search_mode.setToolTip(
+            "Human tree-traversal mode: myopic_tree (tension-guided human quiescence, default), "
+            "recalibrated, or legacy"
+        )
+        self.cmb_human_search_mode.currentIndexChanged.connect(self._on_live_instant_changed)
+
         ag.addWidget(_field_label("Re-eval Order"), 0, 0)
         ag.addWidget(self.cmb_reeval_order, 0, 1)
         ag.addWidget(_field_label("Breadth Bonus"), 0, 2)
@@ -496,11 +505,14 @@ class HumanChessLauncherApp(QMainWindow):
         ag.addWidget(_field_label("Move Model"), 1, 0)
         ag.addWidget(self.cmb_prob_model, 1, 1, 1, 3)
 
-        ag.addWidget(_field_label("Log Level"), 2, 0)
-        ag.addWidget(self.cmb_log_level, 2, 1)
-        ag.addWidget(self.chk_verbose, 2, 2, 1, 2)
+        ag.addWidget(_field_label("Search Mode"), 2, 0)
+        ag.addWidget(self.cmb_human_search_mode, 2, 1, 1, 3)
 
-        ag.addWidget(self.chk_opening_fast_path, 3, 0, 1, 4)
+        ag.addWidget(_field_label("Log Level"), 3, 0)
+        ag.addWidget(self.cmb_log_level, 3, 1)
+        ag.addWidget(self.chk_verbose, 3, 2, 1, 2)
+
+        ag.addWidget(self.chk_opening_fast_path, 4, 0, 1, 4)
 
         self.adv_section.content_layout.addLayout(ag)
         right_card.body.addWidget(self.adv_section)
@@ -1133,6 +1145,7 @@ class HumanChessLauncherApp(QMainWindow):
         self.chk_opening_fast_path.setChecked(c.opening_book_fast_path)
         self._set_combo_text(self.cmb_reeval_order, c.reeval_order or "Default")
         self._set_combo_text(self.cmb_prob_model, c.prob_model or "Default")
+        self._set_combo_text(self.cmb_human_search_mode, c.human_search_mode or "Default")
         self.edt_breadth_bonus.setText(c.midgame_breadth_bonus)
         self._set_combo_text(self.cmb_log_level, c.log_level or "PERF")
         self.chk_verbose.setChecked(c.verbose)
@@ -1171,6 +1184,7 @@ class HumanChessLauncherApp(QMainWindow):
         rating = self.cmb_target_rating.currentText().strip()
         reeval = self.cmb_reeval_order.currentText().strip()
         prob_model = self.cmb_prob_model.currentText().strip()
+        human_search = self.cmb_human_search_mode.currentText().strip()
         play_prof = self.cmb_play_profile.currentText().strip()
         if play_prof.startswith("<"):
             play_prof = ""
@@ -1207,6 +1221,7 @@ class HumanChessLauncherApp(QMainWindow):
             opening_book_fast_path=self.chk_opening_fast_path.isChecked(),
             reeval_order="" if reeval == "Default" else reeval,
             prob_model="" if prob_model == "Default" else prob_model,
+            human_search_mode="" if human_search == "Default" else human_search,
             midgame_breadth_bonus=self.edt_breadth_bonus.text().strip(),
             log_level=self.cmb_log_level.currentText().strip() or "PERF",
             verbose=self.chk_verbose.isChecked(),
@@ -1379,6 +1394,7 @@ class HumanChessLauncherApp(QMainWindow):
         self.cmb_target_rating.setCurrentText("Default")
         self.cmb_reeval_order.setCurrentText("Default")
         self.cmb_prob_model.setCurrentText("Default")
+        self.cmb_human_search_mode.setCurrentText("Default")
         self.edt_breadth_bonus.clear()
         self.chk_opening_fast_path.setChecked(False)
         self._update_command_preview()
@@ -1431,9 +1447,11 @@ class HumanChessLauncherApp(QMainWindow):
         target_rating = None if (not rating_raw or rating_raw == "Default") else int(rating_raw)
         reeval_raw = self.cmb_reeval_order.currentText().strip()
         prob_raw = self.cmb_prob_model.currentText().strip()
+        search_raw = self.cmb_human_search_mode.currentText().strip()
         return {
             "difficulty": _opt_int(self.edt_difficulty.text(), "Difficulty", positive=True),
             "prob_model": None if (not prob_raw or prob_raw == "Default") else prob_raw,
+            "human_search_mode": None if (not search_raw or search_raw == "Default") else search_raw,
             "quickness": _opt_float(self.edt_quickness.text(), "Quickness", positive=True),
             "mouse_quickness": _opt_float(self.edt_mouse_quickness.text(), "Mouse speed", positive=True),
             "target_rating": target_rating,
