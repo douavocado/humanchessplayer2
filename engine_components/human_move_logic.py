@@ -38,6 +38,8 @@ from common.board_information import (
     opponent_advanced_passed_pawn_path_squares,
     opponent_fork_threat, defends_against_fork,
     move_progress_score, seen_position_keys,
+    euclidean_square_distance, resolve_own_last_move,
+    focused_win_conversion_score,
 )
 from common.utils import flip_uci, patch_fens, extend_mate_score
 from common.search_constants import REEVAL_OPTIMISM_CAP_CP
@@ -55,6 +57,9 @@ from common.constants import (
     REPETITION_FLAG_OPP_TIME, REPETITION_FLAG_AHEAD_RATIO,
     HUMAN_PROGRESS_MIN_EVAL, HUMAN_PROGRESS_SCALE_CP, PROGRESS_EVAL_TOLERANCE,
     HUMAN_PRIOR_MIN_EVAL, HUMAN_PRIOR_WEIGHT, HUMAN_PRIOR_MIN_LOG_RATIO,
+    SCRAMBLE_MOUSE_MAX_TIME, SAME_PIECE_STREAK_CP, MOUSE_DIST_CP_PER_SQ,
+    SCRAMBLE_UNDO_CP_PENALTY, WIN_SCRAMBLE_MAX_TIME, WIN_PLAN_MIN_EVAL,
+    WIN_CONVERSION_CP_SCALE,
 )
 
 
@@ -896,30 +901,38 @@ def human_endgame_progress_adjustments(
     min_eval: float = HUMAN_PROGRESS_MIN_EVAL,
     tolerance: float = PROGRESS_EVAL_TOLERANCE,
     scale_cp: float = HUMAN_PROGRESS_SCALE_CP,
+    own_time: float = None,
+    input_info: dict = None,
+    root_mate_map: dict = None,
 ) -> dict:
     """Compute centipawn conversion-progress adjustments for human-filtered
-    winning endgames.
+    winning endgames and low-time winning scrambles.
 
-    Mirrors the gated progress tie-breaker in stockfish_move_logic:
-    - Only active when game_phase == "endgame", flag-insurance liquidation is
-      inactive (liq_urgency == 0.0), and the best candidate eval >= min_eval.
-    - Shuffle/undo penalties apply unconditionally to all candidates.
-    - Plan bonuses (pawn push, passed pawn, promotion, safe capture) apply only
-      to candidates within `tolerance` of the best candidate eval so they break
-      ties among winning moves without overriding a real tactical drop.
+    - Default (`own_time=None` or `own_time > WIN_SCRAMBLE_MAX_TIME`):
+      only active when `game_phase == "endgame"`, `liq_urgency == 0.0`, and
+      `best_eval >= min_eval`.
+    - Low-time scramble (`own_time <= WIN_SCRAMBLE_MAX_TIME`):
+      active in any game phase when `liq_urgency == 0.0` and
+      `best_eval >= WIN_PLAN_MIN_EVAL` (or `game_phase == "endgame"` and
+      `best_eval >= min_eval`), layering `focused_win_conversion_score` so the
+      bot commits to one clear winning route (single lead passer, piece
+      simplification trades, forced-mate closing, bare-king box).
 
     Returns {move_uci: delta_cp} for moves with a non-zero adjustment.
     """
-    if game_phase != "endgame" or liq_urgency > 0.0 or not move_evals:
+    low_time_win_mode = (own_time is not None and own_time <= WIN_SCRAMBLE_MAX_TIME)
+    if (game_phase != "endgame" and not low_time_win_mode) or liq_urgency > 0.0 or not move_evals:
         return {}
     valid_evals = {k: v[0] for k, v in move_evals.items() if v[0] is not None}
     if not valid_evals:
         return {}
     best_eval = max(valid_evals.values())
-    if best_eval < min_eval:
+    required_eval = min_eval if game_phase == "endgame" else max(min_eval, WIN_PLAN_MIN_EVAL)
+    if best_eval < required_eval:
         return {}
 
-    own_last_move = board.move_stack[-2] if len(board.move_stack) >= 2 else None
+    own_last_move = resolve_own_last_move(board, input_info)
+    cursor_sq = own_last_move.to_square if own_last_move is not None else None
     seen_keys = seen_position_keys(board)
     adjustments = {}
     for move_uci, eval_ in valid_evals.items():
@@ -927,14 +940,100 @@ def human_endgame_progress_adjustments(
             move_obj = chess.Move.from_uci(move_uci)
         except ValueError:
             continue
-        bonus, penalty = move_progress_score(
-            board, move_obj, seen_keys=seen_keys, own_last_move=own_last_move
+        cp_delta = 0.0
+        if game_phase == "endgame":
+            bonus, penalty = move_progress_score(
+                board, move_obj, seen_keys=seen_keys, own_last_move=own_last_move
+            )
+            net = -penalty
+            if eval_ >= best_eval - tolerance:
+                net += bonus
+            cp_delta += net * scale_cp
+        if low_time_win_mode and best_eval >= WIN_PLAN_MIN_EVAL:
+            f_bonus, f_penalty = focused_win_conversion_score(
+                board,
+                move_obj,
+                own_time=own_time,
+                best_eval=best_eval,
+                mate_in=(root_mate_map or {}).get(move_uci),
+                cursor_sq=cursor_sq,
+            )
+            f_net = -f_penalty
+            if eval_ >= best_eval - tolerance:
+                f_net += f_bonus
+            cp_delta += f_net * WIN_CONVERSION_CP_SCALE
+        if cp_delta != 0.0:
+            adjustments[move_uci] = cp_delta
+    return adjustments
+
+
+def human_scramble_mouse_adjustments(
+    board: chess.Board,
+    move_evals: dict,
+    own_time: float,
+    input_info: dict = None,
+    *,
+    tolerance: float = PROGRESS_EVAL_TOLERANCE,
+    progress_active: bool = False,
+) -> dict:
+    """Centipawn cursor-proximity cost and consecutive same-piece streak bonus
+    for human-filtered move selection under time pressure (`own_time < 15s`).
+
+    Inactive when `own_time >= SCRAMBLE_MOUSE_MAX_TIME` or when `own_last_move`
+    is unknown (e.g. opening move 1 or isolated single-FEN tests).
+    """
+    if own_time is None or own_time >= SCRAMBLE_MOUSE_MAX_TIME or not move_evals:
+        return {}
+    own_last_move = resolve_own_last_move(board, input_info)
+    if own_last_move is None:
+        return {}
+    valid_evals = {k: v[0] for k, v in move_evals.items() if v[0] is not None}
+    if not valid_evals:
+        return {}
+
+    best_eval = max(valid_evals.values())
+    eff_t = max(1.0, float(own_time))
+    urgency = min(1.0, max(0.0, (SCRAMBLE_MOUSE_MAX_TIME - eff_t) / max(SCRAMBLE_MOUSE_MAX_TIME - 1.0, 1.0)))
+    cursor_sq = own_last_move.to_square
+
+    has_non_undo_peer = any(
+        not (
+            chess.Move.from_uci(m).from_square == cursor_sq
+            and chess.Move.from_uci(m).to_square == own_last_move.from_square
+            and not board.is_capture(chess.Move.from_uci(m))
         )
-        net = -penalty
-        if eval_ >= best_eval - tolerance:
-            net += bonus
-        if net != 0.0:
-            adjustments[move_uci] = net * scale_cp
+        and ev >= best_eval - tolerance
+        for m, ev in valid_evals.items()
+    )
+
+    adjustments = {}
+    for move_uci, eval_ in valid_evals.items():
+        try:
+            move_obj = chess.Move.from_uci(move_uci)
+        except ValueError:
+            continue
+        from_dist = euclidean_square_distance(cursor_sq, move_obj.from_square)
+        move_span = euclidean_square_distance(move_obj.from_square, move_obj.to_square)
+        delta_cp = -MOUSE_DIST_CP_PER_SQ * (0.35 + 0.65 * urgency) * (from_dist + 0.30 * move_span)
+
+        if move_obj.from_square == cursor_sq:
+            is_non_cap_undo = (
+                move_obj.to_square == own_last_move.from_square
+                and not board.is_capture(move_obj)
+            )
+            if is_non_cap_undo:
+                if not progress_active and has_non_undo_peer:
+                    delta_cp -= SCRAMBLE_UNDO_CP_PENALTY * (0.50 + 0.50 * urgency)
+            elif eval_ >= best_eval - tolerance:
+                after = board.copy(stack=False)
+                after.push(move_obj)
+                cap_pt = board.piece_type_at(move_obj.to_square)
+                cap_val = PIECE_VALS.get(cap_pt, 1 if board.is_en_passant(move_obj) else 0)
+                if calculate_threatened_levels(move_obj.to_square, after) - cap_val <= 0.6:
+                    delta_cp += SAME_PIECE_STREAK_CP * (0.40 + 0.60 * urgency)
+
+        if delta_cp != 0.0:
+            adjustments[move_uci] = delta_cp
     return adjustments
 
 

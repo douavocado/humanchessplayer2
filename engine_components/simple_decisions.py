@@ -90,7 +90,11 @@ def decide_human_filters(engine):
     # sets the routing share (14: ~64% at 1s, ~36% at 5s).
     own_time = max(engine.input_info["self_clock_times"][-1],1)
     if own_time < 10:
-        if np.random.random() < (10-own_time)/14:
+        if own_time <= 6:
+            skip_prob = min(0.92, 0.45 + (6 - own_time) * 0.10)
+        else:
+            skip_prob = (10 - own_time) / 14
+        if np.random.random() < skip_prob:
             return False
         else:
             return True

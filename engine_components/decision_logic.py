@@ -453,6 +453,16 @@ def get_time_taken(engine, obvious=False, human_filters=True):
                 time_taken = base_time * (3.6 + np.random.uniform(-0.8, 1.0)) * high_range_multiplier
 
         engine.log += "Decided time taken after mood analysis: {} \n".format(time_taken)
+    elif own_time < 10:
+        # Fast scramble / non-human-filter autopilot path (own_time < 10s):
+        # scale steeply down with remaining clock so low-time scramble moves
+        # clamp to the 0.1s floor instead of falling back to the 1.0s default.
+        scramble_scale = min(1.0, (3 * own_time / max(self_initial_time, 1)) ** 0.9)
+        time_taken = base_time * (0.20 + np.random.uniform(-0.10, 0.15)) * scramble_scale
+        engine.log += "Scramble fast-path time taken (no human filters): {} \n".format(time_taken)
+    else:
+        time_taken = 1.0
+        engine.log += "Non-human-filter move above scramble clock; using default 1.0s. \n"
 
     # This game's pace multiplier (see _sample_game_character). Applied after
     # the phase/mood envelopes -- the opening's **0.2 compression would

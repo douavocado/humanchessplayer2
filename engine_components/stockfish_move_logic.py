@@ -24,12 +24,48 @@ from engine_components.liquidation import (
     probe_missing_captures,
     score_liquidation_moves,
 )
-from common.board_information import move_progress_score, seen_position_keys
+from common.board_information import (
+    focused_win_conversion_score,
+    mouse_streak_score,
+    move_progress_score,
+    resolve_own_last_move,
+    seen_position_keys,
+)
 from common.constants import (
     FLAG_RACE_TIME, FLAG_RACE_EVAL_CAP,
     FLAG_RACE_CAP_MIN, FLAG_RACE_CAP_MAX, FLAG_RACE_BLIND_P_MAX,
     PROGRESS_MIN_EVAL, PROGRESS_EVAL_TOLERANCE,
+    SCRAMBLE_MOUSE_MAX_TIME, WIN_PLAN_MIN_EVAL, WIN_SCRAMBLE_MAX_TIME,
 )
+
+
+def _priority_scramble_entries(board: chess.Board, analysis: list, cursor_sq: int | None) -> list:
+    """Entries that must never be dropped by the 60% candidate subsample:
+    top engine move, forced mates, promotions, piece captures, and cursor-piece moves."""
+    if not analysis:
+        return []
+    must_keep = []
+    seen_ids = set()
+    for idx, entry in enumerate(analysis):
+        pv = entry.get("pv")
+        if not pv:
+            continue
+        mv = pv[0]
+        pov = entry["score"].pov(board.turn)
+        mate_in = pov.mate()
+        keep = (
+            idx == 0
+            or (mate_in is not None and mate_in > 0)
+            or mv.promotion is not None
+            or (cursor_sq is not None and mv.from_square == cursor_sq)
+            or (board.is_capture(mv) and board.piece_type_at(mv.to_square) in (
+                chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN
+            ))
+        )
+        if keep and id(entry) not in seen_ids:
+            must_keep.append(entry)
+            seen_ids.add(id(entry))
+    return must_keep
 
 
 def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, log=True):
@@ -46,27 +82,42 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
     if analysis is None :
         analysis = engine.stockfish_analysis
 
-    if last_move_uci is None:
-        if len(engine.input_info["last_moves"]) >= 2:
-            last_move_uci = engine.input_info["last_moves"][-2]
-    # take a random sample from the moves given by our stockfish analysis object
-    # grade each move by their evaluation, and if previous moves are given (our
-    # own moves) then grade them also based on proximity and distance moved by mouse
+    own_last_move_obj = resolve_own_last_move(board, engine.input_info, last_move_uci=last_move_uci)
+    cursor_sq = own_last_move_obj.to_square if own_last_move_obj is not None else None
+    own_time = max(engine.input_info["self_clock_times"][-1],1)
+    opp_time = max(engine.input_info["opp_clock_times"][-1],1)
+
+    # take a random sample from the moves given by our stockfish analysis object.
+    # Under time pressure always retain top moves, mates, promotions, captures,
+    # and moves of the piece under the cursor; outside the scramble band keep
+    # the original unbiased subsample.
     total_moves = len(analysis)
     sample_n = max(int(total_moves*0.6),1)
     if log:
         engine.log += "Choosing to sample {} moves from analysis object. \n".format(sample_n)
     sampled_moves = random.sample(analysis, sample_n)
-    move_eval_dic = {entry["pv"][0].uci(): extend_mate_score(entry["score"].pov(board.turn).score(mate_score=2500)) for entry in sampled_moves}
+    if own_time < SCRAMBLE_MOUSE_MAX_TIME:
+        sampled_ids = {id(e) for e in sampled_moves}
+        for prio_entry in _priority_scramble_entries(board, analysis, cursor_sq):
+            if id(prio_entry) not in sampled_ids:
+                sampled_moves.append(prio_entry)
+                sampled_ids.add(id(prio_entry))
+
+    move_eval_dic = {}
+    mate_in_dic = {}
+    for entry in sampled_moves:
+        uci = entry["pv"][0].uci()
+        pov = entry["score"].pov(board.turn)
+        move_eval_dic[uci] = extend_mate_score(pov.score(mate_score=2500))
+        m_in = pov.mate()
+        if m_in is not None and m_in > 0:
+            mate_in_dic[uci] = m_in
+
     # move_progress_score below already penalises A-B-A shuffles, but only as
     # far back as the 7-ply move stack and only as an appeal penalty. Price an
     # actual threefold as the draw it is, using the whole-game history.
     move_eval_dic = {k: v[0] for k, v in human_move_logic.price_repetitions(
         engine, board, {k: [v, 0] for k, v in move_eval_dic.items()}, log=log).items()}
-    # if we are winning by a big margin such that we have mate in less than 10 moves, and we have sufficient time, than with large probability we play the
-    # zeroing moves. This helps us out in closing games
-    own_time = max(engine.input_info["self_clock_times"][-1],1)
-    opp_time = max(engine.input_info["opp_clock_times"][-1],1)
     top_engine_move = max(move_eval_dic.keys(), key= lambda x: move_eval_dic[x])
 
     # Check flag-insurance / opponent-piece liquidation before the mate/endgame
@@ -84,17 +135,27 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
     gate_eval = max(max(move_eval_dic.values()), top_analysis_eval)
     liq_urgency = is_liquidation_active(board, own_time, opp_time, gate_eval, mate_in=top_mate_in)
 
-    if liq_urgency == 0.0 and opp_time > own_time and max(move_eval_dic.values()) >= 2490 and engine.mood == "hurry": #mate in less than 15 and we are under time pressure
-        # Humans dash out a spotted mate in a flag race -- but far from
-        # always (see FLAG_RACE_* in constants: throwing the won endgame
-        # is a signature human catastrophe the analyser looks for).
-        if np.random.random() < 0.4:
+    best_mate_move = min(mate_in_dic.keys(), key=lambda u: mate_in_dic[u]) if mate_in_dic else None
+    best_mate_dist = mate_in_dic[best_mate_move] if best_mate_move is not None else None
+
+    if (
+        liq_urgency == 0.0
+        and best_mate_dist is not None
+        and best_mate_dist <= 15
+        and own_time <= WIN_SCRAMBLE_MAX_TIME
+    ):
+        # Close spotted short mates reliably regardless of whether opp_time > own_time:
+        # M1/M2 are immediate tactical finishes; M3..M15 fire frequently while
+        # still leaving the downstream conversion/mate bonus to rank them cleanly.
+        close_prob = 0.88 if best_mate_dist <= 2 else (0.55 if best_mate_dist <= 5 else 0.40)
+        if np.random.random() < close_prob:
             if log:
-                engine.log += "We have sufficient time ({}) and we have spotted mate in {}. Playing top engine move to close the game. \n".format(own_time, 2500-move_eval_dic[top_engine_move])
-            return top_engine_move
+                engine.log += "Spotted mate in {} ({}s left). Playing {} to close the game. \n".format(
+                    best_mate_dist, own_time, best_mate_move)
+            return best_mate_move
         else:
             if log:
-                engine.log += "We spotted mate in {}, but by chance we don't go for top move. \n".format(2500-move_eval_dic[top_engine_move])
+                engine.log += "Spotted mate in {}, continuing to fast appeal scoring. \n".format(best_mate_dist)
     elif liq_urgency == 0.0:
         no_pieces = len(chess.SquareSet(board.occupied))
         if no_pieces < 10 and engine.mood == "hurry": # less than 10 pieces including kings
@@ -118,53 +179,45 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
                     liq_urgency, probed_captures)
 
     move_distance_dic = {}
+    streak_bonus_dic = {}
+    scramble_undo_dic = {}
     for move_uci in move_eval_dic.keys():
-        distance = 0
         move_obj = chess.Move.from_uci(move_uci)
-        # if we are given information about our own previous move, then include that distance too
-        # we weight the move getting to our next piece than the distance travelled by that distance
-        if last_move_uci is not None:
-            own_last_move_obj = chess.Move.from_uci(last_move_uci)
-            to_square = own_last_move_obj.to_square
-            distance += chess.square_distance(to_square, move_obj.from_square)
-        distance += 0.5*chess.square_distance(move_obj.from_square, move_obj.to_square)
-        move_distance_dic[move_uci] = distance
+        dist_cost, streak_bon, undo_pen = mouse_streak_score(
+            board, move_obj, own_last_move_obj, own_time
+        )
+        move_distance_dic[move_uci] = dist_cost
+        streak_bonus_dic[move_uci] = streak_bon
+        scramble_undo_dic[move_uci] = undo_pen
 
     if log:
-        engine.log += "Evaluated the moves square distance to move: {} \n".format(move_distance_dic)
+        engine.log += "Evaluated mouse distance costs: {} \n".format(
+            {k: round(v, 2) for k, v in move_distance_dic.items()})
 
-    # Conversion progress. In a decided position every candidate's eval reads
-    # "winning", so the eval term below goes flat and the ranking collapses
-    # onto hand distance -- whose cheapest option is putting the piece we
-    # just moved straight back. See PROGRESS_* in constants for the measured
-    # numbers. Only when we are clearly winning: shuffling and repeating are
-    # perfectly human when we are worse.
+    # Conversion progress + focused winning plan.
     progress_scores = {}
-    if max(move_eval_dic.values()) >= PROGRESS_MIN_EVAL:
-        # board.turn is our side at both call sites (live position, and the
-        # premove path's board-after-our-move-and-their-reply), so the move
-        # two plies back on the stack is our own last move -- unlike the
-        # last_move_uci argument, which the premove path fills with the
-        # *opponent's* predicted move for hand-distance purposes.
-        own_last_move = board.move_stack[-2] if len(board.move_stack) >= 2 else None
-        seen_keys = seen_position_keys(board)
+    focused_win_scores = {}
+    best_raw_eval = max(move_eval_dic.values())
+    seen_keys = seen_position_keys(board)
+    if best_raw_eval >= PROGRESS_MIN_EVAL:
         progress_scores = {
             move_uci: move_progress_score(board, chess.Move.from_uci(move_uci),
-                                          seen_keys=seen_keys, own_last_move=own_last_move)
+                                          seen_keys=seen_keys, own_last_move=own_last_move_obj)
+            for move_uci in move_eval_dic.keys()
+        }
+    if best_raw_eval >= WIN_PLAN_MIN_EVAL and liq_urgency == 0.0:
+        focused_win_scores = {
+            move_uci: focused_win_conversion_score(
+                board,
+                chess.Move.from_uci(move_uci),
+                own_time=own_time,
+                best_eval=best_raw_eval,
+                mate_in=mate_in_dic.get(move_uci),
+                cursor_sq=cursor_sq,
+            )
             for move_uci in move_eval_dic.keys()
         }
 
-    own_time = max(engine.input_info["self_clock_times"][-1],1)
-    # Flag-race autopilot: in a deep scramble a human reads "+mate" and
-    # "+800" both as "winning" and picks on instinct (distance + noise),
-    # occasionally missing the mate or throwing the win. Capping the eval
-    # term reproduces that; without it a mate (2500) outweighs the noise
-    # so completely that the bot never produces the human catastrophe tail.
-    # The cap and the blind-move chance follow this game's scramble skill
-    # (see _sample_game_character and FLAG_RACE_* in constants): most
-    # games scramble cleanly, a minority blunder-prone, and a blind move
-    # drops the eval term entirely -- pure hand-distance + noise -- which
-    # is how a won ending actually gets thrown.
     is_blind_move = False
     if own_time < FLAG_RACE_TIME:
         skill = engine.game_scramble_skill
@@ -187,27 +240,37 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
     else:
         appeal_eval_dic = move_eval_dic
 
-    # Net the progress terms against the evals we can actually perceive.
-    # The shuffle penalty is unconditional; the plan bonus is only offered
-    # to moves that still look best under this scramble's own perception
-    # (the capped evals above, or none at all on a blind move), so "push the
-    # pawn" can break a tie between moves that all read as winning but can't
-    # override a drop the player can see. Without that gate the plan bonus
-    # cost real games -- an A/B over 30 endgame scrambles per arm doubled
-    # the median eval loss in pawn endings, because the bot pushed pawns it
-    # could see were losing. On a blind move every eval is 0, so every move
-    # is "still best" and the plan runs unchecked -- which is exactly how a
-    # human throws a won ending on autopilot.
+    best_appeal_eval = max(appeal_eval_dic.values())
     move_progress_dic = {move_uci: 0.0 for move_uci in move_eval_dic.keys()}
-    if progress_scores:
-        best_appeal_eval = max(appeal_eval_dic.values())
-        for move_uci, (bonus, penalty) in progress_scores.items():
+    if progress_scores or focused_win_scores:
+        for move_uci in move_eval_dic.keys():
+            bonus, penalty = progress_scores.get(move_uci, (0.0, 0.0))
+            f_bonus, f_penalty = focused_win_scores.get(move_uci, (0.0, 0.0))
+            tot_bonus = bonus + f_bonus
+            tot_penalty = penalty + f_penalty
             if appeal_eval_dic[move_uci] < best_appeal_eval - PROGRESS_EVAL_TOLERANCE:
-                bonus = 0.0
-            move_progress_dic[move_uci] = bonus - penalty
+                tot_bonus = 0.0
+            move_progress_dic[move_uci] = tot_bonus - tot_penalty
         if log:
             engine.log += "Winning position, scoring conversion progress per move: {} \n".format(
                 {m: round(v, 2) for m, v in move_progress_dic.items() if v != 0.0})
+
+    # Apply same-piece streak bonus (only when move stays within tolerance of
+    # best perceived eval) and immediate-undo penalty (only when progress_scores
+    # hasn't already penalised the undo).
+    has_non_undo_peer = any(
+        scramble_undo_dic[m] == 0.0 and appeal_eval_dic[m] >= best_appeal_eval - PROGRESS_EVAL_TOLERANCE
+        for m in move_eval_dic
+    )
+    mouse_streak_net = {}
+    for move_uci in move_eval_dic.keys():
+        s_bon = streak_bonus_dic[move_uci]
+        if appeal_eval_dic[move_uci] < best_appeal_eval - PROGRESS_EVAL_TOLERANCE:
+            s_bon = 0.0
+        u_pen = 0.0
+        if not progress_scores and has_non_undo_peer:
+            u_pen = scramble_undo_dic[move_uci]
+        mouse_streak_net[move_uci] = s_bon - u_pen
 
     liq_bonuses = {}
     if liq_urgency > 0.0 and not is_blind_move:
@@ -221,6 +284,7 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
             10
             + appeal_eval_dic[move_uci] * (own_time + 5) / 2000
             - move_distance_dic[move_uci]
+            + mouse_streak_net[move_uci]
             + move_progress_dic[move_uci]
             + liq_bonuses.get(move_uci, 0.0)
         )
@@ -229,8 +293,7 @@ def get_stockfish_move(engine, board=None, analysis=None, last_move_uci=None, lo
     if log:
         engine.log += "Combining both the dictionary preferences, we have their move preferences: {} \n".format(move_appealing_dic)
     # Add noise to introduce randomness. The lower our time, the more the noise
-    # note own time has to be less than 15 seconds for valid calculation.
-    noise_level = (15-own_time)/15
+    noise_level = (15 - own_time) / 15
     move_appealing_dic = {move_uci: move_appealing_dic[move_uci] + noise_level*np.random.randn() for move_uci in move_appealing_dic.keys()}
     if log:
         engine.log += "Appealingness after adding noise: {} \n".format(move_appealing_dic)

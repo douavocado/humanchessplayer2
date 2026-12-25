@@ -70,12 +70,11 @@ CHECK_SF_DIC = {"confident": 1.2022,
                 "hurry": 1.9,
                 "flagging": 1.6}
 TAKEBACK_SF = 2.6469
-# Widened takeback premove acceptance: the old >30cp margin rejected recaptures
-# that were best by a smaller but still clear margin, and the old capture
-# filter skipped any opponent capture where the moving piece was worth more
-# than the captured piece (e.g. Nxe4 or Rxa2 taking a defended pawn/unit).
-# Requiring the Stockfish top move itself to be a takeback is the safety gate;
-# when it is, even a narrow positive margin is enough to queue the recapture.
+# Minimum Stockfish top-vs-second cp margin to accept a takeback premove
+# (lowered from >30cp so obvious recaptures aren't rejected on narrow margins).
+# Opponent capture plausibility (no absurd blunder captures) and multi-capture
+# safety on the same square are enforced in premover._takeback_capture_candidates
+# and premover._find_takeback_premove.
 TAKEBACK_PREMOVE_MIN_CP = 0.0
 # A reluctant game (low game_premove_sf) was skipping the takeback-only
 # search on most moves, so obvious recaptures never got queued. Give the
@@ -608,6 +607,45 @@ LIQUIDATE_LAST_PIECE_CP = 650
 LIQUIDATE_CAPTURE_CP = 350
 LIQUIDATE_HUNT_ATTACK_CP = 90
 LIQUIDATE_HUNT_APPROACH_CP = 35
+
+# --- Scramble mouse-proximity & consecutive same-piece streak emphasis ---
+# Active under SCRAMBLE_MOUSE_MAX_TIME seconds when our previous move is known.
+# Humans under time pressure keep the cursor near the piece they just moved and
+# string together multi-move streaks with that exact piece (avoiding cross-board
+# mouse travel), while resisting aimless 2-square A-B-A non-capture yo-yoing.
+SCRAMBLE_MOUSE_MAX_TIME = 15.0
+MOUSE_FROM_DIST_BASE_WEIGHT = 1.15
+MOUSE_FROM_DIST_URGENCY_BOOST = 0.85
+MOUSE_TO_DIST_WEIGHT = 0.35
+SAME_PIECE_STREAK_APPEAL = 2.6
+SCRAMBLE_UNDO_APPEAL_PENALTY = 2.5
+SAME_PIECE_STREAK_CP = 65.0
+MOUSE_DIST_CP_PER_SQ = 22.0
+SCRAMBLE_UNDO_CP_PENALTY = 55.0
+
+# --- Focused winning conversion in time scrambles (common/board_information.py) ---
+# When low on time (<= WIN_SCRAMBLE_MAX_TIME) and decisively winning
+# (>= WIN_PLAN_MIN_EVAL), commit to one clear route to win rather than pushing
+# random flank pawns: close forced mates, simplify/trade off opponent non-pawn
+# pieces, push/promote a single designated lead passed pawn (and clear its path),
+# or march the king / tighten the mating box against a bare enemy king.
+WIN_SCRAMBLE_MAX_TIME = 20.0
+WIN_PLAN_MIN_EVAL = 350
+LEAD_PASSER_PUSH_APPEAL = 3.2
+LEAD_PASSER_RANK_APPEAL = 0.75
+LEAD_PASSER_CLEAR_PATH_APPEAL = 2.4
+SECONDARY_PASSER_SUPPRESS_APPEAL = 1.2
+AIMLESS_PAWN_PUSH_PENALTY_APPEAL = 2.2
+WIN_SIMPLIFY_TRADE_APPEAL = 3.4
+ENDGAME_SAFE_KING_MARCH_APPEAL = 1.4
+BARE_KING_BOX_APPEAL = 2.2
+WIN_CONVERSION_CP_SCALE = 28.0
+MAX_CONSECUTIVE_PREMOVES = 6
+# Follow-on premove search runs synchronously in await_move while it is the
+# opponent's turn. Time-box it so it cannot outlast the opponent's move or our
+# own remaining clock; below the minimum clock skip the full search.
+FOLLOW_ON_PREMOVE_MAX_BUDGET = 0.08
+FOLLOW_ON_PREMOVE_MIN_CLOCK = 0.5
 
 DIFFICULTY = 3 # engine difficulty
 MOUSE_QUICKNESS = 4 # number between 0 and 10. Bigger the number the slower we are with mouse movements

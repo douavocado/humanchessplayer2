@@ -16,6 +16,14 @@ from common.constants import (
     PROGRESS_REPEAT_PENALTY, PROGRESS_UNDO_PENALTY, PROGRESS_CAPTURE_BONUS,
     PROGRESS_PAWN_PUSH_BONUS, PROGRESS_PASSED_PAWN_BONUS, PROGRESS_PROMOTION_BONUS,
     PROGRESS_PAWN_ADVANCE_COEFF, TAKEBACK_PREMOVE_MIN_CP,
+    SCRAMBLE_MOUSE_MAX_TIME, MOUSE_FROM_DIST_BASE_WEIGHT,
+    MOUSE_FROM_DIST_URGENCY_BOOST, MOUSE_TO_DIST_WEIGHT,
+    SAME_PIECE_STREAK_APPEAL, SCRAMBLE_UNDO_APPEAL_PENALTY,
+    WIN_SCRAMBLE_MAX_TIME, WIN_PLAN_MIN_EVAL,
+    LEAD_PASSER_PUSH_APPEAL, LEAD_PASSER_RANK_APPEAL,
+    LEAD_PASSER_CLEAR_PATH_APPEAL, SECONDARY_PASSER_SUPPRESS_APPEAL,
+    AIMLESS_PAWN_PUSH_PENALTY_APPEAL, WIN_SIMPLIFY_TRADE_APPEAL,
+    ENDGAME_SAFE_KING_MARCH_APPEAL, BARE_KING_BOX_APPEAL,
 )
 
 PIECE_VALS = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3.5, chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 1000}
@@ -1017,6 +1025,297 @@ def _hangs_material(board: chess.Board, side: bool) -> bool:
             if calculate_threatened_levels(square, board) > 0:
                 return True
     return False
+
+
+def euclidean_square_distance(sq_a: int, sq_b: int) -> float:
+    """2D Euclidean board distance (in square widths) matching screen mouse travel."""
+    df = chess.square_file(sq_a) - chess.square_file(sq_b)
+    dr = chess.square_rank(sq_a) - chess.square_rank(sq_b)
+    return math.hypot(df, dr)
+
+
+def resolve_own_last_move(board: chess.Board, input_info: dict = None,
+                          last_move_uci: str = None) -> chess.Move:
+    """Recover our own previous move (where our mouse cursor currently rests)
+    when `board.turn` is our side.
+
+    Guards against callers that accidentally passed the opponent's last move
+    as `last_move_uci`: on `board` (our turn), `board.move_stack[-1]` is the
+    opponent's reply and `board.move_stack[-2]` is our own last move.
+    """
+    if last_move_uci:
+        try:
+            cand = chess.Move.from_uci(last_move_uci)
+            if len(board.move_stack) >= 2 and cand == board.move_stack[-1] and cand != board.move_stack[-2]:
+                return board.move_stack[-2]
+            return cand
+        except ValueError:
+            pass
+    if len(board.move_stack) >= 2:
+        return board.move_stack[-2]
+    if input_info:
+        last_moves = input_info.get("last_moves") or []
+        if len(last_moves) >= 2:
+            try:
+                return chess.Move.from_uci(last_moves[-2])
+            except ValueError:
+                return None
+    return None
+
+
+def _side_non_king_material(board: chess.Board, side: bool) -> tuple[float, float, int]:
+    """Return (total_non_king_mat, piece_only_mat, non_king_count) for `side`."""
+    total = 0.0
+    piece_only = 0.0
+    count = 0
+    for pt in (chess.PAWN, chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN):
+        n = len(board.pieces(pt, side))
+        if n:
+            val = PIECE_VALS[pt] * n
+            total += val
+            if pt != chess.PAWN:
+                piece_only += val
+            count += n
+    return total, piece_only, count
+
+
+def _passer_path_squares(sq: int, side: bool) -> list[int]:
+    """Squares strictly ahead of pawn `sq` along its file up to promotion."""
+    f = chess.square_file(sq)
+    r = chess.square_rank(sq)
+    if side == chess.WHITE:
+        return [chess.square(f, rr) for rr in range(r + 1, 8)]
+    return [chess.square(f, rr) for rr in range(r - 1, -1, -1)]
+
+
+def designated_lead_passer(board: chess.Board, side: bool = None,
+                           cursor_sq: int = None) -> int:
+    """Choose ONE primary passed pawn for `side` to commit to under low time.
+
+    Prioritises advancement rank, clear promotion path (fewer blockers ahead,
+    outside enemy king's square), and mouse-cursor proximity so consecutive
+    pushes stay locked onto the same passed pawn instead of alternating flanks.
+    Returns square index or None if `side` has no passed pawn.
+    """
+    if side is None:
+        side = board.turn
+    opp_king = board.king(not side)
+    best_sq = None
+    best_key = -1e9
+    for sq in board.pieces(chess.PAWN, side):
+        if not is_passed_pawn(board, sq):
+            continue
+        adv_rank = chess.square_rank(sq) if side == chess.WHITE else (7 - chess.square_rank(sq))
+        path = _passer_path_squares(sq, side)
+        blockers = sum(1 for psq in path if board.piece_at(psq) is not None)
+        promo_sq = path[-1] if path else sq
+        steps_to_queen = max(1, 7 - adv_rank)
+        unstoppable = (
+            blockers == 0
+            and opp_king is not None
+            and chess.square_distance(opp_king, promo_sq) > steps_to_queen + (0 if board.turn == side else 1)
+        )
+        score = adv_rank * 10.0 - blockers * 2.5 + (2.0 if unstoppable else 0.0)
+        if cursor_sq is not None:
+            score -= 0.40 * euclidean_square_distance(cursor_sq, sq)
+        if score > best_key:
+            best_key = score
+            best_sq = sq
+    return best_sq
+
+
+def mouse_streak_score(board: chess.Board, move: chess.Move,
+                       own_last_move: chess.Move, own_time: float) -> tuple[float, float, float]:
+    """Mouse-travel cost and consecutive same-piece streak incentive in appeal units.
+
+    Returns `(dist_cost, streak_bonus, undo_penalty)` (all >= 0.0):
+    - `dist_cost`: 2D Euclidean cursor->piece + piece->target cost, ramping up
+      steeply as `own_time` drops toward 1s.
+    - `streak_bonus`: positive appeal bonus when continuing to move the exact
+      piece currently under the cursor (`move.from_square == own_last_move.to_square`)
+      to a safe non-undo square.
+    - `undo_penalty`: penalty for non-capturing immediate 2-square A-B-A oscillation.
+    """
+    move_span = euclidean_square_distance(move.from_square, move.to_square)
+    if own_last_move is None:
+        return MOUSE_TO_DIST_WEIGHT * move_span, 0.0, 0.0
+
+    eff_t = max(1.0, float(own_time))
+    urgency = min(1.0, max(0.0, (SCRAMBLE_MOUSE_MAX_TIME - eff_t) / max(SCRAMBLE_MOUSE_MAX_TIME - 1.0, 1.0)))
+    cursor_sq = own_last_move.to_square
+    from_dist = euclidean_square_distance(cursor_sq, move.from_square)
+    from_weight = MOUSE_FROM_DIST_BASE_WEIGHT + MOUSE_FROM_DIST_URGENCY_BOOST * urgency
+    dist_cost = from_weight * from_dist + MOUSE_TO_DIST_WEIGHT * move_span
+
+    streak_bonus = 0.0
+    undo_penalty = 0.0
+    if move.from_square == cursor_sq:
+        is_non_capture_undo = (
+            move.to_square == own_last_move.from_square
+            and not board.is_capture(move)
+        )
+        if is_non_capture_undo:
+            undo_penalty = SCRAMBLE_UNDO_APPEAL_PENALTY * (0.60 + 0.40 * urgency)
+        elif eff_t <= SCRAMBLE_MOUSE_MAX_TIME:
+            after = board.copy(stack=False)
+            after.push(move)
+            moved_val = PIECE_VALS.get(board.piece_type_at(move.from_square), 1)
+            cap_pt = board.piece_type_at(move.to_square)
+            cap_val = PIECE_VALS.get(cap_pt, 1 if board.is_en_passant(move) else 0)
+            # Only reward continuing a same-piece streak onto squares that do
+            # not hang the moved piece for a net loss.
+            if calculate_threatened_levels(move.to_square, after) - cap_val <= 0.6 and moved_val > 0:
+                streak_bonus = SAME_PIECE_STREAK_APPEAL * (0.45 + 0.55 * urgency)
+
+    return dist_cost, streak_bonus, undo_penalty
+
+
+def focused_win_conversion_score(
+    board: chess.Board,
+    move: chess.Move,
+    *,
+    own_time: float,
+    best_eval: float,
+    mate_in: int = None,
+    cursor_sq: int = None,
+) -> tuple[float, float]:
+    """Focused low-time winning conversion plan in appeal units `(bonus, penalty)`.
+
+    Addresses time-scramble aimlessness when decisively ahead:
+    1) Never stalemate / throw into insufficient material; close forced mates.
+    2) Simplify by trading/capturing opponent non-pawn pieces when up >= 3 pts
+       (even when opponent still has >4 pieces or less time, where sacrificial
+       flag-insurance liquidation is inactive).
+    3) Commit to ONE `designated_lead_passer` (pushing/promoting it or clearing
+       its promotion path) while suppressing random unpassed flank pawn pushes.
+    4) Safely march the king or tighten the mating box against a bare enemy king
+       (strictly guarded by `not _hangs_material`).
+    """
+    if own_time is None or own_time > WIN_SCRAMBLE_MAX_TIME or best_eval < WIN_PLAN_MIN_EVAL:
+        return 0.0, 0.0
+
+    side = board.turn
+    after = board.copy(stack=False)
+    after.push(move)
+
+    if after.is_checkmate():
+        return 10.0, 0.0
+    if after.is_stalemate() or after.is_insufficient_material():
+        return 0.0, 8.0
+
+    bonus = 0.0
+    penalty = 0.0
+
+    # 1. Forced mate closing progression (M1 > M2 > ... > non-mate).
+    if mate_in is not None and 0 < mate_in <= 12:
+        bonus += max(1.8, 7.2 - 0.45 * mate_in)
+
+    our_mat, our_piece_mat, _ = _side_non_king_material(board, side)
+    opp_mat, opp_piece_mat, opp_non_king_count = _side_non_king_material(board, not side)
+    mat_lead = our_mat - opp_mat
+
+    piece_type = board.piece_type_at(move.from_square)
+    lead_passer = designated_lead_passer(board, side, cursor_sq=cursor_sq)
+
+    # Check whether the designated lead passer currently has a safe legal push.
+    lead_passer_pushable = False
+    lead_path = set()
+    if lead_passer is not None:
+        lead_path = set(_passer_path_squares(lead_passer, side))
+        for lm in board.legal_moves:
+            if lm.from_square == lead_passer:
+                b_lp = board.copy(stack=False)
+                b_lp.push(lm)
+                if calculate_threatened_levels(lm.to_square, b_lp) <= 0:
+                    lead_passer_pushable = True
+                    break
+
+    # 2. Piece-elimination / clean simplification trades when up >= 3 points.
+    if mat_lead >= 3.0 and board.is_capture(move):
+        captured_pt = board.piece_type_at(move.to_square)
+        if captured_pt in (chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN):
+            cap_val = PIECE_VALS[captured_pt]
+            att_val = PIECE_VALS.get(piece_type, 1)
+            # Reward free piece captures AND equal/favourable piece swaps (QxQ, RxR, BxN).
+            if att_val <= cap_val or calculate_threatened_levels(move.to_square, after) <= 0:
+                bonus += WIN_SIMPLIFY_TRADE_APPEAL * (0.50 + 0.50 * min(cap_val, 9.0) / 9.0)
+
+    # 3. Single lead-passer commitment & suppression of random flank pawn pushes.
+    if piece_type == chess.PAWN:
+        if move.promotion == chess.QUEEN:
+            if calculate_threatened_levels(move.to_square, after) <= 0:
+                bonus += LEAD_PASSER_PUSH_APPEAL + 3.0
+        elif lead_passer is not None and move.from_square == lead_passer:
+            if calculate_threatened_levels(move.to_square, after) <= 0:
+                landing_rank = chess.square_rank(move.to_square)
+                if side == chess.BLACK:
+                    landing_rank = 7 - landing_rank
+                bonus += LEAD_PASSER_PUSH_APPEAL + LEAD_PASSER_RANK_APPEAL * max(0, landing_rank - 3)
+        elif not board.is_capture(move) and move.promotion is None:
+            if lead_passer is not None:
+                if is_passed_pawn(board, move.from_square):
+                    if lead_passer_pushable:
+                        penalty += SECONDARY_PASSER_SUPPRESS_APPEAL
+                else:
+                    penalty += AIMLESS_PAWN_PUSH_PENALTY_APPEAL
+            elif mat_lead >= 5.0 and our_piece_mat >= 5.0 and not is_passed_pawn(board, move.from_square):
+                # Already up a full Rook/Queen with no passer needed: don't waste
+                # precious scramble seconds pushing random unpassed pawns.
+                penalty += AIMLESS_PAWN_PUSH_PENALTY_APPEAL
+    elif lead_passer is not None and lead_path:
+        # Non-pawn move that clears our own blocker off the lead passer's path
+        # or captures an enemy blocker standing in front of the lead passer.
+        vacates_path = (move.from_square in lead_path and move.to_square not in lead_path)
+        clears_enemy_blocker = (board.is_capture(move) and move.to_square in lead_path)
+        if (vacates_path or clears_enemy_blocker) and not _hangs_material(after, side):
+            bonus += LEAD_PASSER_CLEAR_PATH_APPEAL
+
+    # 4. Bare-king mating box & safe endgame king march.
+    has_heavy = bool(board.pieces(chess.QUEEN, side) or board.pieces(chess.ROOK, side))
+    opp_king = board.king(not side)
+    if opp_non_king_count == 0 and has_heavy and opp_king is not None:
+        if not _hangs_material(after, side):
+            opp_replies = after.legal_moves.count()
+            if opp_replies > 0:
+                bonus += BARE_KING_BOX_APPEAL * max(0.0, 6.0 - opp_replies) / 5.0
+            if piece_type == chess.KING and chess.square_distance(move.from_square, opp_king) > 2:
+                if euclidean_square_distance(move.to_square, opp_king) < euclidean_square_distance(move.from_square, opp_king) - 0.1:
+                    bonus += 0.8
+    elif (
+        piece_type == chess.KING
+        and not board.pieces(chess.QUEEN, not side)
+        and phase_of_game(board) == "endgame"
+        and mat_lead >= 2.0
+        and not _hangs_material(after, side)
+    ):
+        target_sq = None
+        if lead_passer is not None:
+            lp_path = _passer_path_squares(lead_passer, side)
+            target_sq = lp_path[0] if lp_path else lead_passer
+        elif board.pieces(chess.PAWN, not side):
+            target_sq = min(
+                board.pieces(chess.PAWN, not side),
+                key=lambda psq: euclidean_square_distance(move.from_square, psq),
+            )
+        elif opp_king is not None and chess.square_distance(move.from_square, opp_king) > 2:
+            target_sq = opp_king
+        if target_sq is not None:
+            if euclidean_square_distance(move.to_square, target_sq) < euclidean_square_distance(move.from_square, target_sq) - 0.1:
+                bonus += ENDGAME_SAFE_KING_MARCH_APPEAL
+
+    # Safety glance: never award a positive plan bonus to a move that leaves our
+    # material hanging en pris (unless it was an intentional equal piece trade
+    # already vetted above where another piece didn't become newly hung).
+    if bonus > 0.0 and mate_in is None and _hangs_material(after, side):
+        # Allow equal/winning piece trades where only the trading square itself
+        # has a pending recapture of no greater value.
+        if not (
+            board.is_capture(move)
+            and PIECE_VALS.get(piece_type, 1) <= PIECE_VALS.get(board.piece_type_at(move.to_square), 0)
+        ):
+            bonus = 0.0
+
+    return bonus, penalty
 
 
 def evaluate_fork(board: chess.Board, move: chess.Move, min_gain: float = FORK_MIN_GAIN):

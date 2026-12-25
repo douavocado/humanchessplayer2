@@ -298,9 +298,15 @@ def compute_sharpness(engine):
         no_lines = min(SHARPNESS_SCAN_MULTIPV, len(list(engine.current_board.legal_moves)))
         if no_lines == 0:
             return 0.25
+        self_clocks = (engine.input_info or {}).get("self_clock_times") or []
+        own_time = self_clocks[-1] if self_clocks else None
+        if own_time is not None and own_time <= 6:
+            scan_limit = chess.engine.Limit(depth=SHARPNESS_SCAN_DEPTH, time=0.025)
+        else:
+            scan_limit = chess.engine.Limit(depth=SHARPNESS_SCAN_DEPTH)
         analysis = engine.stockfish_engine.analyse(
             engine.current_board,
-            limit=chess.engine.Limit(depth=SHARPNESS_SCAN_DEPTH),
+            limit=scan_limit,
             multipv=no_lines,
         )
         if isinstance(analysis, dict):

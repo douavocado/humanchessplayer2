@@ -595,15 +595,34 @@ class Engine:
                 self.log += "Flag-insurance liquidation bonuses (urgency {:.2f}): {} \n".format(
                     liq_urgency, {m: round(v, 1) for m, v in liq_bonuses.items()})
 
-        # Endgame conversion progress tie-breaker: in clearly winning endgames
-        # (without active flag-insurance liquidation), nudge away from aimless
-        # shuffles and break ties in favour of pushing passed pawns, promoting,
-        # and safe captures.
+        # Endgame / low-time scramble conversion progress + mouse-streak tie-breaker:
+        root_mates = {
+            e["pv"][0].uci(): e["score"].pov(self.current_board.turn).mate()
+            for e in (self.stockfish_analysis or [])
+            if e.get("pv") and (e["score"].pov(self.current_board.turn).mate() or 0) > 0
+        }
         progress_adjustments = human_move_logic.human_endgame_progress_adjustments(
-            self.current_board, new_human_move_evals, game_phase, liq_urgency=liq_urgency
+            self.current_board,
+            new_human_move_evals,
+            game_phase,
+            liq_urgency=liq_urgency,
+            own_time=own_time,
+            input_info=self.input_info,
+            root_mate_map=root_mates,
         )
+        mouse_adjustments = human_move_logic.human_scramble_mouse_adjustments(
+            self.current_board,
+            new_human_move_evals,
+            own_time,
+            self.input_info,
+            progress_active=bool(progress_adjustments),
+        )
+        if mouse_adjustments:
+            progress_adjustments = dict(progress_adjustments)
+            for m_uci, delta in mouse_adjustments.items():
+                progress_adjustments[m_uci] = progress_adjustments.get(m_uci, 0.0) + delta
         if progress_adjustments:
-            self.log += "Endgame conversion progress adjustments (cp): {} \n".format(
+            self.log += "Endgame/scramble conversion & mouse adjustments (cp): {} \n".format(
                 {self.current_board.san(chess.Move.from_uci(m)): round(v, 1)
                  for m, v in progress_adjustments.items()})
 
