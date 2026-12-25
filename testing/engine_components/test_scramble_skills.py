@@ -16,6 +16,7 @@ from common.board_information import (
     mouse_streak_score,
     resolve_own_last_move,
 )
+from common.utils import check_safe_premove
 from engine_components import decision_logic, premover, stockfish_move_logic
 from engine_components.human_move_logic import (
     human_endgame_progress_adjustments,
@@ -413,6 +414,93 @@ class TestPremoveCursorAndFollowOnChains(unittest.TestCase):
             random.seed(1)
             stockfish_move_logic.get_stockfish_move(eng_low, board=board, analysis=analysis, log=False)
         prio_low.assert_called_once()
+
+
+class TestDynamicScramblePremoveSafety(unittest.TestCase):
+    """Safety vet tolerance loosens as the scramble clock drops."""
+
+    # Black to move; White premoves g2-g3 onto a square attacked by the black
+    # pawn on h4, newly hanging ~1 pawn after a plausible black reply.
+    BOARD = chess.Board("4k3/8/8/8/7p/8/6P1/4K3 b - - 0 1")
+
+    def test_tolerance_ramps_between_flag_race_time_and_zero(self):
+        eng_high = _StubEngine(own_time=20.0, opp_time=20.0)
+        self.assertEqual(
+            premover._scramble_premove_safe_tolerance(eng_high),
+            premover.SCRAMBLE_PREMOVE_SAFE_TOL_BASE,
+        )
+        eng_five = _StubEngine(own_time=5.0, opp_time=12.0)
+        tol_five = premover._scramble_premove_safe_tolerance(eng_five)
+        # At 5s the margin is still below 1 pawn.
+        self.assertLess(tol_five, 1.0)
+        self.assertGreater(tol_five, premover.SCRAMBLE_PREMOVE_SAFE_TOL_BASE)
+        eng_mid = _StubEngine(own_time=2.0, opp_time=12.0)
+        tol_mid = premover._scramble_premove_safe_tolerance(eng_mid)
+        self.assertGreater(tol_mid, 1.5)
+        self.assertLess(tol_mid, premover.SCRAMBLE_PREMOVE_SAFE_TOL_MAX)
+        eng_low = _StubEngine(own_time=1.0, opp_time=12.0)
+        tol_low = premover._scramble_premove_safe_tolerance(eng_low)
+        self.assertAlmostEqual(tol_low, premover.SCRAMBLE_PREMOVE_SAFE_TOL_MAX)
+        self.assertGreater(tol_low, tol_mid)
+
+    def test_check_safe_premove_accepts_small_threat_when_tolerance_raised(self):
+        self.assertFalse(check_safe_premove(self.BOARD, "g2g3"))
+        self.assertTrue(check_safe_premove(self.BOARD, "g2g3", max_extra_threat=1.5))
+
+    def test_get_premove_relaxes_vetting_only_in_scramble_clock(self):
+        from unittest.mock import patch
+        b = self.BOARD
+        after_evasion = b.copy()
+        after_evasion.push_uci("e8f7")
+        sf = _StubSF({
+            b.board_fen(): [("e8f7", chess.engine.Cp(-500))],
+            after_evasion.board_fen(): [("g2g3", chess.engine.Cp(0))],
+        })
+        eng_low = _StubEngine(sf=sf, own_time=2.0, opp_time=12.0, side=chess.WHITE)
+        random.seed(1)
+        np.random.seed(1)
+        with patch.object(premover.np.random, "random", return_value=0.0):
+            pm_low = premover.get_premove(eng_low, b, chess.WHITE)
+        self.assertEqual(pm_low, "g2g3")
+
+        eng_high = _StubEngine(sf=sf, own_time=20.0, opp_time=12.0, side=chess.WHITE)
+        random.seed(1)
+        np.random.seed(1)
+        pm_high = premover.get_premove(eng_high, b, chess.WHITE)
+        self.assertIsNone(pm_high)
+
+    def test_premove_propensity_floored_in_scramble_only(self):
+        eng_low = _StubEngine(own_time=2.0, opp_time=12.0)
+        eng_low.game_premove_sf = 0.2
+        self.assertEqual(
+            premover.effective_premove_sf(eng_low),
+            premover.SCRAMBLE_PREMOVE_PROPENSITY_FLOOR,
+        )
+        eng_high = _StubEngine(own_time=20.0, opp_time=20.0)
+        eng_high.game_premove_sf = 0.2
+        self.assertAlmostEqual(premover.effective_premove_sf(eng_high), 0.2)
+
+    def test_scramble_veto_roll_skip_accepts_candidate_not_midgame_strict_vet(self):
+        from unittest.mock import patch
+        b = self.BOARD
+        after_evasion = b.copy()
+        after_evasion.push_uci("e8f7")
+        sf = _StubSF({
+            b.board_fen(): [("e8f7", chess.engine.Cp(-500))],
+            after_evasion.board_fen(): [("g2g3", chess.engine.Cp(0))],
+        })
+
+        class _NoVetoEngine(_StubEngine):
+            @property
+            def scramble_veto_p(self):
+                return 0.0
+
+        eng = _NoVetoEngine(sf=sf, own_time=2.0, opp_time=12.0, side=chess.WHITE)
+        random.seed(1)
+        np.random.seed(1)
+        with patch.object(premover.np.random, "random", return_value=0.0):
+            pm = premover.get_premove(eng, b, chess.WHITE)
+        self.assertEqual(pm, "g2g3")
 
 
 if __name__ == "__main__":

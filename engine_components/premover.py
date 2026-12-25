@@ -50,6 +50,9 @@ from common.constants import (
     FOLLOW_ON_PREMOVE_MIN_CLOCK,
     MAX_CONSECUTIVE_PREMOVES,
     SCRAMBLE_MOUSE_MAX_TIME,
+    SCRAMBLE_PREMOVE_PROPENSITY_FLOOR,
+    SCRAMBLE_PREMOVE_SAFE_TOL_BASE,
+    SCRAMBLE_PREMOVE_SAFE_TOL_MAX,
     TAKEBACK_PREMOVE_MIN_SEARCH_PROB,
     WIN_SCRAMBLE_MAX_TIME,
 )
@@ -207,8 +210,29 @@ def _our_last_move_uci_on_opp_turn(engine, board: chess.Board, side: bool) -> st
     return None
 
 
-def _effective_premove_sf(engine) -> float:
-    """Per-game premove propensity multiplier including Elo confidence scaling."""
+def _scramble_premove_safe_tolerance(engine) -> float:
+    """Safety-vet tolerance: 0.6 normally, ramping up to 2.5 as our clock drops
+    from FLAG_RACE_TIME to 1s so a flag race doesn't veto every premove."""
+    input_info = getattr(engine, "input_info", None) or {}
+    clocks = input_info.get("self_clock_times") or []
+    if not clocks:
+        return SCRAMBLE_PREMOVE_SAFE_TOL_BASE
+    own_time = float(clocks[-1])
+    if own_time >= FLAG_RACE_TIME:
+        return SCRAMBLE_PREMOVE_SAFE_TOL_BASE
+    urgency = min(1.0, max(0.0, (FLAG_RACE_TIME - own_time) / max(FLAG_RACE_TIME - 1.0, 1.0)))
+    # Cubic ramp: keeps the normal margin through the first half of the
+    # scramble (a 5s premove still may not hang a pawn) and loosens sharply
+    # in the last couple of seconds.
+    urgency = urgency ** 3
+    return SCRAMBLE_PREMOVE_SAFE_TOL_BASE + urgency * (
+        SCRAMBLE_PREMOVE_SAFE_TOL_MAX - SCRAMBLE_PREMOVE_SAFE_TOL_BASE
+    )
+
+
+def effective_premove_sf(engine) -> float:
+    """Per-game premove propensity multiplier including Elo confidence scaling
+    and the scramble-channel floor (< FLAG_RACE_TIME)."""
     premove_sf = engine.game_premove_sf if engine.game_premove_sf is not None else 1.0
     input_info = getattr(engine, "input_info", None) or {}
     opp_rating = input_info.get("opp_rating")
@@ -216,6 +240,9 @@ def _effective_premove_sf(engine) -> float:
     if opp_rating is not None and self_rating is not None and self_rating > 0:
         rating_ratio = (self_rating - opp_rating) / self_rating
         premove_sf *= 1 + np.tanh(2 * rating_ratio)
+    clocks = input_info.get("self_clock_times") or []
+    if clocks and float(clocks[-1]) < FLAG_RACE_TIME:
+        premove_sf = max(premove_sf, SCRAMBLE_PREMOVE_PROPENSITY_FLOOR)
     return float(premove_sf)
 
 
@@ -319,11 +346,12 @@ def get_premove(engine, board, side, takeback_only=False, deadline: float | None
         return None
 
     # Check destination SEE safety on dummy_board (after opponent's predicted move)
+    safe_tolerance = _scramble_premove_safe_tolerance(engine)
     cap_on_dummy = dummy_board.piece_type_at(move_obj.to_square)
     cap_val_dummy = PIECE_VALS.get(cap_on_dummy, 1 if dummy_board.is_en_passant(move_obj) else 0)
     after_dummy = dummy_board.copy(stack=False)
     after_dummy.push(move_obj)
-    en_pris = (calculate_threatened_levels(move_obj.to_square, after_dummy) - cap_val_dummy > 0.6)
+    en_pris = (calculate_threatened_levels(move_obj.to_square, after_dummy) - cap_val_dummy > safe_tolerance)
 
     # Also check static SEE on the current board (when we haven't just given check
     # and the move is pseudo-legal on a flipped-turn board without capturing a king).
@@ -334,7 +362,7 @@ def get_premove(engine, board, side, takeback_only=False, deadline: float | None
             piece_at_2 = dummy_board_2.piece_type_at(move_obj.to_square)
             piece_val_2 = PIECE_VALS.get(piece_at_2, 0)
             dummy_board_2.push(move_obj)
-            if calculate_threatened_levels(move_obj.to_square, dummy_board_2) - piece_val_2 > 0.6:
+            if calculate_threatened_levels(move_obj.to_square, dummy_board_2) - piece_val_2 > safe_tolerance:
                 en_pris = True
 
     if en_pris:
@@ -348,8 +376,7 @@ def get_premove(engine, board, side, takeback_only=False, deadline: float | None
             else:
                 engine.log += "Discovered game phase is opening, and premove {} is not considered a safe premove. Filtering out. \n".format(candidate_premove)
                 premove_uci = None
-        elif engine._own_time_or_none() is not None and engine._own_time_or_none() < FLAG_RACE_TIME \
-                and np.random.random() < engine.scramble_veto_p:
+        elif engine._own_time_or_none() is not None and engine._own_time_or_none() < FLAG_RACE_TIME:
             # In a flag race a queued premove fires on the server
             # unconditionally, so unsafe ones are a main source of instant
             # blunders (measured: bot emt-0 TP blunder rate 0.136 vs human
@@ -359,11 +386,21 @@ def get_premove(engine, board, side, takeback_only=False, deadline: float | None
             # catastrophe tail (endgame ACPL std ratio fell to 0.37x) -- a
             # panicky game must still queue the occasional howler. Takeback
             # premoves returned earlier are deliberately exempt.
-            if check_safe_premove(board, candidate_premove) == True:
-                premove_uci = candidate_premove
+            # The threat-tolerance loosens dynamically as our clock drops
+            # (safe_tolerance): a tactical scramble was vetoing nearly every
+            # candidate at the normal 0.6 margin.
+            # If this game's scramble veto roll fails, accept the candidate
+            # directly (do NOT fall through to the ordinary midgame veto,
+            # which would run the strict 0.6 check regardless).
+            if np.random.random() < engine.scramble_veto_p:
+                if check_safe_premove(board, candidate_premove, max_extra_threat=safe_tolerance) == True:
+                    premove_uci = candidate_premove
+                else:
+                    engine.log += "Scramble premove {} is not a safe premove, filtering out. \n".format(candidate_premove)
+                    premove_uci = None
             else:
-                engine.log += "Scramble premove {} is not a safe premove, filtering out. \n".format(candidate_premove)
-                premove_uci = None
+                engine.log += "Scramble veto roll skipped for premove {}; accepting without strict vet. \n".format(candidate_premove)
+                premove_uci = candidate_premove
         elif np.random.random() < engine.midgame_premove_veto_p:
             # Ordinary (non-opening, non-scramble) premove. Tunable strength
             # lever, not a hardcoded check -- see module docstring.
@@ -446,7 +483,7 @@ def get_follow_on_premove(
         )
     deadline = time.monotonic() + max(0.0, float(time_budget))
 
-    premove_sf = _effective_premove_sf(engine)
+    premove_sf = effective_premove_sf(engine)
 
     # 1. Always check safe plausible takeback chains first (fast & high value).
     if np.random.random() < max(min(premove_sf, 0.98), TAKEBACK_PREMOVE_MIN_SEARCH_PROB):
@@ -458,6 +495,8 @@ def get_follow_on_premove(
     self_initial_time = float(engine.input_info.get("self_initial_time") or 60.0)
     game_phase = phase_of_game(board)
 
+    safe_tolerance = _scramble_premove_safe_tolerance(engine)
+
     # 2. Bullet opening-book premove chain.
     if (
         not _deadline_expired(deadline)
@@ -467,7 +506,9 @@ def get_follow_on_premove(
     ):
         if np.random.random() < min(0.45 * premove_sf, 0.92):
             book_pm = opening_book.book_premove(engine, board)
-            if book_pm is not None and check_safe_premove(board, book_pm[0]):
+            if book_pm is not None and check_safe_premove(
+                board, book_pm[0], max_extra_threat=safe_tolerance
+            ):
                 engine.log += f"Follow-on opening book premove (#{consecutive_count}): {book_pm[0]}. \n"
                 return book_pm[0]
 
@@ -511,9 +552,9 @@ def get_follow_on_premove(
     if cand_pm is None:
         return None
 
-    # Every non-takeback follow-on premove is strictly vetted with
-    # check_safe_premove so consecutive premoving never chains blind blunders.
-    if not check_safe_premove(board, cand_pm):
+    # Every non-takeback follow-on premove is vetted with check_safe_premove
+    # (tolerance loosens with our clock, same as the first premove search).
+    if not check_safe_premove(board, cand_pm, max_extra_threat=safe_tolerance):
         engine.log += f"Follow-on premove {cand_pm} rejected by check_safe_premove. \n"
         return None
 

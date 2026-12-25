@@ -632,6 +632,17 @@ MAX_CONSECUTIVE_PREMOVES = 6
 # own remaining clock; below the minimum clock skip the full search.
 FOLLOW_ON_PREMOVE_MAX_BUDGET = 0.08
 FOLLOW_ON_PREMOVE_MIN_CLOCK = 0.5
+# Safety-vet tolerance for premoves in a flag race: at FLAG_RACE_TIME the
+# normal 0.6 material-threat margin applies; as the clock drops toward 1s the
+# allowed extra threatened material ramps up to this cap so we still queue
+# premoves in tactical scrambles instead of vetoing nearly every candidate.
+SCRAMBLE_PREMOVE_SAFE_TOL_BASE = 0.6
+SCRAMBLE_PREMOVE_SAFE_TOL_MAX = 2.5
+# Floor on the effective premove propensity once our clock is in the flag-race
+# window (< FLAG_RACE_TIME). The per-game premove draw still gives ordinary
+# play its human-like style variance, but a reluctant-premove game must not
+# starve the scramble channel and fail to premove when the flag matters.
+SCRAMBLE_PREMOVE_PROPENSITY_FLOOR = 1.0
 
 DIFFICULTY = 3 # engine difficulty
 MOUSE_QUICKNESS = 4 # number between 0 and 10. Bigger the number the slower we are with mouse movements

@@ -206,12 +206,16 @@ def premove_render_placement(fen: str, move_uci: str, premove_uci: str):
         return None
 
 
-def check_safe_premove(board:chess.Board, premove_uci: str):
+def check_safe_premove(board:chess.Board, premove_uci: str, max_extra_threat: float = 0.6):
     """ Given a position and a generated premove_uci, decide whether the move is deemed
         'safe'. That is opponent cannot/unlikely to play a move which leads to a significant
         advantage after our move. We shall only calculate opponent moves which do not
         immediately give away material (do not capture not enpris piece, move to enpris
         square).
+
+        `max_extra_threat` is the tolerated increase in our threatened material
+        after an opponent reply + the premove (default 0.6; raised dynamically in
+        a time scramble so the safety check loosens as the clock drops).
         
         Returns True if premove is safe, else returns False
     """
@@ -254,7 +258,7 @@ def check_safe_premove(board:chess.Board, premove_uci: str):
             dummy_board.push(move_obj)
             new_threatened_board = get_threatened_board(dummy_board, colour=not board.turn, piece_types=[1,2,3,4,5])
             new_threatened_levels = sum(new_threatened_board)
-            if new_threatened_levels > current_threatened_levels + 0.6:
+            if new_threatened_levels > current_threatened_levels + max_extra_threat:
                 return False
     return True
         

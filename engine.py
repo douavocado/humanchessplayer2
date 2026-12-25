@@ -29,6 +29,8 @@ from common.constants import (PATH_TO_STOCKFISH,
                               OPENING_BOOK_FAST_PATH, GAME_PONDER_WIDTH_BASE,
                               LIQUIDATE_HUMAN_EVAL_CAP,
                               TAKEBACK_PREMOVE_MIN_SEARCH_PROB,
+                              FLAG_RACE_TIME,
+                              SCRAMBLE_PREMOVE_PROPENSITY_FLOOR,
                               )
 
 from common.board_information import (
@@ -1120,17 +1122,11 @@ class Engine:
             # propensity (see _sample_game_character): an eager game premoves
             # more of everything, a reluctant game sometimes doesn't even
             # queue the obvious takeback.
-            premove_sf = self.game_premove_sf if self.game_premove_sf is not None else 1.0
-            # Confidence against weaker opposition shows up in the snap/premove
-            # channel, not the think-time channel (a decided think time can't
-            # beat the engine-compute floor, so scaling it barely moves the
-            # instant-move rate; humans facing a weaker opponent premove and
-            # bang out moves more). ~+15% propensity at +200 Elo, symmetric.
-            opp_rating = self.input_info["opp_rating"]
-            self_rating = self.input_info["self_rating"]
-            if opp_rating is not None and self_rating is not None:
-                rating_ratio = (self_rating - opp_rating) / self_rating
-                premove_sf *= 1 + np.tanh(2 * rating_ratio)
+            # Per-game premove propensity with Elo confidence scaling and the
+            # scramble-channel floor (< FLAG_RACE_TIME); see premover.py. The
+            # style draw still varies ordinary play, but a reluctant game must
+            # not starve the scramble/flag-race channel.
+            premove_sf = premover.effective_premove_sf(self)
             if self.mood == "hurry" and own_time < 20:
                 full_premove_prob = 0.3*self_initial_time/(own_time + 0.3*self_initial_time)
             elif self_initial_time <= 60 and phase_of_game(self.current_board) == "opening":
@@ -1229,6 +1225,8 @@ class Engine:
                     # propensity with the same takeback-search floor as the
                     # direct premove searches above
                     ponder_premove_sf = self.game_premove_sf if self.game_premove_sf is not None else 1.0
+                    if own_time < FLAG_RACE_TIME:
+                        ponder_premove_sf = max(ponder_premove_sf, SCRAMBLE_PREMOVE_PROPENSITY_FLOOR)
                     if np.random.random() < max(ponder_premove_sf, TAKEBACK_PREMOVE_MIN_SEARCH_PROB):
                         premove = self.get_premove(b, self.input_info["side"], takeback_only=True)
                     else:
