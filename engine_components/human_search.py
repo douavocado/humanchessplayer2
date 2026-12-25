@@ -280,6 +280,9 @@ def _apply_downstream_pricing_and_bonuses(
 ) -> tuple[dict[str, list], float, dict[str, float], dict[str, float], dict[str, float]]:
     """Shared repetition pricing, flag-insurance liquidation, endgame/scramble
     conversion progress + mouse-streak bonuses, and ALL-POSITION human log-prior."""
+    move_evals = human_move_logic.equalize_decided_endgame_evals(
+        board, move_evals, game_phase,
+    )
     priced = human_move_logic.price_repetitions(engine, board, move_evals)
 
     has_self_clock = bool(engine.input_info.get("self_clock_times"))

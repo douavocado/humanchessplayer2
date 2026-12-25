@@ -60,6 +60,8 @@ from common.constants import (
     SCRAMBLE_MOUSE_MAX_TIME, SAME_PIECE_STREAK_CP, MOUSE_DIST_CP_PER_SQ,
     SCRAMBLE_UNDO_CP_PENALTY, WIN_SCRAMBLE_MAX_TIME, WIN_PLAN_MIN_EVAL,
     WIN_CONVERSION_CP_SCALE,
+    DECIDED_ENDGAME_MIN_EVAL, DECIDED_ENDGAME_STILL_WINNING_EVAL,
+    DECIDED_ENDGAME_MAX_NON_KING_PIECES, WINNING_MATE_CAP,
 )
 
 
@@ -727,6 +729,45 @@ def cap_re_evaluation_optimism(re_evaluations_dic, full_evals,
         else:
             priced[move_uci] = value
     return priced, capped
+
+
+def equalize_decided_endgame_evals(board, move_evals, game_phase):
+    """Collapse the eval gaps among clearly winning moves in a simple endgame.
+
+    Only applies when the position is an endgame with at most
+    DECIDED_ENDGAME_MAX_NON_KING_PIECES non-king pieces and the best candidate
+    reaches DECIDED_ENDGAME_MIN_EVAL. Every candidate at or above
+    DECIDED_ENDGAME_STILL_WINNING_EVAL is raised to the best candidate's eval,
+    leaving the existing human prior, conversion-progress and safety terms to
+    pick among moves that all win. Candidates below that floor keep their
+    lower eval, so a move that drops the win still cannot win the tie-break.
+    Compressed forced-mate scores (>= WINNING_MATE_CAP) are left untouched so
+    M3+ ordering survives. Returns move_evals unchanged when the regime does
+    not apply.
+    """
+    if game_phase != "endgame" or not move_evals:
+        return move_evals
+    non_king_pieces = chess.popcount(int(board.occupied) & ~int(board.kings))
+    if non_king_pieces > DECIDED_ENDGAME_MAX_NON_KING_PIECES:
+        return move_evals
+    numeric = [v[0] for v in move_evals.values() if v[0] is not None]
+    if not numeric:
+        return move_evals
+    best = max(numeric)
+    if best < DECIDED_ENDGAME_MIN_EVAL or best >= WINNING_MATE_CAP:
+        return move_evals
+
+    floor = DECIDED_ENDGAME_STILL_WINNING_EVAL
+    equalized = {}
+    changed = False
+    for move_uci, value in move_evals.items():
+        eval_, depth_considered = value
+        if eval_ is not None and floor <= eval_ < best:
+            equalized[move_uci] = [best, depth_considered]
+            changed = True
+        else:
+            equalized[move_uci] = value
+    return equalized if changed else move_evals
 
 
 def price_repetitions(engine, board, move_evals, log=True):

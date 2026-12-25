@@ -507,6 +507,19 @@ PROGRESS_PAWN_ADVANCE_COEFF = 0.4
 # overriding a real tactical drop.
 HUMAN_PROGRESS_MIN_EVAL = 300
 HUMAN_PROGRESS_SCALE_CP = 15.0
+# --- Decided simple endgames (engine_components/human_move_logic.py) ---
+# Once an endgame is materially simple (few non-king pieces left) and the best
+# candidate is already clearly winning, centipawn gaps between winning moves
+# are not a meaningful preference. Worse, in the myopic tree a quiet king plan
+# can get only a shallow glance while a forcing liquidation is expanded deep,
+# so raw evals can choose a needless bishop/pawn sacrifice over keeping the
+# protected simple setup. Equalise candidates that are still clearly winning
+# to the best eval so the existing human prior / conversion-progress terms
+# choose among them; moves below the floor keep their lower eval, so a move
+# that actually drops the win still cannot win the tie-break.
+DECIDED_ENDGAME_MIN_EVAL = 500
+DECIDED_ENDGAME_STILL_WINNING_EVAL = 400
+DECIDED_ENDGAME_MAX_NON_KING_PIECES = 6
 # --- Repetition pricing (engine_components/human_move_logic.py:price_repetitions)
 # A candidate that would put a position on the board for the third time is
 # worth exactly a draw, whatever the material says, so it is priced at 0
