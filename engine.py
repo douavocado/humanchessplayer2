@@ -937,6 +937,17 @@ class Engine:
         """
         return premover.get_premove(self, board, side, takeback_only=takeback_only)
 
+    def get_follow_on_premove(self, board: chess.Board, info_dic: Optional[dict] = None,
+                              consecutive_count: int = 1,
+                              time_budget: Optional[float] = None) -> Optional[str]:
+        """Compute a follow-on premove while it is the opponent's turn after our
+        previous premove fired (fast, time-boxed path with no full analytics
+        recalculation)."""
+        return premover.get_follow_on_premove(
+            self, board, info_dic=info_dic, consecutive_count=consecutive_count,
+            time_budget=time_budget,
+        )
+
     def _own_time_or_none(self):
         """ Our latest clock reading, or None before the first update. """
         return ponderer.own_time_or_none(self)

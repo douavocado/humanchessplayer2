@@ -299,6 +299,20 @@ PREMOVE_RENDER_PLACEMENT = None
 # changing.
 PREMOVE_FRAME_LOGGED = False
 
+# Active queued premove state for consecutive (follow-on) premoves:
+# - QUEUED_PREMOVE_UCI: UCI of our currently queued premove awaiting opponent move.
+# - QUEUED_PREMOVE_BASE_BOARD_FEN: board placement (opponent to move) on which
+#   the premove was queued, so await_move can tell "still waiting on opponent"
+#   apart from "opponent moved and our premove fired".
+# - CONSECUTIVE_PREMOVE_COUNT: number of consecutive premoves that have fired
+#   in the current chain (reset whenever we play a normal turn).
+# - LAST_FOLLOWON_PREMOVE_EPD: prevents querying/casting a follow-on premove
+#   more than once for the same opponent-to-move position.
+QUEUED_PREMOVE_UCI = None
+QUEUED_PREMOVE_BASE_BOARD_FEN = None
+CONSECUTIVE_PREMOVE_COUNT = 0
+LAST_FOLLOWON_PREMOVE_EPD = None
+
 # A board crop whose bright-pixel share is below this is not a chessboard at
 # all - the browser is on a blank/loading page or another page/tab entirely.
 # Real chess.com/Lichess boards read 0.40-0.51 bright (half the squares are
@@ -577,7 +591,7 @@ def await_new_game(timeout=60, expected_time=None, stop_check=None, stop_check_i
 
 def set_game(starting_time):
     ''' Once client has found game, sets up game parameters. '''
-    global HOVER_SQUARE, GAME_INFO, LAST_KNOWN_SELF_RATING, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL, BOARD_NOT_VISIBLE
+    global HOVER_SQUARE, GAME_INFO, LAST_KNOWN_SELF_RATING, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL, BOARD_NOT_VISIBLE, QUEUED_PREMOVE_UCI, QUEUED_PREMOVE_BASE_BOARD_FEN, CONSECUTIVE_PREMOVE_COUNT, LAST_FOLLOWON_PREMOVE_EPD
     # POSITION_HISTORY is mutated in place (cleared, not rebound), so no global needed for it
 
     # resetting hover square
@@ -585,6 +599,10 @@ def set_game(starting_time):
     AWAITING_FRESH_SCAN = False
     BOARD_NOT_VISIBLE = False
     PREMOVE_RENDER_PLACEMENT = None
+    QUEUED_PREMOVE_UCI = None
+    QUEUED_PREMOVE_BASE_BOARD_FEN = None
+    CONSECUTIVE_PREMOVE_COUNT = 0
+    LAST_FOLLOWON_PREMOVE_EPD = None
     LAST_GAME_END_SIGNAL = None
     GAME_INFO["caps_lock_used"] = False
     GAME_INFO["bot_moves"] = 0
@@ -1537,6 +1555,131 @@ def check_game_end(arena=False):
         signal.describe(), debug_files)
     return True
 
+def _clear_queued_premove_state(reset_chain=True):
+    """Clear active queued-premove tracking (and optionally the chain counter)."""
+    global QUEUED_PREMOVE_UCI, QUEUED_PREMOVE_BASE_BOARD_FEN, CONSECUTIVE_PREMOVE_COUNT, LAST_FOLLOWON_PREMOVE_EPD
+    QUEUED_PREMOVE_UCI = None
+    QUEUED_PREMOVE_BASE_BOARD_FEN = None
+    if reset_chain:
+        CONSECUTIVE_PREMOVE_COUNT = 0
+        LAST_FOLLOWON_PREMOVE_EPD = None
+
+
+def _reconstruct_board_with_stack() -> chess.Board:
+    """Reconstruct the latest `DYNAMIC_INFO['fens'][-1]` board with the longest
+    legal suffix of `DYNAMIC_INFO['last_moves']` pushed onto `move_stack`."""
+    fens = DYNAMIC_INFO.get("fens") or []
+    moves = DYNAMIC_INFO.get("last_moves") or []
+    if not fens:
+        return chess.Board()
+    target_board = chess.Board(fens[-1])
+    if not moves or len(fens) < 2:
+        return target_board
+    target_placement = target_board.board_fen()
+    target_turn = target_board.turn
+    for start_fen in fens[:-1]:
+        for k in range(len(moves), 0, -1):
+            try:
+                walker = chess.Board(start_fen)
+                ok = True
+                for uci in moves[-k:]:
+                    mv = chess.Move.from_uci(uci)
+                    if mv not in walker.legal_moves:
+                        ok = False
+                        break
+                    walker.push(mv)
+                if ok and walker.board_fen() == target_placement and walker.turn == target_turn:
+                    return walker
+            except Exception:
+                continue
+    return target_board
+
+
+def _maybe_handle_fired_premove_and_chain() -> bool:
+    """Detect when our queued premove has just fired on the server (leaving it
+    immediately the opponent's turn again) and, when safe and appropriate,
+    cast a follow-on premove.
+
+    Returns True if a follow-on premove attempt was processed (so `await_move`
+    should loop straight back to a fresh full-image scan), else False.
+    """
+    global LOG, GAME_INFO, LAST_MOVE_SECS, CONSECUTIVE_PREMOVE_COUNT, LAST_FOLLOWON_PREMOVE_EPD
+
+    if QUEUED_PREMOVE_UCI is None or not DYNAMIC_INFO.get("fens"):
+        return False
+    if check_our_turn():
+        # Opponent's move invalidated/cancelled our premove and handed the turn
+        # to us; clear premove tracking and let run_game handle our turn.
+        _clear_queued_premove_state(reset_chain=True)
+        return False
+
+    curr_board = chess.Board(DYNAMIC_INFO["fens"][-1])
+    curr_placement = curr_board.board_fen()
+    if QUEUED_PREMOVE_BASE_BOARD_FEN is not None and curr_placement == QUEUED_PREMOVE_BASE_BOARD_FEN:
+        # Still sitting on the exact opponent-to-move position where we queued
+        # the premove -- waiting for opponent's move.
+        return False
+
+    # The board has advanced past QUEUED_PREMOVE_BASE_BOARD_FEN while remaining
+    # the opponent's turn: verify our queued premove actually fired as the
+    # latest linked move.
+    fired_uci = QUEUED_PREMOVE_UCI
+    last_moves = DYNAMIC_INFO.get("last_moves") or []
+    premove_fired = bool(last_moves and last_moves[-1] == fired_uci)
+    _clear_queued_premove_state(reset_chain=not premove_fired)
+
+    if not premove_fired:
+        LOG += f"Queued premove {fired_uci} cleared without matching last move ({last_moves[-2:] if last_moves else []}); not chaining. \n"
+        return False
+
+    CONSECUTIVE_PREMOVE_COUNT += 1
+    GAME_INFO["bot_moves"] = GAME_INFO.get("bot_moves", 0) + 1
+    LAST_MOVE_SECS = 0.1
+    _sync_position_history()
+    LOG += f"Detected queued premove {fired_uci} fired (consecutive chain #{CONSECUTIVE_PREMOVE_COUNT}). \n"
+
+    if curr_board.outcome() is not None or is_capslock_on():
+        return True
+
+    epd = _repetition_key(curr_board)
+    if epd == LAST_FOLLOWON_PREMOVE_EPD:
+        return False
+    LAST_FOLLOWON_PREMOVE_EPD = epd
+
+    follow_fn = getattr(ENGINE, "get_follow_on_premove", None)
+    if not callable(follow_fn):
+        return True
+
+    info_dic = DYNAMIC_INFO.copy()
+    info_dic["position_counts"] = position_counts()
+    info_dic["side"] = GAME_INFO.get("playing_side")
+    info_dic["self_initial_time"] = GAME_INFO.get("self_initial_time")
+    info_dic["opp_initial_time"] = GAME_INFO.get("opp_initial_time")
+    info_dic["base_initial_time"] = (
+        GAME_INFO.get("base_initial_time") or GAME_INFO.get("self_initial_time")
+    )
+    info_dic["opp_rating"] = GAME_INFO.get("opp_rating")
+    info_dic["self_rating"] = GAME_INFO.get("self_rating")
+    info_dic["prev_move_secs"] = LAST_MOVE_SECS
+
+    board_with_stack = _reconstruct_board_with_stack()
+    try:
+        next_premove = follow_fn(
+            board_with_stack,
+            info_dic=info_dic,
+            consecutive_count=CONSECUTIVE_PREMOVE_COUNT,
+        )
+    except Exception as e:
+        LOG += f"WARNING: get_follow_on_premove failed ({e}); skipping follow-on premove. \n"
+        return True
+
+    if next_premove:
+        LOG += f"Casting follow-on premove #{CONSECUTIVE_PREMOVE_COUNT + 1}: {next_premove} on {curr_placement}. \n"
+        make_premove(next_premove, expected_board_fen=curr_placement)
+        write_log()
+    return True
+
+
 def await_move(arena=False):
     ''' The main update step for the lichess client. We do not scrape any information
         at all, because this can be detected and banned quite quickly.
@@ -1568,12 +1711,19 @@ def await_move(arena=False):
         # scanning: a valid scan clears the flag whether it shows the
         # advanced position (not our turn) or an unchanged one (retry).
         if check_our_turn() == True and not AWAITING_FRESH_SCAN:
+            _clear_queued_premove_state(reset_chain=True)
             return True
+
+        # If we had a premove queued and the board just advanced (opponent moved
+        # + our premove fired automatically, leaving it opponent's turn again),
+        # consider casting a follow-on premove immediately before waiting.
+        if not AWAITING_FRESH_SCAN and _maybe_handle_fired_premove_and_chain():
+            continue
         
         # In the meantime check for updates via screenshot method. The amount of time we
         # shall spend doing this will be enough so we can scrape again after
         tries = 0
-        tries_cap = 5 # some positive number to start with
+        tries_cap = 2 if QUEUED_PREMOVE_UCI is not None else 5
         while tries < tries_cap:
             # start_time = time.time()
             if GAME_INFO["playing_side"] == chess.WHITE:
@@ -1621,12 +1771,14 @@ def await_move(arena=False):
                     # move_change can report our own just-completed move).
                     update_dynamic_info_from_screenshot(move1)
                     if check_our_turn():
+                        _clear_queued_premove_state(reset_chain=True)
                         return True
                     break
                 elif move2 in last_board.legal_moves:
                     # then we have truly found a move update
                     update_dynamic_info_from_screenshot(move2)
                     if check_our_turn():
+                        _clear_queued_premove_state(reset_chain=True)
                         return True
                     break
             
@@ -1638,8 +1790,9 @@ def await_move(arena=False):
             # tries_cap = SCRAPE_EVERY // one_loop_time
             tries += 1
         
-        # hover mouse
-        if DYNAMIC_INFO["self_clock_times"][-1] > 15:
+        # hover mouse (never displace cursor while a premove is queued, keeping
+        # the cursor parked near our premoved piece for fast follow-on chaining)
+        if DYNAMIC_INFO["self_clock_times"][-1] > 15 and QUEUED_PREMOVE_UCI is None:
             if HOVER_SQUARE is None:
                 if np.random.random() < 0.9:
                     hover(duration=np.random.random()/5)
@@ -1824,12 +1977,114 @@ def _verify_move_registered(move_uci: str, timeout: float = 0.5):
     return False
 
 
+def make_premove(premove_uci: str, expected_board_fen: str) -> bool:
+    """Cast a standalone follow-on premove while it is the opponent's turn.
+
+    Boundary-race safeguards:
+      1) Fast pre-flight board capture verifies the on-screen board placement
+         still matches `expected_board_fen` (and has not already flipped to our
+         turn) right before moving the mouse; aborts cleanly with zero clicks
+         if the opponent already moved.
+      2) Uses an atomic `drag_mouse` gesture rather than two separate square
+         clicks so an opponent move arriving mid-gesture never leaves the
+         destination square half-selected.
+    """
+    global LOG, HOVER_SQUARE, PREMOVE_RENDER_PLACEMENT, QUEUED_PREMOVE_UCI, QUEUED_PREMOVE_BASE_BOARD_FEN
+
+    if not premove_uci or not expected_board_fen:
+        return False
+    if is_capslock_on():
+        LOG += f"Tried to make follow-on premove {premove_uci}, but caps lock is on. \n"
+        return False
+
+    bottom = "w" if GAME_INFO["playing_side"] == chess.WHITE else "b"
+    try:
+        board_img = capture_board()
+        if _board_is_blank(board_img):
+            LOG += f"Aborting follow-on premove {premove_uci}: board blank on pre-flight check. \n"
+            return False
+        fen_now = get_fen_from_image(board_img, bottom=bottom, fast_mode=True)
+        if scraped_fen_sanity_issues(fen_now):
+            LOG += f"Aborting follow-on premove {premove_uci}: transient/insane frame on pre-flight check. \n"
+            return False
+        board_now = chess.Board(fen_now)
+        if board_now.board_fen() != expected_board_fen:
+            LOG += (
+                f"Aborting follow-on premove {premove_uci}: opponent already moved before gesture "
+                f"(expected {expected_board_fen}, saw {board_now.board_fen()}). \n"
+            )
+            return False
+        turn_ok = check_turn_from_last_moved(fen_now, board_img, bottom)
+        if turn_ok is not None:
+            live_turn = board_now.turn if turn_ok else (not board_now.turn)
+            if live_turn == GAME_INFO["playing_side"]:
+                LOG += f"Aborting follow-on premove {premove_uci}: turn already flipped to us. \n"
+                return False
+    except Exception as e:
+        LOG += f"Aborting follow-on premove {premove_uci}: pre-flight check raised {e}. \n"
+        return False
+
+    expected_render = None
+    if SITE.renders_premoves_on_board and DYNAMIC_INFO.get("fens"):
+        expected_render = premove_render_placement(
+            DYNAMIC_INFO["fens"][-1], None, premove_uci
+        )
+
+    from_x, from_y, to_x, to_y = find_clicks(premove_uci)
+    pm_start = time.time()
+    successful = drag_mouse(from_x, from_y, to_x, to_y, tolerance=0.12 * STEP)
+    pm_ms = (time.time() - pm_start) * 1000
+    if not successful:
+        LOG += f"Tried to drag follow-on premove {premove_uci}, but made mouse slip. \n"
+        return False
+
+    time.sleep(DRAG_MOVE_DELAY)
+
+    # On sites that draw the queued premove, confirm the board actually shows
+    # it before declaring state armed. If the click was rejected (or opened a
+    # promotion chooser instead of queueing), clear state so the scan loop
+    # never assumes a premove is pending when it is not.
+    if SITE.renders_premoves_on_board:
+        queued_ok = None
+        try:
+            check_img = capture_board()
+            if not _board_is_blank(check_img):
+                queued_ok = premove_is_pending(check_img)
+                if not queued_ok and expected_render is not None:
+                    try:
+                        fen_after = get_fen_from_image(check_img, bottom=bottom, fast_mode=True)
+                        if chess.Board(fen_after).board_fen() == expected_render:
+                            queued_ok = True
+                    except Exception:
+                        pass
+        except Exception:
+            queued_ok = None
+        if queued_ok is False:
+            LOG += (
+                f"Follow-on premove {premove_uci} not shown as queued on the board; "
+                "clearing queued state. \n"
+            )
+            QUEUED_PREMOVE_UCI = None
+            QUEUED_PREMOVE_BASE_BOARD_FEN = None
+            PREMOVE_RENDER_PLACEMENT = None
+            HOVER_SQUARE = None
+            return False
+
+    QUEUED_PREMOVE_UCI = premove_uci
+    QUEUED_PREMOVE_BASE_BOARD_FEN = expected_board_fen
+    if expected_render is not None:
+        PREMOVE_RENDER_PLACEMENT = expected_render
+    HOVER_SQUARE = None
+    LOG += f"[PERF] Follow-on premove {premove_uci} cast in {pm_ms:.0f}ms\n"
+    return True
+
+
 def make_move(move_uci:str, premove:str=None):
     """ Executes mouse clicks for the moves.
 
         Returns True if clicks were made successfully, else returns False
     """
-    global LOG, HOVER_SQUARE, MOVE_TIMING, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT
+    global LOG, HOVER_SQUARE, MOVE_TIMING, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, QUEUED_PREMOVE_UCI, QUEUED_PREMOVE_BASE_BOARD_FEN, CONSECUTIVE_PREMOVE_COUNT, LAST_FOLLOWON_PREMOVE_EPD
 
     move_start_time = time.time()
     
@@ -1888,6 +2143,19 @@ def make_move(move_uci:str, premove:str=None):
         HOVER_SQUARE = None
         return False
 
+    # Reset previous premove chain state as we are playing a live move on our turn.
+    _clear_queued_premove_state(reset_chain=True)
+    post_move_board_fen = None
+    if DYNAMIC_INFO.get("fens"):
+        try:
+            _b_after = chess.Board(DYNAMIC_INFO["fens"][-1])
+            _mv_obj = chess.Move.from_uci(move_uci)
+            if _mv_obj in _b_after.legal_moves:
+                _b_after.push(_mv_obj)
+                post_move_board_fen = _b_after.board_fen()
+        except Exception:
+            post_move_board_fen = None
+
     # If there is a premove
     premove_time = 0
     if premove is not None:
@@ -1907,6 +2175,8 @@ def make_move(move_uci:str, premove:str=None):
         premove_time = (time.time() - premove_start) * 1000
         if successful:
             LOG += "Made clicks for the premove {} \n".format(premove)
+            QUEUED_PREMOVE_UCI = premove
+            QUEUED_PREMOVE_BASE_BOARD_FEN = post_move_board_fen
             # Remember what the site will now be drawing, so a scan can tell
             # our own unconfirmed premove apart from a real position.
             if SITE.renders_premoves_on_board and DYNAMIC_INFO["fens"]:
@@ -2667,7 +2937,8 @@ def run_game(arena=False):
             # We made clicks for the move successfully
             GAME_INFO["bot_moves"] = GAME_INFO.get("bot_moves", 0) + 1
             LOG += "Made moves and/or premoves successfully. \n"
-            time.sleep(0.1)
+            if own_time >= 15:
+                time.sleep(0.1)
         else:
             LOG += "Didn't make move successfully, trying one more time. \n"
             time.sleep(0.1)

@@ -1191,7 +1191,8 @@ def _turn_from_premove_marks(board, board_img, detected_moved, bottom):
     board's turn is already right, False if it must be flipped, None if the
     premove marks say nothing either.
     """
-    premove_squares = [s for s in detect_premove_squares(board_img)
+    all_premove_squares = detect_premove_squares(board_img)
+    premove_squares = [s for s in all_premove_squares
                        if s not in detected_moved]
     if not premove_squares:
         return None
@@ -1201,15 +1202,26 @@ def _turn_from_premove_marks(board, board_img, detected_moved, bottom):
         return True
     elif colour_count > 0:
         return False
+    # A capture premove whose origin holds our piece and whose target holds an
+    # opponent piece (with no visible last-move highlight left uncovered) sums
+    # to colour_count == 0. Since premove overlays only appear on our screen
+    # while we (`bottom`) are waiting on the opponent's move, >= 2 premove
+    # squares unambiguously means it is the opponent's turn.
+    if len(all_premove_squares) >= 2:
+        expected_turn = chess.BLACK if bottom == "w" else chess.WHITE
+        return board.turn == expected_turn
     return None
 
 
 def check_turn_from_last_moved(fen, board_img, bottom):
     detected_moved = detect_last_move_from_img(board_img)
-    if len(detected_moved) == 0:
-        return chess.Board(fen).turn == chess.WHITE # didn't detect any new moves. Can only assume it's white turn from opening position
-
     board = chess.Board(fen)
+    if len(detected_moved) == 0:
+        if board_img is not None:
+            pm_turn = _turn_from_premove_marks(board, board_img, detected_moved, bottom)
+            if pm_turn is not None:
+                return pm_turn
+        return board.turn == chess.WHITE # didn't detect any new moves. Can only assume it's white turn from opening position
     test_turn = board.turn
     colour_count = _mover_colour_count(board, detected_moved, bottom)
     if colour_count == 0:

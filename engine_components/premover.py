@@ -31,6 +31,8 @@ engine.scramble_veto_p (gated on this game's scramble_skill, not a flat
 constant -- a panicky game must still occasionally queue an unsafe premove,
 see its own comment below) was the precedent this generalises.
 """
+import time
+
 import chess
 import chess.engine
 import numpy as np
@@ -39,23 +41,38 @@ from common.board_information import (
     PIECE_VALS,
     calculate_threatened_levels,
     check_best_takeback_exists,
+    designated_lead_passer,
     phase_of_game,
 )
-from common.constants import FLAG_RACE_TIME
+from common.constants import (
+    FLAG_RACE_TIME,
+    FOLLOW_ON_PREMOVE_MAX_BUDGET,
+    FOLLOW_ON_PREMOVE_MIN_CLOCK,
+    MAX_CONSECUTIVE_PREMOVES,
+    SCRAMBLE_MOUSE_MAX_TIME,
+    TAKEBACK_PREMOVE_MIN_SEARCH_PROB,
+    WIN_SCRAMBLE_MAX_TIME,
+)
 from common.search_constants import PREMOVE_SCAN_MULTIPV
-from common.utils import check_safe_premove
-from engine_components import opening_book
+from common.utils import check_safe_premove, scraped_fen_sanity_issues
+from engine_components import opening_book, state
+
+
+# Maximum material deficit (victim - attacker) for an opponent capture to be
+# considered plausible enough to premove a recapture against. 0.6 allows equal
+# trades including Bishop-takes-Knight (3 - 3.5 = -0.5) while rejecting absurd
+# blunder captures like Queen/Rook/Knight taking a defended pawn or cheaper piece.
+TAKEBACK_MAX_OPP_MATERIAL_LOSS = 0.6
 
 
 def _takeback_capture_candidates(board, side):
-    """Opponent captures that leave us a legal recapture on the capture square.
+    """Plausible opponent captures that leave us a legal recapture on the target square.
 
-    Widened from the old ``victim_value - attacker_value > -0.6`` filter,
-    which skipped any opponent capture where the moving piece was worth more
-    than the captured piece (Nxe4 or Rxa2 for a defended pawn, etc). Any
-    capture with a legal recapture is a candidate; sorted so the captures
-    most attractive to the opponent are checked first. A capture with no
-    legal recapture is skipped before spending a Stockfish probe.
+    Filters out absurd blunder captures where the opponent captures a strictly
+    cheaper defended piece (``to_value - from_value <= -0.6``), such as Qxg3 or
+    Qxc3 taking a defended pawn/bishop. Remaining captures with a legal
+    recapture are sorted so the captures most attractive to the opponent are
+    checked first.
     """
     out: list[tuple[float, float, chess.Move]] = []
     for move_obj in board.legal_moves:
@@ -67,19 +84,142 @@ def _takeback_capture_candidates(board, side):
             # En-passant target is empty on the board; is_takeback() also
             # ignores it, so it cannot produce a takeback premove.
             continue
+        attacker = board.piece_type_at(move_obj.from_square)
+        from_value = PIECE_VALS.get(attacker, 0)
+        to_value = PIECE_VALS.get(victim, 0)
+        if to_value - from_value <= -TAKEBACK_MAX_OPP_MATERIAL_LOSS:
+            continue
         probe = board.copy()
         probe.push(move_obj)
         if not any(m.to_square == target for m in probe.legal_moves):
             continue
-        attacker = board.piece_type_at(move_obj.from_square)
-        from_value = PIECE_VALS.get(attacker, 0)
-        to_value = PIECE_VALS.get(victim, 0)
         out.append((to_value - from_value, to_value, move_obj))
     out.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [item[2] for item in out]
 
 
-def get_premove(engine, board, side, takeback_only=False):
+def _ep_vacates_square(board, target, premove_move):
+    """Return True if an opponent en-passant capture vacates ``target`` and leaves ``premove_move`` legal."""
+    if not board.has_legal_en_passant():
+        return False
+    for move_obj in board.legal_moves:
+        if not board.is_en_passant(move_obj):
+            continue
+        captured_sq = chess.square(
+            chess.square_file(move_obj.to_square),
+            chess.square_rank(move_obj.from_square),
+        )
+        if captured_sq != target:
+            continue
+        probe = board.copy()
+        probe.push(move_obj)
+        if premove_move in probe.legal_moves:
+            return True
+    return False
+
+
+def _deadline_expired(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _analysis_limit(deadline: float | None, time_cap: float = 0.02) -> chess.engine.Limit | None:
+    """Return a Stockfish limit respecting an optional wall-clock deadline.
+    Returns None when the deadline has already expired."""
+    time_limit = time_cap
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            return None
+        time_limit = min(time_cap, max(0.001, remaining))
+    return chess.engine.Limit(depth=8, time=time_limit)
+
+
+def _find_takeback_premove(engine, board, side, deadline: float | None = None):
+    """Find a safe, plausible takeback premove on ``board``.
+
+    Candidates are grouped by target square so that if the opponent has
+    multiple plausible captures onto the same square (e.g. ``bxc3`` and
+    ``Qxc3``), we never queue a recapture that only works against a less
+    attractive capture and blunders against the more attractive one.
+    """
+    candidates = _takeback_capture_candidates(board, side)
+    by_target: dict[int, list[chess.Move]] = {}
+    target_order: list[int] = []
+    for move_obj in candidates:
+        sq = move_obj.to_square
+        if sq not in by_target:
+            by_target[sq] = []
+            target_order.append(sq)
+        by_target[sq].append(move_obj)
+
+    for target in target_order:
+        if _deadline_expired(deadline):
+            return None
+        caps = by_target[target]
+        primary_cap = caps[0]
+        exists, takeback_move_uci = check_best_takeback_exists(
+            board.copy(), primary_cap.uci(), engine=engine.stockfish_engine
+        )
+        if not exists or takeback_move_uci is None:
+            # If the most attractive capture on this square does not warrant
+            # an immediate recapture, do not fall through to a less attractive
+            # capture on the same square (the premove would still fire if the
+            # opponent played primary_cap).
+            continue
+
+        premove_move = chess.Move.from_uci(takeback_move_uci)
+        if _ep_vacates_square(board, target, premove_move):
+            continue
+
+        safe_for_all = True
+        for other_cap in caps[1:]:
+            if _deadline_expired(deadline):
+                return None
+            probe = board.copy()
+            probe.push(other_cap)
+            if premove_move not in probe.legal_moves:
+                continue
+            other_exists, other_uci = check_best_takeback_exists(
+                board.copy(), other_cap.uci(), engine=engine.stockfish_engine
+            )
+            if not other_exists or other_uci != takeback_move_uci:
+                safe_for_all = False
+                break
+
+        if safe_for_all:
+            return takeback_move_uci
+    return None
+
+
+def _our_last_move_uci_on_opp_turn(engine, board: chess.Board, side: bool) -> str | None:
+    """Return our own most recent move UCI when `board.turn != side`."""
+    if board.move_stack:
+        return board.move_stack[-1].uci()
+    input_info = getattr(engine, "input_info", None) or {}
+    last_moves = input_info.get("last_moves") or []
+    if last_moves:
+        try:
+            cand = chess.Move.from_uci(last_moves[-1])
+            if board.color_at(cand.to_square) == side:
+                return last_moves[-1]
+        except ValueError:
+            pass
+    return None
+
+
+def _effective_premove_sf(engine) -> float:
+    """Per-game premove propensity multiplier including Elo confidence scaling."""
+    premove_sf = engine.game_premove_sf if engine.game_premove_sf is not None else 1.0
+    input_info = getattr(engine, "input_info", None) or {}
+    opp_rating = input_info.get("opp_rating")
+    self_rating = input_info.get("self_rating")
+    if opp_rating is not None and self_rating is not None and self_rating > 0:
+        rating_ratio = (self_rating - opp_rating) / self_rating
+        premove_sf *= 1 + np.tanh(2 * rating_ratio)
+    return float(premove_sf)
+
+
+def get_premove(engine, board, side, takeback_only=False, deadline: float | None = None):
     """ Given a position which is not our turn, using only computer evaluations return
         a premove which we may make. The nature of this function is so that it
         may be called to spot immediate takebacks, and also be used in last second
@@ -88,22 +228,23 @@ def get_premove(engine, board, side, takeback_only=False):
         If takeback_only is True, then we only return a premove if we found a
         takeback premove, otherwise we return None.
 
+        `deadline` is an optional time.monotonic() cutoff used by the follow-on
+        premove path so the search cannot block the scan loop on a low clock.
+
         Returns a move_uci string.
     """
     # First check that the position given is indeed not our turn
     assert board.turn != side
+    if _deadline_expired(deadline):
+        return None
 
     # Next check for takeback premoves
     # We define takebacks here to be moves that the opposition can make that
     # capture material, and it is in our best interest to capture back.
-    for move_obj in _takeback_capture_candidates(board, side):
-        exists, takeback_move_uci = check_best_takeback_exists(
-            board.copy(), move_obj.uci(), engine=engine.stockfish_engine)
-        if exists == True:
-            # then we have a best takeback
-            premove_uci = takeback_move_uci
-            engine.log += "Detected and returning takeback premove: {}. \n".format(premove_uci)
-            return premove_uci
+    premove_uci = _find_takeback_premove(engine, board, side, deadline=deadline)
+    if premove_uci is not None:
+        engine.log += "Detected and returning takeback premove: {}. \n".format(premove_uci)
+        return premove_uci
 
     if takeback_only == True: # if we are only looking for takeback premoves
         return None
@@ -111,10 +252,16 @@ def get_premove(engine, board, side, takeback_only=False):
     # If no takebacks, then use computer moves to determine best premove to make.
     # We pretend opponent makes top engine move, and we respond using get_stockfish_move
     # perform analysis on current position
-    analysis = engine.stockfish_engine.analyse(board, limit=chess.engine.Limit(depth=8, time=0.02))
+    first_limit = _analysis_limit(deadline)
+    if first_limit is None:
+        return None
+    analysis = engine.stockfish_engine.analyse(board, limit=first_limit)
+    if "pv" not in analysis or not analysis["pv"]:
+        return None
     opp_best_move_obj = analysis["pv"][0]
     dummy_board = board.copy()
     dummy_board.push(opp_best_move_obj)
+    our_last_move_uci = _our_last_move_uci_on_opp_turn(engine, board, side)
     candidate_premove = None
     # if we are in the opening, then check whether we could respond with opening database move
     game_phase = phase_of_game(dummy_board)
@@ -132,35 +279,65 @@ def get_premove(engine, board, side, takeback_only=False):
         else:
             engine.log += "Even though opening phase, did not find matching position in opening database. Resorting to stockfish premove. \n"
     if candidate_premove is None: # didn't find opening book premove
-        next_analysis = engine.stockfish_engine.analyse(dummy_board, limit=chess.engine.Limit(depth=8, time=0.02), multipv=PREMOVE_SCAN_MULTIPV)
+        second_limit = _analysis_limit(deadline)
+        if second_limit is None:
+            return None
+        next_analysis = engine.stockfish_engine.analyse(dummy_board, limit=second_limit, multipv=PREMOVE_SCAN_MULTIPV)
         if isinstance(next_analysis, dict):
             next_analysis = [next_analysis]
         # now use get_stockfish move on this position
         # Of course, we can only get a stockfish move if the game is not over
         if dummy_board.outcome() is None:
-            candidate_premove = engine.get_stockfish_move(board=dummy_board, analysis=next_analysis, last_move_uci=opp_best_move_obj.uci(), log=False)
+            if _deadline_expired(deadline):
+                return None
+            candidate_premove = engine.get_stockfish_move(
+                board=dummy_board,
+                analysis=next_analysis,
+                last_move_uci=our_last_move_uci,
+                log=False,
+            )
             engine.log += "Detected premove from stockfish evals: {} \n".format(candidate_premove)
         else:
             # game is over
             engine.log += "Cannot get premove for position {} as it is game over. \n".format(dummy_board.fen())
             return None
 
-    # Now that we have found our premove, we have to do some extra checks to make sure it is a human
-    # premove. for example, a human wouldn't premove a piece into a square which would be enpris
-    dummy_board_2 = board.copy()
-    dummy_board_2.turn = side # pretend it is our turn in this situation
+    if candidate_premove is None:
+        return None
     move_obj = chess.Move.from_uci(candidate_premove)
-    piece_at = dummy_board_2.piece_type_at(move_obj.to_square)
-    colour_at = dummy_board_2.color_at(move_obj.to_square)
-    if colour_at == side: # if we are just premoving a takeback
-        return candidate_premove
-    elif piece_at is None:
-        piece_val_at = 0
-    else:
-        piece_val_at = PIECE_VALS[piece_at]
-    dummy_board_2.push(move_obj)
-    if calculate_threatened_levels(move_obj.to_square, dummy_board_2) - piece_val_at > 0.6:
-        # premove moves to be enpris
+    # Online chess UIs auto-queen drag/click premoves (verified on both sites);
+    # filter out underpromotions since the click layer never opens a chooser.
+    if move_obj.promotion not in (None, chess.QUEEN):
+        engine.log += "Filtering out underpromotion premove {}. \n".format(candidate_premove)
+        return None
+
+    # All safe takeback premoves were already checked at the top of get_premove.
+    # If candidate_premove lands on a square currently occupied by our own piece,
+    # it is an unapproved recapture that _find_takeback_premove rejected.
+    if board.color_at(move_obj.to_square) == side:
+        engine.log += "Filtering out unapproved recapture premove {}. \n".format(candidate_premove)
+        return None
+
+    # Check destination SEE safety on dummy_board (after opponent's predicted move)
+    cap_on_dummy = dummy_board.piece_type_at(move_obj.to_square)
+    cap_val_dummy = PIECE_VALS.get(cap_on_dummy, 1 if dummy_board.is_en_passant(move_obj) else 0)
+    after_dummy = dummy_board.copy(stack=False)
+    after_dummy.push(move_obj)
+    en_pris = (calculate_threatened_levels(move_obj.to_square, after_dummy) - cap_val_dummy > 0.6)
+
+    # Also check static SEE on the current board (when we haven't just given check
+    # and the move is pseudo-legal on a flipped-turn board without capturing a king).
+    if not en_pris and not board.is_check() and board.piece_type_at(move_obj.to_square) != chess.KING:
+        dummy_board_2 = board.copy(stack=False)
+        dummy_board_2.turn = side
+        if move_obj in dummy_board_2.legal_moves:
+            piece_at_2 = dummy_board_2.piece_type_at(move_obj.to_square)
+            piece_val_2 = PIECE_VALS.get(piece_at_2, 0)
+            dummy_board_2.push(move_obj)
+            if calculate_threatened_levels(move_obj.to_square, dummy_board_2) - piece_val_2 > 0.6:
+                en_pris = True
+
+    if en_pris:
         engine.log += "Premove {} moves to an enpris square, filtering the premove out. \n".format(dummy_board.san(move_obj))
         premove_uci = None
     else:
@@ -174,15 +351,14 @@ def get_premove(engine, board, side, takeback_only=False):
         elif engine._own_time_or_none() is not None and engine._own_time_or_none() < FLAG_RACE_TIME \
                 and np.random.random() < engine.scramble_veto_p:
             # In a flag race a queued premove fires on the server
-            # unconditionally, so unsafe ones are a main source of
-            # instant blunders (measured: bot emt-0 TP blunder rate
-            # 0.136 vs human 0.072 -- humans' scramble premoves are
-            # instinct-safe takebacks and king steps). Vet like the
-            # opening branch, but gated on this game's scramble skill:
-            # unconditional vetting collapsed the catastrophe tail
-            # (endgame ACPL std ratio fell to 0.37x) -- a panicky game
-            # must still queue the occasional howler. Takeback premoves
-            # returned earlier are deliberately exempt.
+            # unconditionally, so unsafe ones are a main source of instant
+            # blunders (measured: bot emt-0 TP blunder rate 0.136 vs human
+            # 0.072 -- humans' scramble premoves are instinct-safe takebacks
+            # and king steps). Vet like the opening branch, but gated on this
+            # game's scramble skill: unconditional vetting collapsed the
+            # catastrophe tail (endgame ACPL std ratio fell to 0.37x) -- a
+            # panicky game must still queue the occasional howler. Takeback
+            # premoves returned earlier are deliberately exempt.
             if check_safe_premove(board, candidate_premove) == True:
                 premove_uci = candidate_premove
             else:
@@ -199,3 +375,146 @@ def get_premove(engine, board, side, takeback_only=False):
         else:
             premove_uci = candidate_premove
     return premove_uci
+
+
+def _sync_follow_on_info(engine, info_dic: dict | None) -> None:
+    """Lightweight sync of `engine.input_info` during opponent's turn after a
+    premove fires, without calling `calculate_analytics()` (which asserts
+    `board.turn == side` and runs a depth-12 sharpness scan)."""
+    if not info_dic:
+        return
+    for key in ("fens", "last_moves", "self_clock_times", "opp_clock_times", "position_counts"):
+        if key in info_dic and info_dic[key] is not None:
+            val = info_dic[key]
+            engine.input_info[key] = list(val) if isinstance(val, list) else dict(val) if isinstance(val, dict) else val
+    fens_now = list(info_dic.get("fens") or [])
+    fh = info_dic.get("fens_history")
+    if fh and fens_now and fh[-1] == fens_now[-1]:
+        chain = list(fh)
+    elif fens_now:
+        chain = state._splice_fen_window(getattr(engine, "_fen_history", []) or [], fens_now)
+    else:
+        chain = None
+    if chain is not None:
+        engine._fen_history = chain[-state.FEN_HISTORY_CAP:]
+
+
+def get_follow_on_premove(
+    engine,
+    board: chess.Board,
+    info_dic: dict | None = None,
+    consecutive_count: int = 1,
+    time_budget: float | None = None,
+) -> str | None:
+    """Compute a follow-on premove while it is the opponent's turn immediately
+    after our previous premove fired.
+
+    The search is time-boxed by `time_budget` (default derived from our clock,
+    capped by FOLLOW_ON_PREMOVE_MAX_BUDGET) because it runs synchronously
+    inside await_move's scan loop. Below FOLLOW_ON_PREMOVE_MIN_CLOCK the
+    search is skipped so a follow-on premove can never outlast our flag.
+
+    Strictly safety-vetted so consecutive premoves chain cleanly in:
+      1) Plausible recapture chains (takebacks),
+      2) Bullet opening-book sequences,
+      3) Time-scramble / winning-conversion chains (marching a passed pawn to
+         promotion, stepping the king forward in endgames, or low-clock scrambles).
+    """
+    _sync_follow_on_info(engine, info_dic)
+    side = engine.input_info.get("side")
+    if side is None or board.turn == side or board.outcome() is not None:
+        return None
+    if consecutive_count > MAX_CONSECUTIVE_PREMOVES:
+        engine.log += f"Reached max consecutive premoves ({MAX_CONSECUTIVE_PREMOVES}); pausing chain. \n"
+        return None
+    if scraped_fen_sanity_issues(board, turn_reliable=True):
+        return None
+
+    self_clocks = engine.input_info.get("self_clock_times") or []
+    raw_own_time = float(self_clocks[-1]) if self_clocks else 30.0
+    if raw_own_time < FOLLOW_ON_PREMOVE_MIN_CLOCK:
+        engine.log += (
+            f"Follow-on premove skipped: own clock {raw_own_time:.2f}s below "
+            f"{FOLLOW_ON_PREMOVE_MIN_CLOCK:.2f}s threshold. \n"
+        )
+        return None
+    own_time = max(raw_own_time, 1.0)
+    if time_budget is None:
+        time_budget = min(
+            FOLLOW_ON_PREMOVE_MAX_BUDGET,
+            max(0.015, 0.15 * max(raw_own_time, 0.1)),
+        )
+    deadline = time.monotonic() + max(0.0, float(time_budget))
+
+    premove_sf = _effective_premove_sf(engine)
+
+    # 1. Always check safe plausible takeback chains first (fast & high value).
+    if np.random.random() < max(min(premove_sf, 0.98), TAKEBACK_PREMOVE_MIN_SEARCH_PROB):
+        tb_pm = _find_takeback_premove(engine, board, side, deadline=deadline)
+        if tb_pm is not None:
+            engine.log += f"Follow-on takeback premove (#{consecutive_count}): {tb_pm}. \n"
+            return tb_pm
+
+    self_initial_time = float(engine.input_info.get("self_initial_time") or 60.0)
+    game_phase = phase_of_game(board)
+
+    # 2. Bullet opening-book premove chain.
+    if (
+        not _deadline_expired(deadline)
+        and self_initial_time <= 60.0
+        and game_phase == "opening"
+        and consecutive_count <= 3
+    ):
+        if np.random.random() < min(0.45 * premove_sf, 0.92):
+            book_pm = opening_book.book_premove(engine, board)
+            if book_pm is not None and check_safe_premove(board, book_pm[0]):
+                engine.log += f"Follow-on opening book premove (#{consecutive_count}): {book_pm[0]}. \n"
+                return book_pm[0]
+
+    # 3. Time-scramble & winning-conversion premove chain (passed-pawn promotion
+    #    ladders, endgame king marches, flag-race scrambles).
+    in_scramble_window = (
+        own_time < SCRAMBLE_MOUSE_MAX_TIME
+        or (engine.mood == "hurry" and own_time < WIN_SCRAMBLE_MAX_TIME)
+    )
+    if not in_scramble_window:
+        return None
+    if _deadline_expired(deadline):
+        engine.log += "Follow-on premove search budget exhausted before scramble search. \n"
+        return None
+
+    our_last_uci = _our_last_move_uci_on_opp_turn(engine, board, side)
+    cursor_sq = None
+    if our_last_uci:
+        try:
+            cursor_sq = chess.Move.from_uci(our_last_uci).to_square
+        except ValueError:
+            cursor_sq = None
+    lead_passer = designated_lead_passer(board, side, cursor_sq=cursor_sq)
+
+    base_prob = (0.35 * self_initial_time) / (own_time + 0.35 * self_initial_time)
+    if lead_passer is not None and own_time <= SCRAMBLE_MOUSE_MAX_TIME:
+        # Marching a passed pawn under low time is the signature human
+        # consecutive-premove scenario: keep chain probability high.
+        chain_prob = max(base_prob, 0.80) * (0.94 ** max(0, consecutive_count - 1))
+    elif game_phase == "endgame" and own_time <= 12.0:
+        chain_prob = max(base_prob, 0.68) * (0.92 ** max(0, consecutive_count - 1))
+    else:
+        chain_prob = base_prob * (0.86 ** max(0, consecutive_count - 1))
+
+    if np.random.random() >= min(chain_prob * premove_sf, 0.96):
+        return None
+    if _deadline_expired(deadline):
+        return None
+
+    cand_pm = get_premove(engine, board, side, takeback_only=False, deadline=deadline)
+    if cand_pm is None:
+        return None
+
+    # Every non-takeback follow-on premove is strictly vetted with
+    # check_safe_premove so consecutive premoving never chains blind blunders.
+    if not check_safe_premove(board, cand_pm):
+        engine.log += f"Follow-on premove {cand_pm} rejected by check_safe_premove. \n"
+        return None
+
+    return cand_pm

@@ -74,6 +74,7 @@ class SimClient:
         self.cursor_square: Optional[int] = None
         self.prev_move_secs: Optional[float] = None
         self._ponder_chain_len: int = 0
+        self._consecutive_premoves: int = 0
 
     def new_game(self):
         self.ponder_dic = {}
@@ -81,6 +82,7 @@ class SimClient:
         self.cursor_square = None
         self.prev_move_secs = None
         self._ponder_chain_len = 0
+        self._consecutive_premoves = 0
 
     # ------------------------------------------------------------- helpers
     def _gesture(self, move_uci: str, own_time: float) -> float:
@@ -207,11 +209,36 @@ class SimClient:
         if self.queued_premove is not None:
             premove = self.queued_premove
             self.queued_premove = None
-            if chess.Move.from_uci(premove) in board.legal_moves:
-                self.cursor_square = chess.Move.from_uci(premove).to_square
+            pm_move = chess.Move.from_uci(premove)
+            if pm_move in board.legal_moves:
+                self._consecutive_premoves += 1
+                self.cursor_square = pm_move.to_square
                 self.prev_move_secs = PREMOVE_FIRE_SECS
+                after_pm = board.copy()
+                after_pm.push(pm_move)
+                follow_fn = getattr(self.engine, "get_follow_on_premove", None)
+                if after_pm.outcome() is None and callable(follow_fn):
+                    opp_last_spent = (
+                        (opp_clocks[-2] - opp_clocks[-1])
+                        if len(opp_clocks) >= 2 else 1.0
+                    )
+                    if opp_last_spent >= 0.18 or self.rng.random() < 0.5:
+                        follow_info = {
+                            "fens": (fens + [after_pm.fen()])[-8:],
+                            "last_moves": (last_moves + [premove])[-7:],
+                            "self_clock_times": self_clocks[-8:],
+                            "opp_clock_times": opp_clocks[-8:],
+                        }
+                        self.queued_premove = follow_fn(
+                            after_pm,
+                            info_dic=follow_info,
+                            consecutive_count=self._consecutive_premoves,
+                        )
                 return MoveDecision(premove, PREMOVE_FIRE_SECS, "premove")
             # Illegal after the opponent's actual move: Lichess cancels it.
+            self._consecutive_premoves = 0
+
+        self._consecutive_premoves = 0
 
         # Detection + server round-trip apply to every non-premove branch.
         overhead = (self.latency.detection_latency(own_time)
