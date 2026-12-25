@@ -1,7 +1,7 @@
 """Per-game character sampling, extracted verbatim from engine.Engine.
 
 sample_game_character draws the multipliers/gates that vary *between*
-games what per-move noise can't (pace, premove propensity, snap gate,
+games what per-move noise can't (premove propensity, snap gate,
 ponder-snap, scramble fire/skill, ponder width) -- see the docstring
 below for the coupling rationale (several draws share one latent so
 independent noise doesn't half-cancel the realised instant-move rate).
@@ -15,19 +15,24 @@ the kind of cross-cutting per-game state that made a naive component
 split awkward last time (one latent feeding multiple components with
 correlated signs). Verbatim move (self -> engine), no interface redesign.
 """
-import math
-
 import numpy as np
 
 from common.constants import (
-    GAME_PACE_SIGMA, GAME_PACE_CLIP, GAME_PACE_MEAN, GAME_PACE_SNAP_CORR,
-    GAME_PREMOVE_SIGMA, GAME_PREMOVE_CLIP, GAME_SNAP_GATE_RANGE,
-    GAME_PREMOVE_MEAN, GAME_PONDER_SNAP_MEAN,
-    GAME_PONDER_SNAP_SIGMA, GAME_PONDER_SNAP_CLIP,
-    SCRAMBLE_FIRE_SF_SIGMA, SCRAMBLE_FIRE_SF_CLIP,
+    GAME_PONDER_SNAP_CLIP,
+    GAME_PONDER_SNAP_MEAN,
+    GAME_PONDER_SNAP_SIGMA,
+    GAME_PONDER_WIDTH_CLIP,
+    GAME_PONDER_WIDTH_PRIVATE,
     GAME_PONDER_WIDTH_SPREAD,
-    GAME_PONDER_WIDTH_PRIVATE, GAME_PONDER_WIDTH_CLIP,
-    SCRAMBLE_VETO_P_BASE, SCRAMBLE_VETO_P_RANGE,
+    GAME_PREMOVE_CLIP,
+    GAME_PREMOVE_MEAN,
+    GAME_PREMOVE_SIGMA,
+    GAME_SNAP_GATE_RANGE,
+    PACE_SCALE,
+    SCRAMBLE_FIRE_SF_CLIP,
+    SCRAMBLE_FIRE_SF_SIGMA,
+    SCRAMBLE_VETO_P_BASE,
+    SCRAMBLE_VETO_P_RANGE,
 )
 
 
@@ -43,8 +48,6 @@ def sample_game_character(engine):
     """ Draws this game's character multipliers -- game-to-game variation
         that per-move noise cannot produce:
 
-        - game_pace_sf: applied to think times in _get_time_taken, so one
-          game is played uniformly faster or slower than another.
         - game_premove_sf: applied to the premove-search probabilities in
           make_move, so one game premoves eagerly and another rarely.
         - game_snap_gate: the intuition-gate probability in
@@ -59,19 +62,17 @@ def sample_game_character(engine):
           get_stockfish_move; one game scrambles cleanly, another throws
           a won ending.
     """
-    # One latent snappiness draw drives fast-path propensity and general pace
-    # together (premove propensity / ponder coverage up <=> think pace / ponder
+    # One latent snappiness draw drives fast-path propensity and ponder
+    # coverage together (premove propensity / ponder coverage up <=> ponder
     # wait down): independent draws cancelled across channels and compressed
-    # per-game instant_move_rate variance. Bivariate normal coupling preserves
-    # every marginal distribution identically. game_snap_gate stays independent
-    # so slow-pace games do not selectively concentrate long thinks on sharp
+    # per-game instant_move_rate variance. game_snap_gate stays independent
+    # so slow games do not selectively concentrate long thinks on sharp
     # positions (which would inflate corr_time_sharpness).
     z_snap = float(np.random.randn())
-    priv_scale = math.sqrt(max(0.0, 1.0 - GAME_PACE_SNAP_CORR ** 2))
-    z_pace = -GAME_PACE_SNAP_CORR * z_snap + priv_scale * float(np.random.randn())
-    engine.game_pace_sf = float(np.clip(
-        GAME_PACE_MEAN * np.exp(GAME_PACE_SIGMA * z_pace - GAME_PACE_SIGMA**2 / 2),
-        *GAME_PACE_CLIP))
+    # The removed per-game pace draw consumed one private normal here. Keep
+    # consuming it so the remaining draws and per-move RNG stay on the same
+    # stream as before for seeded reproducibility.
+    np.random.randn()
     engine.game_premove_sf = float(np.clip(
         GAME_PREMOVE_MEAN * np.exp(GAME_PREMOVE_SIGMA * z_snap - GAME_PREMOVE_SIGMA**2 / 2),
         *GAME_PREMOVE_CLIP))
@@ -93,11 +94,11 @@ def sample_game_character(engine):
         engine.game_ponder_width_base + GAME_PONDER_WIDTH_SPREAD * z_snap
         + GAME_PONDER_WIDTH_PRIVATE * float(np.random.randn()),
         *GAME_PONDER_WIDTH_CLIP)))
-    engine.log += "Sampled per-game character: pace {:.3f}, premove propensity {:.3f}, snap gate {:.3f}, ponder snap {:.3f}, scramble fire {:.3f}, scramble skill {:.3f}, ponder width {} \n".format(
-        engine.game_pace_sf, engine.game_premove_sf, engine.game_snap_gate,
+    engine.log += "Sampled per-game character: premove propensity {:.3f}, snap gate {:.3f}, ponder snap {:.3f}, scramble fire {:.3f}, scramble skill {:.3f}, ponder width {} \n".format(
+        engine.game_premove_sf, engine.game_snap_gate,
         engine.game_ponder_snap_sf, engine.game_scramble_fire_sf, engine.game_scramble_skill,
         engine.game_ponder_width)
-    print(f"[ENGINE] Sampled per-game character: pace {engine.game_pace_sf:.3f}, "
+    print(f"[ENGINE] Sampled per-game character: "
           f"premove propensity {engine.game_premove_sf:.3f}, snap gate {engine.game_snap_gate:.3f}, "
           f"ponder snap {engine.game_ponder_snap_sf:.3f}, scramble fire {engine.game_scramble_fire_sf:.3f}, "
           f"scramble skill {engine.game_scramble_skill:.3f}")
@@ -113,7 +114,9 @@ def scramble_veto_p(engine):
 
 
 def ponder_pace_sf(engine):
-    """ Combined per-game scale for the ponder-response wait (pace x
-        ponder-snap), 1.0 before the first per-game draw. Clients and the
-        simulator both read this so the coupling can't drift. """
-    return (engine.game_pace_sf or 1.0) * (engine.game_ponder_snap_sf or 1.0)
+    """ Combined scale for the ponder-response wait (global PACE_SCALE x
+        per-game ponder-snap), 1.0 before the first per-game draw. Clients
+        and the simulator both read this so the coupling can't drift. """
+    if engine.game_ponder_snap_sf is None:
+        return 1.0
+    return PACE_SCALE * engine.game_ponder_snap_sf

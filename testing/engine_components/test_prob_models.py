@@ -403,7 +403,7 @@ class TestWipeHistoryMemory(unittest.TestCase):
         eng.log = ""
         eng.input_info = {}
         eng._last_seen_ply = None
-        eng.game_pace_sf = 1.0
+
         eng._fen_history = []
         eng.opening_book_fast_path = False
 

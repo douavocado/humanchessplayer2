@@ -161,31 +161,17 @@ HUMAN_PRIOR_MIN_LOG_RATIO = -3.5
 
 
 QUICKNESS = 2.5 # adjust depending on computer fastness. The bigger the number the slower the moves made
-# Per-game pace variation: at each game boundary the engine samples one
-# multiplier (mean-preserving lognormal, sigma below, clipped to the range)
-# and applies it to every think time that game (engine.py:_sample_game_pace).
-# Humans' average pace swings game to game (mood, opponent, focus); without
-# this the bot's per-game mean move time is unnaturally consistent. 0 disables.
-GAME_PACE_SIGMA = 0.36
-GAME_PACE_CLIP = (0.5, 2.0)
-# Mean bias on the pace draw. 0.74 for the 2500-2800 comparison band:
+# Global think-time pace scale. This was the mean of the per-game
+# game_pace_sf draw (GAME_PACE_MEAN = 0.74) from the 2500-2800 calibration:
 # that population averages 1.16s/move; after restoring the 60+0 long-think
-# tail (CLOCK_BUDGET_SHORT_TC_EXPONENT), 0.83 ran at 1.256s (+0.92 player_z).
-# Trimming to 0.74 re-centres movetime_mean onto ~1.16s, lifts movetime_cv
-# toward 1.13, and nudges near-boundary moves under the 1s instant cutoff.
-GAME_PACE_MEAN = 0.74
-# Correlation between this game's snappiness latent z_snap and its log-pace
-# draw (engine_components/game_character.py). Uncoupled draws let a
-# fast-think-time game draw low ponder/premove propensity (and vice versa),
-# negatively correlating engine <1s moves with ponder hits across games and
-# compressing per-game instant_move_rate variance. Coupling
-# z_pace = -CORR*z_snap + sqrt(1-CORR^2)*eps preserves the exact lognormal
-# marginal while aligning fast pace, premoving and ponder coverage on one axis.
-# (game_snap_gate stays independent on purpose: coupling slow pace to low
-# intuition-snapping piled long thinks onto sharp positions and inflated
-# corr_time_sharpness.)
-GAME_PACE_SNAP_CORR = 0.65
-# Same idea for premove appetite: one multiplier per game scaling every
+# tail (CLOCK_BUDGET_SHORT_TC_EXPONENT) 0.83 ran at 1.256s (+0.92 player_z),
+# and 0.74 re-centred movetime_mean onto ~1.16s. The per-game draw was removed
+# 2026-12-25: its lower clip (0.5) halved every think time in ~18% of games
+# and flatlined long_think_rate (e.g. 180+0 0.021-0.037 vs expected ~0.139).
+# Keeping the old mean as a constant preserves average movetime calibration
+# without any between-game pace variance.
+PACE_SCALE = 0.74
+# Per-game premove appetite: one multiplier per game scaling every
 # premove-search probability in make_move (full and takeback-only alike).
 # Some games the bot premoves everything, some games barely at all --
 # humans' premove usage swings similarly with mood/opponent. 0 disables.
@@ -215,10 +201,7 @@ GAME_PREMOVE_MEAN = 1.25
 # Per-game scale on the ponder-response wait only (move_timing.
 # ponder_response_wait): ponder hits are ~30% of moves and sit at the
 # 1-second instant-move boundary, so this widens the instant-move rate's
-# game-to-game spread through the second fast-path channel. Kept separate
-# from GAME_PACE_SIGMA deliberately: general think-time spread
-# (movetime_mean std ratio) is already at innocent-account levels, and
-# widening pace itself would push it past them. 0 disables.
+# game-to-game spread through the second fast-path channel. 0 disables.
 GAME_PONDER_SNAP_SIGMA = 1.0
 GAME_PONDER_SNAP_CLIP = (0.05, 3.2)
 # Per-game scale on the <10s stale-ponder fire probability (the
@@ -361,7 +344,10 @@ INSTINCT_OVERRIDE_BOUNDS = (0.85, 1.40)
 # Bounded carryover from the previous move's elapsed time so fast moves can
 # chain (0s -> 0s flow streaks) and deep thinks can cluster across a tactical
 # sequence (restoring positive emt_lag1_autocorr).
-PACING_INERTIA_STRENGTH = 0.45
+# 0.45 overshot: the coefficient maps ~1:1 into autocorrelation, pushing 60+0
+# games to ~0.4 vs the human baseline ~0.08 (2026-12-25 audit). 0.12 keeps a
+# mild positive streak without flagging as suspicious.
+PACING_INERTIA_STRENGTH = 0.12
 PACING_INERTIA_BOUNDS = (0.55, 1.45)
 PACING_INERTIA_MIN_TIME = 10
 # Smooth opening-to-middlegame pacing ramp (decision_logic.get_time_taken):

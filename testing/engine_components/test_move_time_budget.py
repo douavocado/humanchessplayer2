@@ -41,7 +41,7 @@ def _board_at(fullmove_number):
 
 
 def _engine(own_time, opp_times=None, fullmove_number=1, initial_time=180,
-            mood="confident", pace_sf=None, base_initial_time=None,
+            mood="confident", base_initial_time=None,
             opponent_just_blundered=False):
     return types.SimpleNamespace(
         log="",
@@ -62,7 +62,6 @@ def _engine(own_time, opp_times=None, fullmove_number=1, initial_time=180,
         ambiguity_forced_snap_delta=0.2,
         ambiguity_messy_snap_delta=0.2,
         game_snap_gate=0.65,
-        game_pace_sf=pace_sf,
         opponent_just_blundered=opponent_just_blundered,
         just_blundered=False,
         mood=mood,

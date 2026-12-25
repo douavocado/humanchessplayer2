@@ -247,10 +247,9 @@ class Engine:
         self.last_move_probs: Optional[dict] = None
         # Per-game character (see _sample_game_character): one draw per game
         # each, resampled at every game boundary, None until the first
-        # update_info. game_pace_sf scales every base think time in
-        # _get_time_taken; game_premove_sf scales every premove-search
-        # probability in make_move.
-        self.game_pace_sf: Optional[float] = None
+        # update_info. game_premove_sf scales every premove-search
+        # probability in make_move; game_snap_gate the sharp-position
+        # intuition gate; the ponder draws shape pondering.
         self.game_premove_sf: Optional[float] = None
         self.game_snap_gate: Optional[float] = None
         self.game_ponder_snap_sf: Optional[float] = None
@@ -758,17 +757,15 @@ class Engine:
         """ Draws this game's character multipliers -- game-to-game variation
             that per-move noise cannot produce:
 
-            - game_pace_sf: applied to think times in _get_time_taken, so one
-              game is played uniformly faster or slower than another.
             - game_premove_sf: applied to the premove-search probabilities in
               make_move, so one game premoves eagerly and another rarely.
             - game_snap_gate: the intuition-gate probability in
               _get_time_taken, so one game snaps most sharp positions on gut
               feel and another stops to think on most of them.
-            - game_ponder_snap_sf: applied (with pace) to the ponder-response
-              wait only, so one game bangs out recognised replies and another
-              double-checks them -- the second channel of the instant-move
-              rate's game-to-game spread.
+            - game_ponder_snap_sf: applied (with the global pace scale) to
+              the ponder-response wait only, so one game bangs out recognised
+              replies and another double-checks them -- the second channel of
+              the instant-move rate's game-to-game spread.
             - game_scramble_skill: this game's flag-race composure, setting
               the scramble eval cap and blind-move probability in
               get_stockfish_move; one game scrambles cleanly, another throws
@@ -785,17 +782,17 @@ class Engine:
 
     @property
     def ponder_pace_sf(self):
-        """ Combined per-game scale for the ponder-response wait (pace x
-            ponder-snap), 1.0 before the first per-game draw. Clients and the
-            simulator both read this so the coupling can't drift. """
+        """ Combined scale for the ponder-response wait (global pace scale x
+            per-game ponder-snap), 1.0 before the first per-game draw. Clients
+            and the simulator both read this so the coupling can't drift. """
         return game_character.ponder_pace_sf(self)
 
     def new_game(self):
-        """ Signals a game boundary: resamples per-game character (pace,
-            premove propensity). update_info also detects boundaries itself
-            (ply going backwards), so calling this is optional -- it only makes
-            the boundary exact for games that start deeper into the book than
-            the last one ended.
+        """ Signals a game boundary: resamples per-game character (premove
+            propensity, snap gate, ponder draws). update_info detects boundaries
+            itself (ply going backwards), so calling this is optional -- it only
+            makes the boundary exact for games that start deeper into the book
+            than the last one ended.
         """
         return state.new_game(self)
 

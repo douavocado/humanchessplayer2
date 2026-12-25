@@ -79,8 +79,8 @@ def compute_ambiguity(sharpness_scan):
 
 
 def new_game(engine):
-    """ Signals a game boundary: resamples per-game character (pace,
-        premove propensity). update_info also detects boundaries itself
+    """ Signals a game boundary: resamples per-game character (premove
+        propensity, snap gate, ponder draws). update_info detects boundaries
         (ply going backwards), so calling this is optional -- it only makes
         the boundary exact for games that start deeper into the book than
         the last one ended.
@@ -146,7 +146,7 @@ def update_info(engine, info_dic, auto_update_analytics=True):
     # goes backwards we are in a new game -- resample per-game character.
     ply = engine.current_board.ply()
     new_game = (engine._last_seen_ply is not None and ply < engine._last_seen_ply)
-    if engine.game_pace_sf is None or new_game:
+    if engine.game_snap_gate is None or new_game:
         engine._sample_game_character()
     engine._last_seen_ply = ply
     if new_game:

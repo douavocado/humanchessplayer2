@@ -56,7 +56,6 @@ class _StubEngine:
         self.ambiguity_forced_snap_delta = 0.12
         self.ambiguity_messy_snap_delta = 0.12
         self.game_snap_gate = 0.75
-        self.game_pace_sf = 1.0
         self.game_premove_sf = 1.5
         self.game_scramble_skill = 0.85
         self.midgame_premove_veto_p = 1.0
@@ -252,7 +251,9 @@ class TestFocusedWinningScrambleConversion(unittest.TestCase):
     def test_non_human_filter_time_falls_back_to_default_above_scramble_clock(self):
         eng = _StubEngine(own_time=40.0, opp_time=40.0, initial_time=60.0)
         t = decision_logic.get_time_taken(eng, obvious=False, human_filters=False)
-        self.assertEqual(t, 1.0)
+        self.assertIn("Non-human-filter move above scramble clock", eng.log)
+        # Default 1.0s before the global pace scaling (PACE_SCALE).
+        self.assertGreater(t, 0.5)
 
 
 class TestPremoveCursorAndFollowOnChains(unittest.TestCase):

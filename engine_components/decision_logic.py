@@ -31,6 +31,7 @@ from common.search_constants import (
     MODERATE_SHARPNESS_HI,
 )
 from common.constants import (
+    PACE_SCALE,
     MISTAKE_HESITATION_WC_LOSS, MISTAKE_HESITATION_PROB,
     MISTAKE_HESITATION_RANGE, MISTAKE_HESITATION_MIN_TIME,
     MISTAKE_SNAP_WC_LOSS, MISTAKE_SNAP_PROB, MISTAKE_SNAP_RANGE,
@@ -285,8 +286,7 @@ def get_time_taken(engine, obvious=False, human_filters=True):
     if obvious == True:
         # if we have made obvious move, we don't need to take much time
         time_taken = base_time * obvious_sf * (1 + np.random.uniform(-0.5, 0.5))
-        if engine.game_pace_sf is not None:
-            time_taken *= engine.game_pace_sf
+        time_taken *= PACE_SCALE
         engine.log += "We have made obvious mode, so move quickly in {} seconds. \n".format(time_taken)
         return time_taken
     elif human_filters == True:
@@ -464,14 +464,12 @@ def get_time_taken(engine, obvious=False, human_filters=True):
         time_taken = 1.0
         engine.log += "Non-human-filter move above scramble clock; using default 1.0s. \n"
 
-    # This game's pace multiplier (see _sample_game_character). Applied after
-    # the phase/mood envelopes -- the opening's **0.2 compression would
-    # crush it upstream -- so the whole game runs uniformly faster or
-    # slower. Sits before the reflective-pacing blend: matching the
-    # opponent's tempo deliberately overrides our own pace.
-    if engine.game_pace_sf is not None:
-        time_taken *= engine.game_pace_sf
-        engine.log += "Time taken after per-game pace multiplier ({:.3f}): {} \n".format(engine.game_pace_sf, time_taken)
+    # Global think-time pace scale (the old per-game pace draw was removed;
+    # this preserves its mean calibration without between-game variance).
+    # Applied after the phase/mood envelopes -- the opening's **0.2 compression
+    # would crush it upstream -- and before the reflective-pacing blend.
+    time_taken *= PACE_SCALE
+    engine.log += "Time taken after global pace scale ({:.3f}): {} \n".format(PACE_SCALE, time_taken)
 
     # Bounded turn-to-turn pacing inertia: real humans think in streaks
     # (fast flow streaks after 0s moves, multi-move calculation clusters after
@@ -479,7 +477,7 @@ def get_time_taken(engine, obvious=False, human_filters=True):
     if own_time >= PACING_INERTIA_MIN_TIME and not engine.opponent_just_blundered:
         prev_emt = _previous_move_secs(engine)
         if prev_emt is not None:
-            ref_emt = max(base_time * (engine.game_pace_sf or 1.0), 0.35)
+            ref_emt = max(base_time * PACE_SCALE, 0.35)
             ratio = max(prev_emt, 0.15) / ref_emt
             lo, hi = PACING_INERTIA_BOUNDS
             inertia_mult = max(lo, min(hi, math.exp(PACING_INERTIA_STRENGTH * math.log(ratio))))
