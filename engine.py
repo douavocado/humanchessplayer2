@@ -33,6 +33,9 @@ from common.constants import (PATH_TO_STOCKFISH,
                               SCRAMBLE_PREMOVE_PROPENSITY_FLOOR,
                               SCRAMBLE_FULL_PREMOVE_PROB,
                               SCRAMBLE_HUMAN_SEARCH_MODE,
+                              GENERAL_OWN_PLAN_PREMOVE_PROB,
+                              GENERAL_PREMOVE_PROPENSITY_FLOOR,
+                              GENERAL_PREMOVE_MAX_INITIAL_SECONDS,
                               )
 
 from common.board_information import (
@@ -1050,12 +1053,16 @@ class Engine:
                 return_dic["premove"] = book_pm[0]
                 self.log += "Opening book fast path queuing book premove {} (expecting {}). \n".format(
                     book_pm[0], book_pm[1])
-            elif is_time_scramble_frenzy(self):
-                return_dic["premove"] = self.get_own_plan_premove(
-                    after_board, self.input_info["side"]
-                )
             else:
-                return_dic["premove"] = None
+                side = self.input_info["side"]
+                premove = None
+                if (is_time_scramble_frenzy(self)
+                        or (self.input_info.get("self_initial_time")
+                            or 60.0) <= GENERAL_PREMOVE_MAX_INITIAL_SECONDS):
+                    premove = self.get_own_plan_premove(after_board, side)
+                    if premove is None:
+                        premove = self.get_premove(after_board, side)
+                return_dic["premove"] = premove
             return_dic["ponder_dic"] = None
             self.book_fast_move = None
             self.log += "Opening book fast path: playing {} in {} seconds without analysis. \n".format(
@@ -1151,22 +1158,38 @@ class Engine:
             # not starve the scramble/flag-race channel.
             premove_sf = premover.effective_premove_sf(self)
             premove_chosen = False
-            if is_time_scramble_frenzy(self):
-                # Both clocks low: humans pre-plan/premove heavily; prefer an
-                # own-plan non-capture premove that survives most opponent
-                # replies over predicting one exact reply.
+            in_scramble = is_time_scramble_frenzy(self)
+            use_own_plan_channel = (
+                in_scramble
+                or self_initial_time <= GENERAL_PREMOVE_MAX_INITIAL_SECONDS
+            )
+            if use_own_plan_channel:
+                # Both-clocks-low scramble and ordinary fast-game play share
+                # the own-plan-first channel: it queues a quiet move that stays
+                # legal across most opponent replies, so the premove queue is
+                # refilled after every move instead of going dark after the
+                # opening until the scramble.
+                if in_scramble:
+                    pm_prob = min(
+                        SCRAMBLE_FULL_PREMOVE_PROB
+                        * max(premove_sf, SCRAMBLE_PREMOVE_PROPENSITY_FLOOR),
+                        0.98,
+                    )
+                else:
+                    pm_prob = min(
+                        GENERAL_OWN_PLAN_PREMOVE_PROB
+                        * max(premove_sf, GENERAL_PREMOVE_PROPENSITY_FLOOR),
+                        0.98,
+                    )
                 own_plan_pm = None
-                scramble_pm_sf = max(premove_sf, 1.0)
-                if np.random.random() < min(SCRAMBLE_FULL_PREMOVE_PROB * scramble_pm_sf, 0.98):
+                if np.random.random() < pm_prob:
                     own_plan_pm = self.get_own_plan_premove(
                         after_board, self.input_info["side"]
                     )
                 if own_plan_pm is not None:
                     return_dic["premove"] = own_plan_pm
                     premove_chosen = True
-                elif np.random.random() < min(
-                    SCRAMBLE_FULL_PREMOVE_PROB * scramble_pm_sf, 0.98
-                ):
+                elif np.random.random() < pm_prob:
                     # Fallback to the reactive search if no own-plan premove
                     # is safe/robust on this position.
                     return_dic["premove"] = self.get_premove(
@@ -1181,14 +1204,6 @@ class Engine:
             else:
                 if self.mood == "hurry" and own_time < 20:
                     full_premove_prob = 0.3*self_initial_time/(own_time + 0.3*self_initial_time)
-                elif self_initial_time <= 60 and phase_of_game(self.current_board) == "opening":
-                    # 0.55 rather than 0.9: at 0.9, 0.9*premove_sf saturated at
-                    # 0.98 across the entire top half of games (premove_sf >= 1.1),
-                    # compressing between-game opening instant-rate spread to half
-                    # of human (0.108 vs 0.195). 0.55 lets reluctant games rarely
-                    # premove the opening while snappy games (premove_sf >= 1.8)
-                    # still reach 0.98, without adding <20s hurry premoves.
-                    full_premove_prob = 0.55
                 else:
                     full_premove_prob = 0.0
                 if np.random.random() < min(full_premove_prob * premove_sf, 0.98):

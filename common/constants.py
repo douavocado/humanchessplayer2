@@ -190,6 +190,20 @@ TIME_SCRAMBLE_MIN_THRESHOLD_SECONDS = 2.0
 # already have their own low-clock paths via the relative-clock factor).
 SHORT_TC_PACE_MAX_SECONDS = 20.0
 SHORT_TC_BASE_TIME_SCALE = 0.65
+# Opening-specific compression for short controls: quickness is calibrated for
+# the whole game, so at the quickness that keeps middlegame non-premove moves
+# human-paced the opening still dragged. Apply an extra scale only through the
+# early development moves (ply <= SHORT_TC_OPENING_MAX_PLY) so quickness can
+# stay slow enough elsewhere while the opening stays snappy.
+SHORT_TC_OPENING_MAX_PLY = 20
+SHORT_TC_OPENING_BASE_TIME_SCALE = 0.45
+# Outside the both-clocks-low scramble, use the same own-plan -> reactive
+# premove channel throughout fast games (not just while phase_of_game says
+# 'opening' or both clocks are below the scramble threshold). This restores
+# the scramble-style premove queue refill across opening and middlegame.
+GENERAL_OWN_PLAN_PREMOVE_PROB = 0.95
+GENERAL_PREMOVE_PROPENSITY_FLOOR = 1.0
+GENERAL_PREMOVE_MAX_INITIAL_SECONDS = 60.0
 # Humans in a low-clock scramble often play their own pre-planned moves instead
 # of reacting to the opponent (and premove heavily); steering candidates away
 # from moves that require the contingent reaction floor both matches that style
