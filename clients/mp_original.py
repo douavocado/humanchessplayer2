@@ -557,7 +557,7 @@ def new_game_found(expected_time=None):
     """
     return SITE.detect_new_game(expected_time=expected_time)
 
-def await_new_game(timeout=60, expected_time=None, stop_check=None, stop_check_interval=5.0):
+def await_new_game(timeout=180, expected_time=None, stop_check=None, stop_check_interval=5.0):
     global LOG
     time_start = time.time()
     last_stop_check = time_start
@@ -583,6 +583,14 @@ def await_new_game(timeout=60, expected_time=None, stop_check=None, stop_check_i
                 return None
         except Exception:
             pass
+
+    if hasattr(SITE, "is_search_in_progress") and SITE.is_search_in_progress():
+        LOG += (
+            f"Matchmaking search still active on screen after {timeout}s "
+            f"(expected_time={expected_time}). \n"
+        )
+        write_log()
+        return None
 
     debug_files = save_debug_screenshot(
         "new_game_timeout",
@@ -2478,6 +2486,28 @@ def is_tournament_finished():
     if not hasattr(SITE, "is_tournament_finished"):
         return False
     return bool(SITE.is_tournament_finished())
+
+
+def is_search_in_progress(time_control=None):
+    """Return True if a casual matchmaking search is visibly active on screen."""
+    if not hasattr(SITE, "is_search_in_progress"):
+        return False
+    return bool(SITE.is_search_in_progress(time_control))
+
+
+def cancel_active_seek():
+    """Cancel an active casual matchmaking search before stopping/exiting so a
+    delayed pairing cannot start an unattended game after the bot has quit."""
+    global LOG
+    if is_capslock_on():
+        LOG += "Tried to cancel active search, but caps lock is on. \n"
+        write_log()
+        return False
+    if not hasattr(SITE, "cancel_search"):
+        return False
+    result = SITE.cancel_search(_site_actions())
+    write_log()
+    return result
 
 def resign():
     global LOG

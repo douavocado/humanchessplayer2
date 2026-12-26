@@ -56,11 +56,16 @@ class _Recorder:
 class _StubbedSite(ChessComSite):
     """ChessComSite with the screen replaced by a scripted panel answer."""
 
-    def __init__(self, recorder, play_online_cards=None):
+    def __init__(self, recorder, play_online_cards=None, selection_results=None):
         super().__init__()
         self._recorder = recorder
         self._play_online_cards = list(play_online_cards) if play_online_cards is not None else [None]
         self.panel_probes = 0
+        # One entry per time-control selection attempt; defaults to confirmed.
+        self._selection_results = (
+            list(selection_results) if selection_results is not None else None
+        )
+        self.selection_attempts = 0
 
     def _find_start_game_button(self):
         self.panel_probes += 1
@@ -79,6 +84,20 @@ class _StubbedSite(ChessComSite):
 
     def _panel_ocr_words(self, top_y_offset=-0.2, height_steps=5.5):
         return [], None
+
+    def _find_tc_cell(self, column, row, panel_x_bounds=None):
+        return (150, 275)
+
+    def _tc_grid_open(self):
+        return False
+
+    def _time_control_selected(self, time_control):
+        self.selection_attempts += 1
+        if self._selection_results is None:
+            return True, True, True
+        if len(self._selection_results) > 1:
+            return self._selection_results.pop(0)
+        return self._selection_results[0]
 
 
 class PlayOnlineOffsetTest(unittest.TestCase):
@@ -162,12 +181,189 @@ class SeekSequenceTest(unittest.TestCase):
     def test_recovers_when_play_online_card_appears_after_slow_page_load(self):
         """If /play finishes loading after the initial click, clicking Play Online
         once it appears inside _wait_for_new_game_panel recovers the seek."""
-        rec = _Recorder([None, None, (100, 200)])
+        # None for the initial check, wait probe, and the re-check made just
+        # before the retry click; then the panel is up on the next probe.
+        rec = _Recorder([None, None, None, (100, 200)])
         site = _StubbedSite(rec, play_online_cards=[None, (1400, 220), None])
         ok = site.start_new_game(rec, "1+0")
         self.assertTrue(ok)
         self.assertIn((1400, 220), rec.clicks)
         self.assertTrue(any("slow /play load" in m for m in rec.logs))
+
+    def test_does_not_retry_play_online_card_once_panel_is_up(self):
+        """
+        The Play Online card's coordinates are inside the New Game panel's
+        time-control dropdown, so a retry click that lands after the first
+        click navigated opens the grid unexpectedly.
+        """
+        rec = _Recorder([None, None, (100, 200)])
+        site = _StubbedSite(rec, play_online_cards=[None, (1400, 220), None])
+        ok = site.start_new_game(rec, "1+0")
+        self.assertTrue(ok)
+        self.assertNotIn((1400, 220), rec.clicks)
+        self.assertFalse(any("slow /play load" in m for m in rec.logs))
+
+
+class TimeControlSelectionTest(unittest.TestCase):
+
+    def test_retries_when_selection_is_not_confirmed_then_proceeds(self):
+        rec = _Recorder([(100, 200)])
+        # Attempt 1 fails both checks; attempt 2 confirms on its first check.
+        site = _StubbedSite(
+            rec,
+            selection_results=[
+                (False, False, False), (False, False, False), (True, True, True)])
+        ok = site.start_new_game(rec, "3+0")
+        self.assertTrue(ok)
+        self.assertEqual(
+            sum("not confirmed" in m for m in rec.logs), 1)
+        # Start Game click is the last click once the retry confirms.
+        self.assertEqual(rec.clicks[-1], (100.0, 200.0))
+
+    def test_refuses_to_click_start_game_if_time_control_never_takes(self):
+        """
+        A missed grid click leaves chess.com on its default 1+0 (60s); starting
+        that would produce a game new-game detection rejects for an expected
+        180s clock. Refuse rather than start the wrong control.
+        """
+        rec = _Recorder([(100, 200)])
+        site = _StubbedSite(
+            rec, selection_results=[(False, False, False)])
+        ok = site.start_new_game(rec, "3+0")
+        self.assertFalse(ok)
+        self.assertEqual(
+            sum("not confirmed" in m for m in rec.logs), 3)
+        self.assertNotIn((100.0, 200.0), rec.clicks)
+        self.assertTrue(any("not clicking Start Game" in m for m in rec.logs))
+
+
+class TimeControlFallbackGeometryTest(unittest.TestCase):
+
+    def test_fallback_cells_span_the_start_button_panel(self):
+        """
+        The lobby panel has a fixed CSS width independent of board scale, so
+        fallback positions must come from the measured Start Game button box,
+        not board-relative offsets (which were off by >150px at 1080p).
+        """
+        site = ChessComSite()
+        box = (1206, 248, 432, 56)
+        bx, by, bw, bh = box
+        row_ys = []
+        for column, expected_x in enumerate(
+                (bx + bw / 6.0, bx + bw / 2.0, bx + 5.0 * bw / 6.0)):
+            x, y = site._fallback_tc_cell(box, column, 'blitz')
+            self.assertAlmostEqual(x, expected_x, delta=1.0)
+            row_ys.append(y)
+        self.assertGreater(row_ys[0], by + bh)   # expanded grid is below button
+        dd = site._fallback_tc_dropdown(box)
+        self.assertEqual(dd[0], bx + bw // 2)
+        self.assertLess(dd[1], by + bh // 2)
+
+
+class ActiveSearchAndExpandedGridRegressionTest(unittest.TestCase):
+    """2026-12-26_12-26-33: 60s await_new_game timeout fired while chess.com
+    was 'Still searching..', start_new_game navigated away to /play (abandoning
+    the game when it paired), and an expanded dropdown pushed Start Game past
+    the old 6.5*STEP search box."""
+
+    def test_keeps_matching_active_search_alive_without_clicking_away(self):
+        rec = _Recorder([(100, 200)])
+        site = _StubbedSite(rec)
+        site._panel_ocr_words = lambda top_y_offset=-0.2, height_steps=5.5: (
+            [
+                ("searching", 1210, 205, 80, 18),
+                ("3min", 1410, 560, 42, 20),
+                ("still", 1390, 590, 35, 16),
+                ("searching..", 1430, 590, 85, 16),
+                ("cancel", 1412, 642, 56, 18),
+            ],
+            (1200, 170, 480, 700),
+        )
+        site._tc_clock_matches = lambda tc: True
+
+        ok = site.start_new_game(rec, "3+0")
+        self.assertTrue(ok)
+        self.assertEqual(rec.clicks, [], "must not click Play or navigate away while search is active")
+        self.assertTrue(any("keeping existing seek alive" in m for m in rec.logs))
+
+    def test_cancels_mismatched_active_search_before_reseeking(self):
+        rec = _Recorder([(100, 200)])
+        site = _StubbedSite(rec)
+        words_calls = [0]
+
+        def scripted_words(top_y_offset=-0.2, height_steps=5.5):
+            words_calls[0] += 1
+            if words_calls[0] == 1:
+                return (
+                    [
+                        ("searching", 1210, 205, 80, 18),
+                        ("cancel", 1400, 640, 60, 20),
+                    ],
+                    (1200, 170, 480, 700),
+                )
+            return [], None
+
+        site._panel_ocr_words = scripted_words
+        site._tc_clock_matches = lambda tc: False
+
+        ok = site.start_new_game(rec, "3+0")
+        self.assertTrue(ok)
+        # First click must be on the Cancel button (1430, 650) before left-nav Play.
+        self.assertEqual(rec.clicks[0], (1430, 650))
+        self.assertTrue(any("clicking Cancel" in m for m in rec.logs))
+
+    def test_pushed_down_expanded_start_box_preserves_collapsed_fallback_anchor(self):
+        """When Attempt 1 opens the dropdown and Start Game is pushed down from
+        y=248 to y=788, Attempt 2 must still anchor vertical fallbacks on the
+        collapsed y=248 box (not y=788 and not None/4K offsets) and close the
+        left-open grid."""
+        rec = _Recorder([(1422, 276)])
+        site = _StubbedSite(
+            rec,
+            selection_results=[(False, False, False)],
+        )
+        boxes = [
+            (1206, 248, 432, 56),  # initial collapsed box before loop
+            (1206, 248, 432, 56),  # attempt 1 start
+            (1206, 788, 432, 56),  # after attempt 1 miss: pushed down by open grid
+            (1206, 788, 432, 56),  # attempt 2 start: still pushed down
+            (1206, 788, 432, 56),  # after attempt 2 miss
+            (1206, 788, 432, 56),  # attempt 3 start
+            (1206, 788, 432, 56),  # after attempt 3 miss -> closes grid
+        ]
+        site._find_start_game_box = lambda: boxes.pop(0) if len(boxes) > 1 else boxes[0]
+        site._find_tc_cell = lambda column, row, panel_x_bounds=None: None
+
+        ok = site.start_new_game(rec, "3+0")
+        self.assertFalse(ok)
+        collapsed_cell = site._fallback_tc_cell((1206, 248, 432, 56), 0, "blitz")
+        pushed_cell = site._fallback_tc_cell((1206, 788, 432, 56), 0, "blitz")
+        self.assertIn((round(collapsed_cell[0], 1), round(collapsed_cell[1], 1)), rec.clicks)
+        self.assertNotIn((round(pushed_cell[0], 1), round(pushed_cell[1], 1)), rec.clicks)
+
+    def test_is_search_in_progress_and_cancel_search_click_cancel_before_exit(self):
+        """2026-12-26_12-41-31: after 3x60s waits the session gave up and exited
+        while chess.com's 'Still searching...' seek was still active, so a game
+        paired after the bot had already quit."""
+        rec = _Recorder([None])
+        site = _StubbedSite(rec)
+        site._panel_ocr_words = lambda top_y_offset=-0.2, height_steps=5.5: (
+            [
+                ("searching.", 1210, 205, 80, 18),
+                ("3min", 1410, 560, 42, 20),
+                ("still", 1390, 590, 35, 16),
+                ("searching...", 1430, 590, 92, 16),
+                ("cancel", 1400, 640, 60, 20),
+            ],
+            (1200, 170, 480, 700),
+        )
+        site._tc_clock_matches = lambda tc: tc == "3+0"
+
+        self.assertTrue(site.is_search_in_progress("3+0"))
+        self.assertFalse(site.is_search_in_progress("1+0"))
+        self.assertTrue(site.cancel_search(rec))
+        self.assertEqual(rec.clicks, [(1430, 650)])
+        self.assertTrue(any("cancelling active matchmaking search" in m for m in rec.logs))
 
 
 if __name__ == "__main__":

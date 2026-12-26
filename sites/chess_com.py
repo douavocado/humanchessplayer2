@@ -105,12 +105,38 @@ START_GAME_FALLBACK_OFFSET = (9.21, 0.52)     # used only if colour search fails
 # _wait_for_new_game_panel.
 NEW_GAME_PANEL_TIMEOUT = 6.0
 NEW_GAME_PANEL_POLL = 0.4
+# Give the first Play Online click time to navigate before re-clicking the
+# card; otherwise a slow load makes the retry land on the already-loaded
+# New Game panel at the card's coordinates (which is inside its time-control
+# dropdown) and opens the grid unexpectedly.
+NEW_GAME_PANEL_SETTLE = 0.8
 
 # The time-control grid, once the dropdown is open: three columns by category
 # row. chess.com's default grid has no 5+3, so that control is unreachable
 # here without "More Time Controls".
+#
+# The right-hand lobby panel is ~432 CSS px wide at both 1080p and 4K while the
+# board scales with the window, so panel controls are NOT reliably placed by
+# board-relative offsets. Locate them from the green Start Game button's box
+# (whose width equals the grid width) and OCR; the old board-relative offsets
+# below are last-resort only for the case where that box couldn't be measured.
 _TC_COLUMN_OFFSETS = (8.58, 9.20, 9.83)
 _TC_ROW_OFFSETS = {'bullet': 1.09, 'blitz': 1.45, 'rapid': 1.81}
+# Offsets in board steps from the collapsed Start Game button's centre to the
+# centre of each expanded grid row, and to the collapsed dropdown above it.
+_TC_ROW_OFFSETS_FROM_START_CENTER = {'bullet': 1.25, 'blitz': 2.08, 'rapid': 2.90}
+_TC_DROPDOWN_FROM_START_CENTER = -0.60
+
+# Waiting for the expanded grid / for a clicked control to register must be
+# polled, not fixed-slept: a slow page load can push the grid's render past a
+# short fixed delay, and a missed selection silently leaves chess.com on its
+# default 1+0 (60s) - which then fails new-game detection against an expected
+# 180s clock.
+TC_GRID_TIMEOUT = 3.0
+TC_GRID_POLL = 0.15
+TC_SELECTION_SETTLE = 0.5
+TC_SELECTION_RECHECK = 0.3
+TC_SELECTION_ATTEMPTS = 3
 TIME_CONTROL_CELLS = {
     "1+0":   (0, 'bullet'),
     "1+1":   (1, 'bullet'),
@@ -383,6 +409,12 @@ class ChessComSite(Site):
             # waiting for pairing, and its dark "X Cancel" button sits inside
             # GAME_CONTROLS_BOX.
             return None
+        if self._is_casual_lobby_visible():
+            # An expanded time-control dropdown on /play/online pushes
+            # "Custom Challenge / Play a Friend / Tournaments" into
+            # GAME_CONTROLS_BOX and pushes Start Game down the panel; likewise
+            # the "Searching.. / Cancel" queue screen is not a started game.
+            return None
 
         try:
             start_like = self.start_like_board_fens()
@@ -524,9 +556,11 @@ class ChessComSite(Site):
         y0 = int(START_Y + START_GAME_SEARCH_BOX[1] * STEP)
         # Span the full right-hand panel (4K panel is ~1.9 steps wide; 1080p
         # panel is a fixed ~480px CSS width, ~4.7 steps) and tall enough to
-        # catch Start Game when the time-control dropdown pushes it down.
+        # catch Start Game even when the expanded time-control dropdown pushes
+        # it down to ~y=788-850 at 1080p (8.3 steps below START_Y; clamped to
+        # screen bounds by _capture_clamped).
         w = int(max(START_GAME_SEARCH_BOX[2], 5.5) * STEP)
-        h = int(max(START_GAME_SEARCH_BOX[3], 6.5) * STEP)
+        h = int(max(START_GAME_SEARCH_BOX[3], 8.3) * STEP)
         captured = self._capture_clamped(x0, y0, w, h)
         if captured is None:
             return None
@@ -615,6 +649,13 @@ class ChessComSite(Site):
             if retry_click is not None and not retried_play_online:
                 card = self._find_play_online_card()
                 if card is not None:
+                    # The card OCR takes time; the first click may have just
+                    # navigated to the New Game panel. Re-check before clicking
+                    # the card coordinates, which land on the panel's
+                    # time-control dropdown once the panel is up.
+                    found = self._find_start_game_button()
+                    if found is not None:
+                        return found
                     retried_play_online = True
                     actions.log(
                         "chess.com: Play Online card appeared after slow /play load; "
@@ -714,6 +755,108 @@ class ChessComSite(Site):
                 return (x + w // 2, y + h // 2)
         return None
 
+    @staticmethod
+    def _is_collapsed_start_box(start_box):
+        """True when ``start_box`` sits in its normal collapsed upper-panel slot
+        rather than pushed ~500px down by an expanded time-control grid."""
+        if start_box is None:
+            return False
+        _bx, by, _bw, _bh = start_box
+        return by < START_Y + 3.5 * STEP
+
+    def _find_active_seek_cancel(self):
+        """If chess.com is currently in the casual matchmaking queue
+        ('Searching' / 'Still searching..' with a 'Cancel' control), return the
+        (cx, cy) of 'Cancel'; otherwise None."""
+        words, _ = self._panel_ocr_words(top_y_offset=0.2, height_steps=6.8)
+        if not words:
+            return None
+        has_searching = False
+        cancel_center = None
+        for t, x, y, w, h in words:
+            norm = re.sub(r"[^a-z]", "", t)
+            if norm.startswith("searching"):
+                has_searching = True
+            elif norm == "cancel" and cancel_center is None:
+                cancel_center = (x + w // 2, y + h // 2)
+        if has_searching and cancel_center is not None:
+            return cancel_center
+        return None
+
+    def is_search_in_progress(self, time_control=None):
+        """True when chess.com's 'Searching.. / Cancel' queue card is on screen
+        (and not contradicted by the preview clock for ``time_control``)."""
+        if self._find_active_seek_cancel() is None:
+            return False
+        if time_control is not None and self._tc_clock_matches(time_control) is False:
+            return False
+        return True
+
+    def cancel_search(self, actions):
+        """Click 'Cancel' on an active chess.com matchmaking search if present."""
+        cancel_pos = self._find_active_seek_cancel()
+        if cancel_pos is None:
+            return False
+        actions.log(f"chess.com: cancelling active matchmaking search at {cancel_pos}. \n")
+        actions.click(
+            cancel_pos[0], cancel_pos[1],
+            tolerance=10, clicks=1,
+            duration=np.random.uniform(0.3, 0.7),
+        )
+        actions.sleep(0.5)
+        return True
+
+    def _is_casual_lobby_visible(self):
+        """Return True if the right-hand panel shows /play, /play/online, an
+        expanded time-control selector, or an active matchmaking search rather
+        than an in-game move list."""
+        words, _ = self._panel_ocr_words(top_y_offset=0.0, height_steps=7.5)
+        if not words:
+            return False
+        norms = [re.sub(r"[^a-z]", "", w[0]) for w in words]
+        norms = [n for n in norms if n]
+        token_set = set(norms)
+        # Every live chess.com game page has the 'Moves' tab above the notation.
+        if "moves" in token_set:
+            return False
+        if any(n.startswith("searching") for n in norms):
+            return True
+        if sum(1 for row in ("bullet", "blitz", "rapid") if row in token_set) >= 2:
+            return True
+        joined = " ".join(norms)
+        return any(
+            phrase in joined
+            for phrase in (
+                "custom challenge",
+                "play a friend",
+                "play online",
+                "more time controls",
+            )
+        )
+
+    def _fallback_tc_dropdown(self, start_box):
+        """Approximate dropdown centre from the Start Game button, or old offset."""
+        if start_box is not None:
+            bx, by, bw, bh = start_box
+            return (
+                int(bx + bw / 2.0),
+                int(by + bh / 2.0 + _TC_DROPDOWN_FROM_START_CENTER * STEP),
+            )
+        return self._at(TIME_CONTROL_DROPDOWN_OFFSET)
+
+    def _fallback_tc_cell(self, start_box, column, row):
+        """Approximate a grid cell from the Start Game button's box."""
+        if start_box is not None:
+            bx, by, bw, bh = start_box
+            return (
+                int(bx + (column + 0.5) * bw / 3.0),
+                int(by + bh / 2.0 + _TC_ROW_OFFSETS_FROM_START_CENTER[row] * STEP),
+            )
+        return (
+            int(START_X + _TC_COLUMN_OFFSETS[column] * STEP),
+            int(START_Y + _TC_ROW_OFFSETS[row] * STEP),
+        )
+
     def _find_tc_cell(self, column, row, panel_x_bounds=None):
         """Locate a cell in the expanded 3x3 time-control grid by row header.
 
@@ -725,10 +868,11 @@ class ChessComSite(Site):
         if not words or bbox is None:
             return None
         px0, _py0, pw, _ph = bbox
-        # Find row headers ('bullet', 'blitz', 'rapid') in the grid region
+        # Find row headers ('bullet', 'blitz', 'rapid') in the grid region.
+        # Normalise punctuation/spacing because OCR sometimes splits the label.
         header = None
         for t, x, y, w, h in words:
-            if t == row:
+            if re.sub(r"[^a-z]", "", t) == row:
                 header = (x, y, w, h)
                 break
         if header is None:
@@ -746,6 +890,69 @@ class ChessComSite(Site):
         cx = int(grid_x0 + (column + 0.5) * cell_w)
         cy = int(hy + hh + 0.28 * STEP)
         return (cx, cy)
+
+    def _tc_grid_open(self):
+        """Whether the expanded 3x3 time-control grid is on screen."""
+        words, _ = self._panel_ocr_words(top_y_offset=1.0, height_steps=4.5)
+        headers = {re.sub(r"[^a-z]", "", t) for t, *_ in words}
+        return sum(1 for row in ("bullet", "blitz", "rapid") if row in headers) >= 2
+
+    @staticmethod
+    def _expected_tc_seconds(time_control):
+        """Base starting clock in seconds for a time control string."""
+        try:
+            return int(time_control.split("+")[0]) * 60
+        except (ValueError, IndexError):
+            return None
+
+    def _tc_label_matches(self, time_control):
+        """True/False from the collapsed dropdown label, None if unreadable."""
+        cell = TIME_CONTROL_CELLS.get(time_control)
+        if cell is None:
+            return None
+        words, _ = self._panel_ocr_words(top_y_offset=0.0, height_steps=1.0)
+        if not words:
+            return None
+        text = "".join(re.sub(r"[^a-z0-9]", "", t) for t in (w[0] for w in words))
+        if not text:
+            return None
+        try:
+            minutes, increment = (int(part) for part in time_control.split("+"))
+        except (ValueError, TypeError):
+            return None
+        token = f"{minutes}min" if increment == 0 else f"{minutes}{increment}"
+        return token in text and cell[1] in text
+
+    def _tc_clock_matches(self, time_control):
+        """True/False from the lobby preview clock, None if unreadable."""
+        expected = self._expected_tc_seconds(time_control)
+        if expected is None:
+            return None
+        try:
+            reading = read_clock(capture_bottom_clock(state="play"))
+        except Exception:
+            return None
+        if reading is None:
+            return None
+        return abs(int(reading) - int(expected)) <= 5
+
+    def _time_control_selected(self, time_control):
+        """Confirm the requested control is actually selected on the lobby.
+
+        One independent reading is enough, but a positive mismatch from either
+        reading rejects the selection. That matters because chess.com leaves
+        the default 1 min (Bullet) selected when a grid click misses; going on
+        to Start Game would start a 60s game that new-game detection then
+        rejects while expecting 180s.
+        """
+        label_ok = self._tc_label_matches(time_control)
+        clock_ok = self._tc_clock_matches(time_control)
+        confirmed = (
+            label_ok is not False
+            and clock_ok is not False
+            and (label_ok is True or clock_ok is True)
+        )
+        return confirmed, label_ok, clock_ok
 
     def start_new_game(self, actions, time_control="1+0"):
         """
@@ -775,6 +982,27 @@ class ChessComSite(Site):
             actions.click(pos[0], pos[1], tolerance=tolerance, clicks=1,
                           duration=np.random.uniform(0.3, 0.7))
 
+        # 0. Never navigate away from an already-running matchmaking search by
+        #    clicking left-nav "Play": if chess.com pairs that seek while the
+        #    tab leaves /play/online, the unseen game forfeits ~15-20s later as
+        #    "Game Abandoned" (2026-12-26_12-26-33). Keep a matching search
+        #    alive; cancel a mismatched one cleanly before re-seeking.
+        active_cancel = self._find_active_seek_cancel()
+        if active_cancel is not None:
+            clock_ok = self._tc_clock_matches(time_control)
+            if clock_ok is not False:
+                actions.log(
+                    f"chess.com: matchmaking search for {time_control} is already "
+                    "active on screen; keeping existing seek alive. \n"
+                )
+                return True
+            actions.log(
+                f"chess.com: active search does not match {time_control}; "
+                f"clicking Cancel at {active_cancel} before re-seeking. \n"
+            )
+            click(active_cancel)
+            actions.sleep(0.8)
+
         # 1. left nav "Play" -> the /play page and its right-hand panel
         play_nav = self._find_play_nav_button() or self._at(PLAY_MENU_OFFSET)
         click(play_nav)
@@ -787,34 +1015,120 @@ class ChessComSite(Site):
         if self._find_start_game_button() is None:
             play_online = self._find_play_online_card() or self._at(PLAY_ONLINE_OFFSET)
             click(play_online)
+            actions.sleep(NEW_GAME_PANEL_SETTLE)
             if self._wait_for_new_game_panel(actions, retry_click=click) is None:
                 actions.log(
                     "chess.com: New Game panel never appeared after Play -> Play Online; "
                     "not seeking rather than clicking blind. \n")
                 return False
 
-        # 3. open the time-control dropdown (grab Start Game's horizontal span
-        #    while we know the New Game panel is up, since it matches the exact
-        #    width of the 3-column time-control grid at any resolution)
-        start_box = self._find_start_game_box()
-        panel_x_bounds = (
-            (start_box[0], start_box[0] + start_box[2]) if start_box is not None else None
-        )
-        dropdown = self._find_tc_dropdown() or self._at(TIME_CONTROL_DROPDOWN_OFFSET)
-        click(dropdown)
-        actions.sleep(0.8)
-
-        # 4. the time control itself
+        # 3/4. open the time-control dropdown and pick the requested control.
+        # Poll for the expanded grid instead of sleeping a fixed amount, then
+        # verify the selection actually took before trusting Start Game. A
+        # missed click leaves the default 1 min (Bullet) selected, which would
+        # otherwise start a 60s game against an expected 180s clock.
         column, row = cell
-        tc_pos = self._find_tc_cell(column, row, panel_x_bounds=panel_x_bounds) or (
-            START_X + _TC_COLUMN_OFFSETS[column] * STEP,
-            START_Y + _TC_ROW_OFFSETS[row] * STEP,
+        selected = False
+        initial_box = self._find_start_game_box()
+        collapsed_start_box = (
+            initial_box if self._is_collapsed_start_box(initial_box) else None
         )
-        click(tc_pos, tolerance=15)
-        actions.sleep(0.5)
+        for attempt in range(1, TC_SELECTION_ATTEMPTS + 1):
+            # The Start Game button gives the panel's horizontal span at any y,
+            # while vertical fallback offsets require its collapsed y-position.
+            start_box = self._find_start_game_box()
+            if self._is_collapsed_start_box(start_box):
+                collapsed_start_box = start_box
+            anchor_box = (
+                start_box if self._is_collapsed_start_box(start_box)
+                else collapsed_start_box
+            )
+            box_for_x = start_box if start_box is not None else collapsed_start_box
+            panel_x_bounds = (
+                (box_for_x[0], box_for_x[0] + box_for_x[2])
+                if box_for_x is not None else None
+            )
+            grid_open = self._tc_grid_open() or (
+                start_box is not None and not self._is_collapsed_start_box(start_box)
+            )
+            tc_pos = (
+                self._find_tc_cell(column, row, panel_x_bounds=panel_x_bounds)
+                if grid_open else None
+            )
+            if tc_pos is None and not grid_open:
+                dropdown = self._find_tc_dropdown()
+                source = "ocr"
+                if dropdown is None:
+                    source = "fallback"
+                    dropdown = self._fallback_tc_dropdown(anchor_box)
+                actions.log(
+                    f"chess.com: opening time-control dropdown at {dropdown} ({source}). \n"
+                )
+                click(dropdown)
+                deadline = time.time() + TC_GRID_TIMEOUT
+                while time.time() < deadline:
+                    actions.sleep(TC_GRID_POLL)
+                    tc_pos = self._find_tc_cell(
+                        column, row, panel_x_bounds=panel_x_bounds)
+                    if tc_pos is not None:
+                        break
+            if tc_pos is None:
+                tc_pos = self._fallback_tc_cell(anchor_box, column, row)
+                actions.log(
+                    f"chess.com: time-control cell {time_control} not located by OCR; "
+                    f"using fallback {tc_pos}. \n"
+                )
+            else:
+                actions.log(
+                    f"chess.com: clicking time control {time_control} at {tc_pos}. \n"
+                )
+            click(tc_pos, tolerance=12)
+            actions.sleep(TC_SELECTION_SETTLE)
+            confirmed, label_ok, clock_ok = self._time_control_selected(time_control)
+            if not confirmed:
+                # Give a slow page one more look before calling the click a miss.
+                actions.sleep(TC_SELECTION_RECHECK)
+                confirmed, label_ok, clock_ok = self._time_control_selected(time_control)
+            if confirmed:
+                # Re-confirm after a settle: a still-loading lobby can finish
+                # rendering and snap back to its default 1 min after the first
+                # visual selection. Also locate Start Game before the final
+                # check so the click follows verification as closely as possible.
+                actions.sleep(TC_SELECTION_SETTLE)
+                start = self._find_start_game_button()
+                confirmed, label_ok, clock_ok = self._time_control_selected(time_control)
+            if confirmed:
+                actions.log(
+                    f"chess.com: time control {time_control} selected "
+                    f"(label={label_ok}, clock={clock_ok}). \n"
+                )
+                selected = True
+                break
+            actions.log(
+                f"chess.com: time control {time_control} not confirmed after attempt "
+                f"{attempt}/{TC_SELECTION_ATTEMPTS} "
+                f"(label={label_ok}, clock={clock_ok}); retrying. \n"
+            )
+            # A miss inside an open grid leaves it expanded; close it so the
+            # next attempt's dropdown click opens rather than toggles it shut,
+            # and so giving up on attempt 3 never leaves an open grid pushing
+            # lobby buttons down into GAME_CONTROLS_BOX.
+            cur_box = self._find_start_game_box()
+            if self._tc_grid_open() or (
+                cur_box is not None and not self._is_collapsed_start_box(cur_box)
+            ):
+                dropdown = self._find_tc_dropdown() or self._fallback_tc_dropdown(
+                    anchor_box
+                )
+                click(dropdown)
+                actions.sleep(0.4)
+        if not selected:
+            actions.log(
+                "chess.com: could not select time control {}; not clicking Start Game. \n".format(
+                    time_control))
+            return False
 
-        # 5. Start Game, located by colour because step 3 moves it
-        start = self._find_start_game_button()
+        # 5. Start Game, located by colour because opening the dropdown moves it
         if start is None:
             start = self._at(START_GAME_FALLBACK_OFFSET)
             actions.log("chess.com: Start Game button not found by colour, using fallback position. \n")

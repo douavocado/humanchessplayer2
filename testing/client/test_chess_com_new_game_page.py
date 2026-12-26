@@ -145,12 +145,20 @@ class GameControlsBandTest(unittest.TestCase):
 class _ScriptedSite(ChessComSite):
     """detect_new_game with everything but the page test forced to 'yes'."""
 
-    def __init__(self, controls, start_button=None, modal=False, arena_lobby=False):
+    def __init__(
+        self,
+        controls,
+        start_button=None,
+        modal=False,
+        arena_lobby=False,
+        casual_lobby=False,
+    ):
         super().__init__()
         self._controls = controls
         self._start_button = start_button
         self._modal = modal
         self._arena_lobby = arena_lobby
+        self._casual_lobby = casual_lobby
 
     def _game_controls_visible(self):
         return self._controls
@@ -163,6 +171,9 @@ class _ScriptedSite(ChessComSite):
 
     def _is_arena_lobby_visible(self):
         return self._arena_lobby
+
+    def _is_casual_lobby_visible(self):
+        return self._casual_lobby
 
 
 class DetectNewGameTest(unittest.TestCase):
@@ -217,6 +228,44 @@ class DetectNewGameTest(unittest.TestCase):
     def test_refuses_arena_lobby_even_when_game_controls_band_is_non_flat(self):
         site = _ScriptedSite(controls=True, arena_lobby=True)
         self.assertIsNone(site.detect_new_game(expected_time=60))
+
+    def test_refuses_casual_lobby_when_expanded_dropdown_pushes_buttons_into_controls_band(self):
+        """2026-12-26_12-26-33: expanded time-control dropdown on /play/online
+        pushed 'Custom Challenge / Play a Friend / Tournaments' into
+        GAME_CONTROLS_BOX -> controls=True on a lobby preview board."""
+        site = _ScriptedSite(controls=True, casual_lobby=True)
+        self.assertIsNone(site.detect_new_game(expected_time=60))
+
+    def test_casual_lobby_ocr_classifier_separates_lobby_and_searching_from_live_game(self):
+        site = ChessComSite()
+
+        # Active casual search ('Searching.. / Cancel')
+        site._panel_ocr_words = lambda top_y_offset=0.0, height_steps=7.5: (
+            [(t, 0, 0, 10, 10) for t in ("new", "game", "searching", "3min", "still", "searching..", "cancel")],
+            (0, 0, 100, 100),
+        )
+        self.assertTrue(site._is_casual_lobby_visible())
+
+        # /play/online New Game panel (collapsed or expanded)
+        site._panel_ocr_words = lambda top_y_offset=0.0, height_steps=7.5: (
+            [(t, 0, 0, 10, 10) for t in ("new", "game", "custom", "challenge", "play", "a", "friend", "tournaments")],
+            (0, 0, 100, 100),
+        )
+        self.assertTrue(site._is_casual_lobby_visible())
+
+        # Expanded 3x3 time-control grid
+        site._panel_ocr_words = lambda top_y_offset=0.0, height_steps=7.5: (
+            [(t, 0, 0, 10, 10) for t in ("bullet", "1min", "blitz", "3min", "rapid", "10min")],
+            (0, 0, 100, 100),
+        )
+        self.assertTrue(site._is_casual_lobby_visible())
+
+        # Real live game page ('Moves | Chat | Info' tab bar)
+        site._panel_ocr_words = lambda top_y_offset=0.0, height_steps=7.5: (
+            [(t, 0, 0, 10, 10) for t in ("play", "new", "game", "moves", "chat", "info", "1.", "nf3")],
+            (0, 0, 100, 100),
+        )
+        self.assertFalse(site._is_casual_lobby_visible())
 
     def test_a_board_that_is_not_start_like_is_still_refused(self):
         board = chess.Board()
