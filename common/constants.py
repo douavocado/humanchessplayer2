@@ -690,30 +690,32 @@ MOUSE_DIST_URGENCY_RAMP = 0.55
 MOUSE_TO_DIST_MOVE_MULTIPLIER = 0.45
 SCRAMBLE_UNDO_CP_PENALTY = 55.0
 
-# --- UltraBullet tunnel vision / directional focus ---
+# --- Time-pressure tunnel vision / directional focus ---
 # Extreme time pressure narrows attention onto a local objective for a few
 # moves (hunt a loose piece, check/mate the king, set a bait, or keep pushing
-# the same piece) instead of re-scanning the whole board every move. Focus is
-# chosen in engine_components/tunnel_vision.py and lasts 2-4 of our moves,
-# with a bonus large enough to beat small eval/prior gaps but not a real
-# tactical drop.
-ULTRABULLET_TUNNEL_MIN_DURATION_PLIES = 4
-ULTRABULLET_TUNNEL_MAX_DURATION_PLIES = 8
-ULTRABULLET_TUNNEL_MAX_EXTRA_ROOT_MOVES = 3
-ULTRABULLET_TUNNEL_CHECK_CP = 70.0
-ULTRABULLET_TUNNEL_MATE_CP = 100.0
-ULTRABULLET_TUNNEL_TARGET_CAPTURE_CP = 120.0
-ULTRABULLET_TUNNEL_TARGET_ATTACK_CP = 95.0
-ULTRABULLET_TUNNEL_CAPTURE_CP = 30.0
-ULTRABULLET_TUNNEL_SAME_PIECE_CP = 55.0
-ULTRABULLET_TUNNEL_APPROACH_CP = 30.0
-ULTRABULLET_TUNNEL_PAWN_PUSH_CP = 20.0
-ULTRABULLET_TUNNEL_BAIT_CP = 95.0
-ULTRABULLET_TUNNEL_THREAT_PER_POINT_CP = 6.0
-ULTRABULLET_TUNNEL_THREAT_CAP_CP = 40.0
-ULTRABULLET_TUNNEL_OFF_FOCUS_CP = 50.0
-ULTRABULLET_TUNNEL_LOSING_EVAL = -150.0
-ULTRABULLET_TUNNEL_LOSING_MULT = 0.75
+# the same piece) instead of re-scanning the whole board every move. Gated by
+# the clock state (own clock < SCRAMBLE_MOUSE_MAX_TIME, or both-sides time
+# scramble), so it applies from move 1 of UltraBullet and in late scrambles
+# of slower controls alike. Focus is chosen in
+# engine_components/tunnel_vision.py and lasts 2-4 of our moves, with a bonus
+# large enough to beat small eval/prior gaps but not a real tactical drop.
+SCRAMBLE_TUNNEL_MIN_DURATION_PLIES = 4
+SCRAMBLE_TUNNEL_MAX_DURATION_PLIES = 8
+SCRAMBLE_TUNNEL_MAX_EXTRA_ROOT_MOVES = 3
+SCRAMBLE_TUNNEL_CHECK_CP = 70.0
+SCRAMBLE_TUNNEL_MATE_CP = 100.0
+SCRAMBLE_TUNNEL_TARGET_CAPTURE_CP = 120.0
+SCRAMBLE_TUNNEL_TARGET_ATTACK_CP = 95.0
+SCRAMBLE_TUNNEL_CAPTURE_CP = 30.0
+SCRAMBLE_TUNNEL_SAME_PIECE_CP = 55.0
+SCRAMBLE_TUNNEL_APPROACH_CP = 30.0
+SCRAMBLE_TUNNEL_PAWN_PUSH_CP = 20.0
+SCRAMBLE_TUNNEL_BAIT_CP = 95.0
+SCRAMBLE_TUNNEL_THREAT_PER_POINT_CP = 6.0
+SCRAMBLE_TUNNEL_THREAT_CAP_CP = 40.0
+SCRAMBLE_TUNNEL_OFF_FOCUS_CP = 50.0
+SCRAMBLE_TUNNEL_LOSING_EVAL = -150.0
+SCRAMBLE_TUNNEL_LOSING_MULT = 0.75
 
 # --- Focused winning conversion in time scrambles (common/board_information.py) ---
 # When low on time (<= WIN_SCRAMBLE_MAX_TIME) and decisively winning

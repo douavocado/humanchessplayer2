@@ -6,7 +6,7 @@ import unittest
 
 import chess
 
-from common.constants import ULTRABULLET_TUNNEL_TARGET_CAPTURE_CP
+from common.constants import SCRAMBLE_TUNNEL_TARGET_CAPTURE_CP
 from engine_components import human_search, tunnel_vision
 from engine_components.human_move_logic import human_scramble_mouse_adjustments
 
@@ -48,18 +48,23 @@ class TestStrongerMouseDistancePricing(unittest.TestCase):
         self.assertLess(adj["d4d7"], adj["d4d5"] - 20.0)
 
 
-class TestUltrabulletTunnelFocus(unittest.TestCase):
-    def test_focus_only_active_in_ultrabullet(self):
+class TestTunnelFocus(unittest.TestCase):
+    def test_focus_active_under_time_pressure_regardless_of_control_label(self):
         board = chess.Board("4k3/8/8/3n4/2P5/8/8/4K3 w - - 0 1")
         probs = {"c4d5": 0.6, "e1f2": 0.4}
-        bullet_eng = _engine(base_initial_time=60, own_time=55)
-        self.assertIsNone(tunnel_vision.prepare_focus(bullet_eng, board, probs))
-        self.assertIsNone(bullet_eng.tunnel_focus)
+        relaxed_eng = _engine(base_initial_time=60, own_time=55)
+        self.assertIsNone(tunnel_vision.prepare_focus(relaxed_eng, board, probs))
+        self.assertIsNone(relaxed_eng.tunnel_focus)
+        # Late scramble in a 60+0 game: same low clock engages the tunnel.
+        bullet_scramble_eng = _engine(base_initial_time=60, own_time=14)
+        focus_bullet = tunnel_vision.prepare_focus(bullet_scramble_eng, board, probs)
+        self.assertIsNotNone(focus_bullet)
+        self.assertEqual(focus_bullet["kind"], "hunt")
+        self.assertEqual(focus_bullet["target_sq"], chess.D5)
         ultra_eng = _engine(base_initial_time=15, own_time=14)
         focus = tunnel_vision.prepare_focus(ultra_eng, board, probs)
         self.assertIsNotNone(focus)
         self.assertEqual(focus["kind"], "hunt")
-        self.assertEqual(focus["target_sq"], chess.D5)
 
     def test_focus_follows_moved_piece_and_expires(self):
         # White's focused knight started on g1 and moved to f3; ply is 2 now.
@@ -94,7 +99,7 @@ class TestUltrabulletTunnelFocus(unittest.TestCase):
         adj = tunnel_vision.adjustments(
             eng, board, {"c4d5": [0, 1], "e1f2": [0, 1]}, focus=focus
         )
-        self.assertGreaterEqual(adj["c4d5"], ULTRABULLET_TUNNEL_TARGET_CAPTURE_CP)
+        self.assertGreaterEqual(adj["c4d5"], SCRAMBLE_TUNNEL_TARGET_CAPTURE_CP)
         self.assertLess(adj["e1f2"], 0.0)
         self.assertGreater(adj["c4d5"] - adj["e1f2"], 150.0)
 
@@ -112,7 +117,7 @@ class TestUltrabulletTunnelFocus(unittest.TestCase):
         self.assertEqual(root[0], "e1f2")
         self.assertIn("c4d5", root)
 
-    def test_downstream_pipeline_applies_tunnel_bonus_only_for_ultrabullet(self):
+    def test_downstream_pipeline_applies_tunnel_bonus_under_time_pressure(self):
         board = chess.Board("4k3/8/8/3n4/2P5/8/8/4K3 w - - 0 1")
         evals = {"c4d5": [20, 1], "e1f2": [20, 1], "e1d2": [20, 1]}
         probs = {"c4d5": 0.5, "e1f2": 0.3, "e1d2": 0.2}
@@ -124,8 +129,8 @@ class TestUltrabulletTunnelFocus(unittest.TestCase):
             "expires_ply": 10,
         }
         dials = {}
-        for label, base in (("ultra", 15), ("bullet", 60)):
-            eng = _engine(base_initial_time=base, own_time=14 if base == 15 else 55)
+        for label, own_time in (("low_clock", 14), ("relaxed", 55)):
+            eng = _engine(base_initial_time=60, own_time=own_time)
             eng.tunnel_focus = dict(focus)
             _priced, _liq, _lb, progress, _prior = (
                 human_search._apply_downstream_pricing_and_bonuses(
@@ -134,7 +139,7 @@ class TestUltrabulletTunnelFocus(unittest.TestCase):
                 )
             )
             dials[label] = progress.get("c4d5", 0.0) - progress.get("e1f2", 0.0)
-        self.assertGreater(dials["ultra"] - dials["bullet"], 150.0)
+        self.assertGreater(dials["low_clock"] - dials["relaxed"], 150.0)
 
 
 if __name__ == "__main__":

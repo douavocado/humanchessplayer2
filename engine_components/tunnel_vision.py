@@ -10,8 +10,10 @@ it into:
 * centipawn adjustments so objective moves dominate similarly-evaluated
   alternatives without overriding a genuinely large tactical gap.
 
-UltraBullet only (``is_ultrabullet_time_control``); slower controls keep the
-normal search untouched.
+Active under extreme time pressure (own clock below
+``SCRAMBLE_MOUSE_MAX_TIME``, or a both-sides time scramble) -- that covers
+UltraBullet from move 1 and late scrambles in slower controls alike; relaxed
+play keeps the normal search untouched.
 """
 from __future__ import annotations
 
@@ -25,25 +27,26 @@ from common.board_information import (
     practical_bait_move_info,
     resolve_own_last_move,
 )
-from common.clock_conditions import is_ultrabullet_time_control
+from common.clock_conditions import is_time_scramble_frenzy, own_opp_clocks
 from common.constants import (
-    ULTRABULLET_TUNNEL_APPROACH_CP,
-    ULTRABULLET_TUNNEL_BAIT_CP,
-    ULTRABULLET_TUNNEL_CAPTURE_CP,
-    ULTRABULLET_TUNNEL_CHECK_CP,
-    ULTRABULLET_TUNNEL_LOSING_EVAL,
-    ULTRABULLET_TUNNEL_LOSING_MULT,
-    ULTRABULLET_TUNNEL_MATE_CP,
-    ULTRABULLET_TUNNEL_MAX_DURATION_PLIES,
-    ULTRABULLET_TUNNEL_MAX_EXTRA_ROOT_MOVES,
-    ULTRABULLET_TUNNEL_MIN_DURATION_PLIES,
-    ULTRABULLET_TUNNEL_OFF_FOCUS_CP,
-    ULTRABULLET_TUNNEL_PAWN_PUSH_CP,
-    ULTRABULLET_TUNNEL_SAME_PIECE_CP,
-    ULTRABULLET_TUNNEL_TARGET_ATTACK_CP,
-    ULTRABULLET_TUNNEL_TARGET_CAPTURE_CP,
-    ULTRABULLET_TUNNEL_THREAT_CAP_CP,
-    ULTRABULLET_TUNNEL_THREAT_PER_POINT_CP,
+    SCRAMBLE_MOUSE_MAX_TIME,
+    SCRAMBLE_TUNNEL_APPROACH_CP,
+    SCRAMBLE_TUNNEL_BAIT_CP,
+    SCRAMBLE_TUNNEL_CAPTURE_CP,
+    SCRAMBLE_TUNNEL_CHECK_CP,
+    SCRAMBLE_TUNNEL_LOSING_EVAL,
+    SCRAMBLE_TUNNEL_LOSING_MULT,
+    SCRAMBLE_TUNNEL_MATE_CP,
+    SCRAMBLE_TUNNEL_MAX_DURATION_PLIES,
+    SCRAMBLE_TUNNEL_MAX_EXTRA_ROOT_MOVES,
+    SCRAMBLE_TUNNEL_MIN_DURATION_PLIES,
+    SCRAMBLE_TUNNEL_OFF_FOCUS_CP,
+    SCRAMBLE_TUNNEL_PAWN_PUSH_CP,
+    SCRAMBLE_TUNNEL_SAME_PIECE_CP,
+    SCRAMBLE_TUNNEL_TARGET_ATTACK_CP,
+    SCRAMBLE_TUNNEL_TARGET_CAPTURE_CP,
+    SCRAMBLE_TUNNEL_THREAT_CAP_CP,
+    SCRAMBLE_TUNNEL_THREAT_PER_POINT_CP,
 )
 
 _TARGET_ORDER = (
@@ -56,7 +59,12 @@ _TARGET_ORDER = (
 
 
 def is_active(engine) -> bool:
-    return engine is not None and is_ultrabullet_time_control(engine)
+    if engine is None:
+        return False
+    own, _opp = own_opp_clocks(engine)
+    if own is not None and own < SCRAMBLE_MOUSE_MAX_TIME:
+        return True
+    return is_time_scramble_frenzy(engine)
 
 
 def _top_moves(board, move_probs, limit=16, min_prob=0.004):
@@ -237,8 +245,8 @@ def _choose_focus(board, move_probs, input_info):
             break
     kind, _w, target_sq, focus_piece = chosen
     ttl = int(np.random.randint(
-        ULTRABULLET_TUNNEL_MIN_DURATION_PLIES,
-        ULTRABULLET_TUNNEL_MAX_DURATION_PLIES + 1,
+        SCRAMBLE_TUNNEL_MIN_DURATION_PLIES,
+        SCRAMBLE_TUNNEL_MAX_DURATION_PLIES + 1,
     ))
     return {
         "kind": kind,
@@ -287,7 +295,7 @@ def prepare_focus(engine, board, move_probs):
     """Return this move's tunnel focus, creating/replacing it when expired.
 
     Stores it on ``engine.tunnel_focus`` so the next move can continue the
-    same local objective.  Inactive (and clears state) outside UltraBullet.
+    same local objective.  Inactive (and clears state) outside time pressure.
     """
     if not is_active(engine):
         if engine is not None:
@@ -354,10 +362,10 @@ def _score_move(board, move, focus):
     is_capture = board.is_capture(move)
 
     if is_check:
-        bonus += ULTRABULLET_TUNNEL_CHECK_CP * (1.4 if kind == "king" else 0.8)
+        bonus += SCRAMBLE_TUNNEL_CHECK_CP * (1.4 if kind == "king" else 0.8)
         related = True
     if is_mate:
-        bonus += ULTRABULLET_TUNNEL_MATE_CP
+        bonus += SCRAMBLE_TUNNEL_MATE_CP
         related = True
 
     if is_capture:
@@ -366,13 +374,13 @@ def _score_move(board, move, focus):
             and target_sq is not None
             and move.to_square == target_sq
         ):
-            bonus += ULTRABULLET_TUNNEL_TARGET_CAPTURE_CP
+            bonus += SCRAMBLE_TUNNEL_TARGET_CAPTURE_CP
         else:
             cap_pt = board.piece_type_at(move.to_square)
             cap_val = PIECE_VALS.get(
                 cap_pt, 1 if board.is_en_passant(move) else 0
             )
-            bonus += ULTRABULLET_TUNNEL_CAPTURE_CP * min(
+            bonus += SCRAMBLE_TUNNEL_CAPTURE_CP * min(
                 max(cap_val, 1) / 3.0, 1.5
             )
         related = True
@@ -386,7 +394,7 @@ def _score_move(board, move, focus):
             new_attacker = bool(after_att & ~before_att)
             if moved_attacks or new_attacker:
                 mult = 1.2 if kind in ("hunt", "king") else 0.8
-                bonus += ULTRABULLET_TUNNEL_TARGET_ATTACK_CP * mult
+                bonus += SCRAMBLE_TUNNEL_TARGET_ATTACK_CP * mult
                 related = True
 
     if kind == "king" and target_sq is not None:
@@ -394,36 +402,36 @@ def _score_move(board, move, focus):
             euclidean_square_distance(move.to_square, target_sq)
             < euclidean_square_distance(move.from_square, target_sq) - 0.1
         ):
-            bonus += ULTRABULLET_TUNNEL_APPROACH_CP * 0.5
+            bonus += SCRAMBLE_TUNNEL_APPROACH_CP * 0.5
             related = True
 
     if piece_sq is not None and move.from_square == piece_sq:
         related = True
-        bonus += ULTRABULLET_TUNNEL_SAME_PIECE_CP
+        bonus += SCRAMBLE_TUNNEL_SAME_PIECE_CP
         if target_sq is not None and (
             euclidean_square_distance(move.to_square, target_sq)
             < euclidean_square_distance(move.from_square, target_sq) - 0.1
         ):
-            bonus += ULTRABULLET_TUNNEL_APPROACH_CP
+            bonus += SCRAMBLE_TUNNEL_APPROACH_CP
         if board.piece_type_at(move.from_square) == chess.PAWN:
-            bonus += ULTRABULLET_TUNNEL_PAWN_PUSH_CP
+            bonus += SCRAMBLE_TUNNEL_PAWN_PUSH_CP
 
     if kind == "bait":
         is_bait, _info = practical_bait_move_info(board, move)
         if is_bait:
-            bonus += ULTRABULLET_TUNNEL_BAIT_CP
+            bonus += SCRAMBLE_TUNNEL_BAIT_CP
             related = True
 
     threat_val = _new_threat_value(board, after, move, own, opp)
     if threat_val > 0.0:
         bonus += min(
-            ULTRABULLET_TUNNEL_THREAT_CAP_CP,
-            threat_val * ULTRABULLET_TUNNEL_THREAT_PER_POINT_CP,
+            SCRAMBLE_TUNNEL_THREAT_CAP_CP,
+            threat_val * SCRAMBLE_TUNNEL_THREAT_PER_POINT_CP,
         )
         related = True
 
     if not related:
-        bonus -= ULTRABULLET_TUNNEL_OFF_FOCUS_CP
+        bonus -= SCRAMBLE_TUNNEL_OFF_FOCUS_CP
     return bonus, related
 
 
@@ -432,7 +440,7 @@ def augment_root_moves(board, focus, move_probs, root_moves, max_extra=None):
     if focus is None:
         return root_moves
     if max_extra is None:
-        max_extra = ULTRABULLET_TUNNEL_MAX_EXTRA_ROOT_MOVES
+        max_extra = SCRAMBLE_TUNNEL_MAX_EXTRA_ROOT_MOVES
     if max_extra <= 0:
         return root_moves
     top = _top_moves(board, move_probs, limit=30, min_prob=0.002)
@@ -465,8 +473,8 @@ def adjustments(engine, board, move_evals, focus=None):
     ]
     best_eval = max(valid_vals) if valid_vals else None
     mult = 1.0
-    if best_eval is not None and best_eval < ULTRABULLET_TUNNEL_LOSING_EVAL:
-        mult = ULTRABULLET_TUNNEL_LOSING_MULT
+    if best_eval is not None and best_eval < SCRAMBLE_TUNNEL_LOSING_EVAL:
+        mult = SCRAMBLE_TUNNEL_LOSING_MULT
     out = {}
     for move_uci in move_evals:
         try:
