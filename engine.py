@@ -1048,21 +1048,31 @@ class Engine:
             # premove volume falling 14.0% -> 5.8% once it was enabled.
             after_board = self.current_board.copy()
             after_board.push(chess.Move.from_uci(self.book_fast_move))
-            book_pm = opening_book.book_premove(self, after_board)
-            if book_pm is not None:
-                return_dic["premove"] = book_pm[0]
-                self.log += "Opening book fast path queuing book premove {} (expecting {}). \n".format(
-                    book_pm[0], book_pm[1])
-            else:
-                side = self.input_info["side"]
-                premove = None
-                if (is_time_scramble_frenzy(self)
-                        or (self.input_info.get("self_initial_time")
-                            or 60.0) <= GENERAL_PREMOVE_MAX_INITIAL_SECONDS):
-                    premove = self.get_own_plan_premove(after_board, side)
-                    if premove is None:
-                        premove = self.get_premove(after_board, side)
-                return_dic["premove"] = premove
+            side = self.input_info["side"]
+            premove = None
+            own_plan_channel = (
+                is_time_scramble_frenzy(self)
+                or (self.input_info.get("self_initial_time") or 60.0)
+                <= GENERAL_PREMOVE_MAX_INITIAL_SECONDS
+            )
+            if own_plan_channel:
+                # Prefer the robust own-plan reply over a book premove that
+                # only fires if the opponent plays the predicted book move;
+                # fall back to the book/reactive search when own-plan has no
+                # safe candidate.
+                premove = self.get_own_plan_premove(after_board, side)
+                if premove is not None:
+                    self.log += "Opening book fast path queuing own-plan premove {}. \n".format(
+                        premove)
+            if premove is None:
+                book_pm = opening_book.book_premove(self, after_board)
+                if book_pm is not None:
+                    premove = book_pm[0]
+                    self.log += "Opening book fast path queuing book premove {} (expecting {}). \n".format(
+                        book_pm[0], book_pm[1])
+                elif own_plan_channel:
+                    premove = self.get_premove(after_board, side)
+            return_dic["premove"] = premove
             return_dic["ponder_dic"] = None
             self.book_fast_move = None
             self.log += "Opening book fast path: playing {} in {} seconds without analysis. \n".format(

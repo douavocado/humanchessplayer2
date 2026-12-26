@@ -48,6 +48,9 @@ from common.constants import (
     FLAG_RACE_TIME,
     FOLLOW_ON_PREMOVE_MAX_BUDGET,
     FOLLOW_ON_PREMOVE_MIN_CLOCK,
+    GENERAL_OWN_PLAN_PREMOVE_PROB,
+    GENERAL_PREMOVE_MAX_INITIAL_SECONDS,
+    GENERAL_PREMOVE_PROPENSITY_FLOOR,
     MAX_CONSECUTIVE_PREMOVES,
     SCRAMBLE_MOUSE_MAX_TIME,
     SCRAMBLE_PREMOVE_PROPENSITY_FLOOR,
@@ -605,15 +608,32 @@ def get_follow_on_premove(
 
     safe_tolerance = _scramble_premove_safe_tolerance(engine)
 
-    # Low-clock both-sides scramble: keep chaining own-plan premoves, unless a
+    # Scramble and fast games share the own-plan follow-on channel: keep
+    # chaining robust non-capture premoves across opponent replies, unless a
     # clear passed-pawn promotion ladder should take priority (handled below).
+    in_scramble = is_time_scramble_frenzy(engine)
+    fast_general_channel = self_initial_time <= GENERAL_PREMOVE_MAX_INITIAL_SECONDS
     lead_passer_early = designated_lead_passer(board, side, cursor_sq=None)
+    if in_scramble:
+        own_plan_prob = min(
+            SCRAMBLE_FULL_PREMOVE_PROB
+            * max(premove_sf, SCRAMBLE_PREMOVE_PROPENSITY_FLOOR),
+            0.95,
+        )
+    elif fast_general_channel:
+        own_plan_prob = min(
+            GENERAL_OWN_PLAN_PREMOVE_PROB
+            * max(premove_sf, GENERAL_PREMOVE_PROPENSITY_FLOOR),
+            0.95,
+        )
+    else:
+        own_plan_prob = 0.0
     if (
-        is_time_scramble_frenzy(engine)
+        (in_scramble or fast_general_channel)
         and lead_passer_early is None
         and not _deadline_expired(deadline)
         and consecutive_count <= max_consec
-        and np.random.random() < min(SCRAMBLE_FULL_PREMOVE_PROB * max(premove_sf, 1.0), 0.95)
+        and np.random.random() < own_plan_prob
     ):
         own_pm = get_own_plan_premove(engine, board, side, deadline=deadline)
         if own_pm is not None and check_safe_premove(

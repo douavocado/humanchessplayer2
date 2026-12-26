@@ -43,7 +43,6 @@ from common.constants import (
     OPENING_PACE_MIDGAME_FRACTION, OPENING_PACE_RAMP_START_PLY,
     OPENING_PACE_RAMP_END_PLY,
     SHORT_TC_PACE_MAX_SECONDS, SHORT_TC_BASE_TIME_SCALE,
-    SHORT_TC_OPENING_MAX_PLY, SHORT_TC_OPENING_BASE_TIME_SCALE,
     OPP_BLUNDER_STARTLE_MULTIPLIER, OPP_BLUNDER_STARTLE_MULTIPLIER_LOW_TIME,
     OPP_BLUNDER_STARTLE_LOW_TIME_THRESHOLD,
     CLOCK_BUDGET_TOTAL_MOVES, CLOCK_BUDGET_MIN_MOVES_LEFT,
@@ -328,16 +327,6 @@ def get_time_taken(engine, obvious=False, human_filters=True):
                 game_phase, w_mid, _tc.label)
 
         engine.log += "Base time after game phase analysis: {} \n".format(base_time)
-
-        # Short controls: keep the opening snappy even when quickness is set
-        # for a human-paced middlegame. Only applies through the early
-        # development plies, so non-opening moves keep the slow quickness.
-        if (self_initial_time <= SHORT_TC_PACE_MAX_SECONDS
-                and engine.current_board.ply() <= SHORT_TC_OPENING_MAX_PLY):
-            base_time *= SHORT_TC_OPENING_BASE_TIME_SCALE
-            engine.log += (
-                "Short-TC opening pace scale x{:.2f} -> {} \n"
-            ).format(SHORT_TC_OPENING_BASE_TIME_SCALE, base_time)
 
         # The sharper (more critical) the position, the more we think.
         # "Complicated position" is defined by eval-stakes -- the spread in

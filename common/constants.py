@@ -51,6 +51,16 @@ ALTER_MOVE_PROB_WEIGHTS_PTH = 'models/model_weights/alter_move_prob_nn_best.pth'
 # The HCP_PROB_MODEL environment variable overrides this without an edit.
 PROB_MODEL = "policy_tr_mixed_pin_e8.pt"
 
+# --- Non-arena rematch management -----------------------------------------
+# After a casual (non-arena) game ends, attempt to offer/accept a rematch with
+# this probability. The pause before clicking the rematch control and the wait
+# for an opponent response/new game are both sampled uniformly from these
+# ranges; if no new game appears, the caller falls back to normal matchmaking.
+# Overridable per run with --rematch-probability (and by the Controller GUI).
+REMATCH_PROBABILITY = 0.5
+REMATCH_PRE_DELAY_RANGE = (0.5, 2.0)
+REMATCH_RESPONSE_WAIT_RANGE = (4.0, 7.0)
+
 # Alter move probability model constants
 WEIRD_MOVE_SD_DIC = {"opening" : 0.01,
                      "midgame" : 0.01,
@@ -190,13 +200,6 @@ TIME_SCRAMBLE_MIN_THRESHOLD_SECONDS = 2.0
 # already have their own low-clock paths via the relative-clock factor).
 SHORT_TC_PACE_MAX_SECONDS = 20.0
 SHORT_TC_BASE_TIME_SCALE = 0.65
-# Opening-specific compression for short controls: quickness is calibrated for
-# the whole game, so at the quickness that keeps middlegame non-premove moves
-# human-paced the opening still dragged. Apply an extra scale only through the
-# early development moves (ply <= SHORT_TC_OPENING_MAX_PLY) so quickness can
-# stay slow enough elsewhere while the opening stays snappy.
-SHORT_TC_OPENING_MAX_PLY = 20
-SHORT_TC_OPENING_BASE_TIME_SCALE = 0.45
 # Outside the both-clocks-low scramble, use the same own-plan -> reactive
 # premove channel throughout fast games (not just while phase_of_game says
 # 'opening' or both clocks are below the scramble threshold). This restores
