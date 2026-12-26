@@ -73,6 +73,24 @@ DEFAULT_SETTINGS_PATH = Path.home() / ".config" / "humanchessplayer" / "auto_aud
 
 _STORE_LOCK = threading.Lock()
 
+# Chess.com's public monthly game archive lags a few minutes behind a finished
+# game, so a no_pgn attempt made immediately after the game can miss it. Keep
+# retrying a missing PGN with exponential backoff for up to a few hours instead
+# of giving up after four quick attempts (which left the just-finished game
+# permanently unaudited until a manual retry).
+NO_PGN_RETRY_MAX_ATTEMPTS = 24
+NO_PGN_RETRY_BASE_DELAY = 20.0
+NO_PGN_RETRY_MAX_DELAY = 600.0
+NO_PGN_RETRY_HORIZON_SECS = 3 * 3600.0
+
+
+def no_pgn_retry_delay(attempt: int) -> float:
+    """Seconds to wait after the *attempt*-th (1-based) no_pgn result."""
+    return min(
+        NO_PGN_RETRY_MAX_DELAY,
+        NO_PGN_RETRY_BASE_DELAY * (2 ** max(0, int(attempt) - 1)),
+    )
+
 
 @dataclass
 class AutoAuditSettings:
@@ -731,8 +749,12 @@ class AutoAuditDaemon:
                 if prev is not None:
                     if prev.status != "no_pgn":
                         continue
-                    attempts, next_ts = self._no_pgn_retries.get(rec.game_id, (1, 0.0))
-                    if attempts >= 4 or now < next_ts:
+                    attempts, next_ts = self._no_pgn_retries.get(rec.game_id, (0, 0.0))
+                    if (
+                        attempts >= NO_PGN_RETRY_MAX_ATTEMPTS
+                        or now < next_ts
+                        or (now - rec.ended_at) > NO_PGN_RETRY_HORIZON_SECS
+                    ):
                         continue
                 pending.append(rec)
 
@@ -775,7 +797,11 @@ class AutoAuditDaemon:
                         )
                         if res.status == "no_pgn":
                             att, _ = self._no_pgn_retries.get(rec.game_id, (0, 0.0))
-                            self._no_pgn_retries[rec.game_id] = (att + 1, time.time() + 25.0 * (att + 1))
+                            att += 1
+                            self._no_pgn_retries[rec.game_id] = (
+                                att,
+                                time.time() + no_pgn_retry_delay(att),
+                            )
                         save_audit_results([res], self.audit_store)
                         if self._on_result is not None:
                             try:

@@ -646,5 +646,18 @@ class TestAutoAuditStoreAndGui(unittest.TestCase):
             app.processEvents()
 
 
+class NoPgnRetryPolicyTest(unittest.TestCase):
+
+    def test_retry_backoff_grows_and_caps(self):
+        from cheat_detection.auto_audit import (
+            NO_PGN_RETRY_MAX_DELAY,
+            no_pgn_retry_delay,
+        )
+        self.assertEqual(no_pgn_retry_delay(1), 20.0)
+        self.assertEqual(no_pgn_retry_delay(2), 40.0)
+        self.assertEqual(no_pgn_retry_delay(3), 80.0)
+        self.assertEqual(no_pgn_retry_delay(99), NO_PGN_RETRY_MAX_DELAY)
+
+
 if __name__ == "__main__":
     unittest.main()
