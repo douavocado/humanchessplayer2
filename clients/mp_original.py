@@ -326,10 +326,16 @@ BLANK_BOARD_BACKOFF = 0.25
 # instead of offering the stale position to the engine.
 BOARD_NOT_VISIBLE = False
 
-# Below this much time on our own clock, skip the confirmation re-capture
-# for unlinkable scans and act on the first reading - a human under time
-# pressure is also prone to misreading the board.
+# Below this much time on our own clock, use a tighter confirmation delay
+# for unlinkable / highlight-contradicting scans rather than skipping
+# confirmation outright. Skipping confirmation under 15s adopted single-frame
+# chess.com piece-slide animations (off-centre rook -> bishop, mid-slide rook
+# over an intermediate square, rook straddling two squares -> empty board),
+# costing 2.4-3.2s per rejected illegal move and triggering fake
+# INSUFFICIENT_MATERIAL game ends. Normal linked moves never call confirmation.
 RESYNC_CONFIRM_MIN_TIME = 15
+RESYNC_CONFIRM_DELAY = 0.15
+RESYNC_CONFIRM_LOW_TIME_DELAY = 0.08
 
 # --- berserk auto-detect ---------------------------------------------------
 # Berserk halves a player's clock at the start of an arena game, and the only
@@ -926,10 +932,16 @@ def update_dynamic_info_from_screenshot(move_obj: chess.Move):
     BOARD_NOT_VISIBLE = False
     
 def _under_time_pressure():
-    """ Whether our own clock is low enough that we accept first readings
-        rather than spend time double-checking the board. """
+    """ Whether our own clock is low enough to tighten resync confirmation
+        delays so animation checks stay fast in a scramble. """
     times = DYNAMIC_INFO["self_clock_times"]
     return bool(times) and times[-1] < RESYNC_CONFIRM_MIN_TIME
+
+
+def _resync_confirm_delay():
+    """Settle delay before re-capturing a suspect (unlinkable or
+    highlight-contradicting) board scan."""
+    return RESYNC_CONFIRM_LOW_TIME_DELAY if _under_time_pressure() else RESYNC_CONFIRM_DELAY
 
 
 def _detect_berserk(clock_times, initial_time, who):
@@ -1103,15 +1115,20 @@ def detect_opponent_berserked_at_start(starting_time):
     return result
 
 
-def _confirm_board_stable(board_fen, bottom, delay=0.15):
+def _confirm_board_stable(board_fen, bottom, delay=None, expected_turn=None):
     """ Re-capture the board after a short delay and check the same piece
-        placement is still on screen.
+        placement (and, when requested, the same detected turn) is still on
+        screen.
 
         A frame that fails move-linking or turn detection is either a
         transient mid-animation misread or a genuine resync after missed
         moves. A misread never survives two captures this far apart; a
-        settled board does. Returns True if the placement reproduced.
+        settled board does. Under low clock (< RESYNC_CONFIRM_MIN_TIME) a
+        tighter delay is used rather than skipping confirmation altogether.
+        Returns True if the placement (and optional turn) reproduced.
     """
+    if delay is None:
+        delay = _resync_confirm_delay()
     time.sleep(delay)
     try:
         board_img = capture_board()
@@ -1120,7 +1137,17 @@ def _confirm_board_stable(board_fen, bottom, delay=0.15):
         return False
     if scraped_fen_sanity_issues(fen_now):
         return False
-    return chess.Board(fen_now).board_fen() == board_fen
+    board_now = chess.Board(fen_now)
+    if board_now.board_fen() != board_fen:
+        return False
+    if expected_turn is not None:
+        turn_ok = check_turn_from_last_moved(fen_now, board_img, bottom)
+        if turn_ok is None:
+            return False
+        detected_turn = board_now.turn if turn_ok else (not board_now.turn)
+        if detected_turn != expected_turn:
+            return False
+    return True
 
 
 def _link_candidates_for_unreadable_turn(fen_before, scraped_fen):
@@ -1277,9 +1304,9 @@ def update_dynamic_info_from_fullimage():
             # transient animation frame or a genuine resync; only a
             # settled board survives a second capture. Guessing the
             # turn off a transient frame is how moves get played out
-            # of turn, so confirm before adopting (unless low on time,
-            # where we accept the misread risk to move quickly).
-            if not _under_time_pressure() and not _confirm_board_stable(dummy_board.board_fen(), bottom):
+            # of turn, so always confirm before adopting (using a shorter
+            # delay under low clock).
+            if not _confirm_board_stable(dummy_board.board_fen(), bottom):
                 LOG += "Unlinkable board with unreadable turn did not survive a confirmation re-capture, discarding this scan as a transient frame. \n"
                 return
             LOG += "ERROR: Could not find turn using any method, resorting to the same turn as last turn. \n"
@@ -1300,6 +1327,21 @@ def update_dynamic_info_from_fullimage():
         # clicks is positive evidence the move never registered, so allow
         # the move loop to act (retry) again.
         AWAITING_FRESH_SCAN = False
+        return
+    elif dummy_board.board_fen() == last_tracked.board_fen() and not _confirm_board_stable(
+        dummy_board.board_fen(), bottom, expected_turn=dummy_board.turn
+    ):
+        # Identical piece placement with the opposite turn: on chess.com the
+        # yellow last-move highlights paint on frame 1 before the moving piece
+        # leaves its origin square (e.g. 80.Rg7+ still showing Rg6 with g6/g7
+        # highlighted), flipping check_turn_from_last_moved on a 0-ply board.
+        # Require both the placement AND the flipped turn to reproduce after
+        # the animation-settle delay before treating it as a real turn recovery.
+        LOG += (
+            f"Unchanged board placement {dummy_board.board_fen()} flipped turn "
+            f"({last_tracked.turn} -> {dummy_board.turn}) on a single frame "
+            "and did not survive confirmation; discarding pre-animation frame. \n"
+        )
         return
     
     # Update board fen
@@ -1333,10 +1375,11 @@ def update_dynamic_info_from_fullimage():
             # highlights, which read the same frame independently. They
             # disagree when the scrape caught a piece mid-slide over a
             # square that happened to spell a legal move (see
-            # highlights_contradict_move). A settled board reproduces on the
-            # re-capture and is adopted anyway, so the cost of a false doubt
-            # is one confirmation, not a discarded position.
-            if (last_moves and not _under_time_pressure()
+            # highlights_contradict_move). Must stay active under low clock
+            # too (the in-memory highlight check costs <0.5ms and only
+            # re-captures when a contradiction is actually seen — e.g.
+            # 87.Rc4+ caught mid-slide over c7 as c8c7).
+            if (last_moves
                     and highlights_contradict_move(
                         detect_last_move_from_img(board_img), last_moves[-1], bottom)
                     and not _confirm_board_stable(chess.Board(now_fen).board_fen(), bottom)):
@@ -1381,7 +1424,7 @@ def update_dynamic_info_from_fullimage():
                     PREMOVE_RENDER_PLACEMENT)
                 return
 
-            if not _under_time_pressure() and not _confirm_board_stable(chess.Board(now_fen).board_fen(), bottom):
+            if not _confirm_board_stable(chess.Board(now_fen).board_fen(), bottom):
                 del DYNAMIC_INFO["fens"][-1]
                 LOG += "ERROR: Couldn't find linking move between fens {} and {}, and the new board did not survive a confirmation re-capture. Discarding this scan as a transient frame. \n".format(prev_fen, now_fen)
                 return
@@ -1975,6 +2018,28 @@ def _verify_move_registered(move_uci: str, timeout: float = 0.5):
             pass
         time.sleep(0.04)
     return False
+
+
+def _should_retry_failed_move(expected_board_fen: str) -> bool:
+    """True if the on-screen board still matches the placement we chose the
+    failed move for (genuine click miss / mouse slip worth one retry).
+
+    When a move failed to register because our tracked position was stale or
+    misread (e.g. an illegal move rejected by the server while the real board
+    already shows a different position), retrying the same move blindly wastes
+    another full mouse gesture + 0.5s verification timeout.
+    """
+    bottom = "w" if GAME_INFO["playing_side"] == chess.WHITE else "b"
+    try:
+        board_img = capture_board()
+        if _board_is_blank(board_img):
+            return False
+        fen_now = get_fen_from_image(board_img, bottom=bottom, fast_mode=True)
+        if scraped_fen_sanity_issues(fen_now):
+            return False
+        return chess.Board(fen_now).board_fen() == expected_board_fen
+    except (OSError, RuntimeError, ValueError):
+        return True
 
 
 def make_premove(premove_uci: str, expected_board_fen: str) -> bool:
@@ -2608,7 +2673,7 @@ def _persist_game_history(arena=False):
 
 def run_game(arena=False):
     """ The main lopp for the client while playing the game. """
-    global DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, GAME_INFO, ENGINE, LOG
+    global DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, GAME_INFO, ENGINE, LOG, AWAITING_FRESH_SCAN
     # ponder_proc = Process(target=ponder_position)
     # ponder_proc.start()
     while True:
@@ -2676,10 +2741,13 @@ def run_game(arena=False):
                     if successful == True:
                         # We made clicks for the move successfully
                         LOG += "Made pondered moves successfully. \n"
-                    else:
+                    elif _should_retry_failed_move(current_board_fen):
                         # We try one more time, in case it was mouse slip
                         LOG += "Did not make pondered move successfully, trying once more. \n"
                         successful = make_move(response_uci, premove=premove)
+                    else:
+                        LOG += "Board on screen no longer matches pondered position; skipping retry to rescan. \n"
+                        AWAITING_FRESH_SCAN = False
                     LAST_MOVE_SECS = time.time() - start
                     # Quick opponent-turn ponder after a fast ponder hit so fast
                     # streaks can chain (0s -> 0s) without runaway chains.
@@ -2737,10 +2805,13 @@ def run_game(arena=False):
                             if successful == True:
                                 # We made clicks for the move successfully
                                 LOG += "Made pondered moves successfully. \n"
-                            else:
+                            elif _should_retry_failed_move(current_board_fen):
                                 # We try one more time, in case it was mouse slip
                                 LOG += "Did not make pondered move successfully, trying once more. \n"
                                 successful = make_move(last_pondered_move_obj.uci())
+                            else:
+                                LOG += "Board on screen no longer matches pondered position; skipping retry to rescan. \n"
+                                AWAITING_FRESH_SCAN = False
                             LAST_MOVE_SECS = time.time() - start
                             write_log()
                             continue
@@ -2771,10 +2842,13 @@ def run_game(arena=False):
                     successful = make_move(response_uci, premove=response_dic["premove"])
                     if successful == True:
                         LOG += "Made pondered moves successfully. \n"
-                    else:
+                    elif _should_retry_failed_move(current_board_fen):
                         # We try one more time, in case it was mouse slip
                         LOG += "Did not make pondered move successfully, trying once more. \n"
                         successful = make_move(response_uci, premove=response_dic["premove"])
+                    else:
+                        LOG += "Board on screen no longer matches scramble ponder position; skipping retry to rescan. \n"
+                        AWAITING_FRESH_SCAN = False
                     write_log()
                     continue
             # when we are super low on time, we are likely to premove even more.
@@ -2801,10 +2875,13 @@ def run_game(arena=False):
                     if successful == True:
                         # We made clicks for the move successfully
                         LOG += "Made pondered moves successfully. \n"
-                    else:
+                    elif _should_retry_failed_move(current_board_fen):
                         # We try one more time, in case it was mouse slip
                         LOG += "Did not make pondered move successfully, trying once more. \n"
                         successful = make_move(move_obj.uci())
+                    else:
+                        LOG += "Board on screen no longer matches scramble position; skipping retry to rescan. \n"
+                        AWAITING_FRESH_SCAN = False
                     fired_scramble_move = True
                     write_log()
                     break
@@ -2826,15 +2903,23 @@ def run_game(arena=False):
         # First make sure the position is not over
         last_board = chess.Board(DYNAMIC_INFO["fens"][-1])
         if last_board.outcome() is not None:
-            # then game has finished
+            if len(DYNAMIC_INFO["fens"]) < 2:
+                # A terminal board with no linked move history was just wiped
+                # by an unlinkable scan (e.g. a rook straddling two squares
+                # reading as empty -> K vs K+B insufficient material). Do not
+                # abandon the live game on an unlinked misread; rescan until
+                # either a linked position or the site's game-over UI confirms.
+                LOG += (
+                    f"Adopted position {DYNAMIC_INFO['fens'][-1]} has terminal outcome "
+                    f"({last_board.outcome().termination}) but no linked move "
+                    "history (possible misread). Rescanning instead of ending game. \n"
+                )
+                write_log()
+                continue
+            # Linked terminal board: record via check_game_end + history before exiting.
+            check_game_end(arena=arena)
             write_log()
-            
-            #ponder_proc.kill()
-            #own_hover_proc.kill()
-            #ponder_proc.join()
-            #own_hover_proc.join()
-            #print("Ponder process is alive:", ponder_proc.is_alive())
-            #print("Hover process is alive:", own_hover_proc.is_alive())
+            _persist_game_history(arena=arena)
             return
         input_dic = DYNAMIC_INFO.copy()
         # Whole-game repetition counts, which DYNAMIC_INFO["fens"] is far too
@@ -2939,12 +3024,15 @@ def run_game(arena=False):
             LOG += "Made moves and/or premoves successfully. \n"
             if own_time >= 15:
                 time.sleep(0.1)
-        else:
+        elif _should_retry_failed_move(current_board_fen):
             LOG += "Didn't make move successfully, trying one more time. \n"
             time.sleep(0.1)
             successful = make_move(move_made_uci, premove=premove)
             if successful == True:
                 GAME_INFO["bot_moves"] = GAME_INFO.get("bot_moves", 0) + 1
+        else:
+            LOG += "Board on screen no longer matches tracked position; skipping retry to rescan. \n"
+            AWAITING_FRESH_SCAN = False
         LAST_MOVE_SECS = time.time() - start
 
         # If rating OCR missed at game start (e.g. Lichess layout still shifting

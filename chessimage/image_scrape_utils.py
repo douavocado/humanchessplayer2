@@ -1213,6 +1213,45 @@ def _turn_from_premove_marks(board, board_img, detected_moved, bottom):
     return None
 
 
+def _is_lichess_castling_highlight(board, detected_moved, bottom):
+    """True only when two empty highlighted squares are Lichess's king+rook
+    castling origins ({e1,h1}/{e1,a1} or {e8,h8}/{e8,a8}) AND the castled
+    king and rook are standing on their post-castling squares.
+
+    Previously any even count of empty highlighted squares whose first square
+    sat on rank 1 or 8 was assumed to be castling — which misclassified
+    mid-slide back-rank rook moves (e.g. 90.Rc8-b8 straddling c8/b8 so both
+    highlighted squares briefly read empty) as a black castle.
+    """
+    if len(detected_moved) != 2:
+        return None
+    if bottom == "w":
+        real_squares = {chess.square_mirror(s) for s in detected_moved}
+    else:
+        real_squares = {chess.square_mirror(63 - s) for s in detected_moved}
+    if (
+        real_squares == {chess.E1, chess.H1}
+        and board.piece_at(chess.G1) == chess.Piece(chess.KING, chess.WHITE)
+        and board.piece_at(chess.F1) == chess.Piece(chess.ROOK, chess.WHITE)
+    ) or (
+        real_squares == {chess.E1, chess.A1}
+        and board.piece_at(chess.C1) == chess.Piece(chess.KING, chess.WHITE)
+        and board.piece_at(chess.D1) == chess.Piece(chess.ROOK, chess.WHITE)
+    ):
+        return chess.WHITE
+    if (
+        real_squares == {chess.E8, chess.H8}
+        and board.piece_at(chess.G8) == chess.Piece(chess.KING, chess.BLACK)
+        and board.piece_at(chess.F8) == chess.Piece(chess.ROOK, chess.BLACK)
+    ) or (
+        real_squares == {chess.E8, chess.A8}
+        and board.piece_at(chess.C8) == chess.Piece(chess.KING, chess.BLACK)
+        and board.piece_at(chess.D8) == chess.Piece(chess.ROOK, chess.BLACK)
+    ):
+        return chess.BLACK
+    return None
+
+
 def check_turn_from_last_moved(fen, board_img, bottom):
     detected_moved = detect_last_move_from_img(board_img)
     board = chess.Board(fen)
@@ -1227,17 +1266,14 @@ def check_turn_from_last_moved(fen, board_img, bottom):
     if colour_count == 0:
         if len(detected_moved) > 0:
             if len(detected_moved) % 2 == 0:
-                # then it must have been a castling move
-                if bottom == "w":
-                    real_square = chess.square_mirror(detected_moved[0])
-                else:
-                    real_square = chess.square_mirror(63-detected_moved[0])
-                if chess.square_rank(real_square) == 0: # first rank, must be white castles, so black move
+                castled_side = _is_lichess_castling_highlight(board, detected_moved, bottom)
+                if castled_side == chess.WHITE:
                     return test_turn == chess.BLACK
-                elif chess.square_rank(real_square) == 7: # 8th rank, black castles, white to move
+                elif castled_side == chess.BLACK:
                     return test_turn == chess.WHITE
                 else:
-                    # there was an error, expected to be castle move but wasn't
+                    # Not a genuine castling layout (e.g. a piece caught
+                    # mid-slide between two empty highlighted squares).
                     return _turn_from_premove_marks(board, board_img, detected_moved, bottom)
             else:
                 # then it must have been a move followed by an immediate premove with the same piece.

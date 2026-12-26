@@ -727,12 +727,14 @@ class LichessSite(Site):
     def detect_game_end(self, fens=None, arena=False, position_counts=None):
         fens = fens or []
 
-        # Method 1: board outcome (checkmate/stalemate/insufficient material)
-        # plus automatic Lichess threefold repetition from whole-game
+        # Method 1: board outcome (checkmate/stalemate/insufficient material,
+        # gated on len(fens) >= 2 so an unlinked single-FEN resync wipe where
+        # a piece read as empty cannot fabricate INSUFFICIENT_MATERIAL) plus
+        # automatic Lichess threefold repetition from whole-game
         # position_counts (Board(fens[-1]) alone has no move_stack).
         if len(fens) > 0:
             board = chess.Board(fens[-1])
-            outcome = board.outcome()
+            outcome = board.outcome() if len(fens) >= 2 else None
             if outcome is not None:
                 self._reset_ocr_throttle()
                 res_name = (

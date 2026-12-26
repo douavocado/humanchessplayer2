@@ -1211,13 +1211,17 @@ class ChessComSite(Site):
     def detect_game_end(self, fens=None, arena=False, position_counts=None):
         fens = fens or []
 
-        # Board outcome first - site-independent and the most reliable signal
-        # when it is available at all. It cannot fire for an aborted game,
-        # where the board is still the starting position.
+        # Board outcome first - site-independent and reliable once reached via
+        # linked moves (len(fens) >= 2). Never fire board.outcome() off a
+        # single unlinked post-wipe FEN (len(fens) == 1): a piece caught
+        # straddling two squares mid-slide reads as empty (e.g. 90.Rb8 turning
+        # KR vs KB into bare K vs KB -> fake INSUFFICIENT_MATERIAL on a live
+        # game). If a real game ever ended across an unlinked jump, the result
+        # modal / post-game panel below still catches it.
         if len(fens) > 0:
             try:
                 board = chess.Board(fens[-1])
-                outcome = board.outcome()
+                outcome = board.outcome() if len(fens) >= 2 else None
                 if outcome is not None:
                     res_name = (
                         "draw" if outcome.winner is None
