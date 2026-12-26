@@ -88,6 +88,61 @@ FEATURE_META: dict[str, tuple[str, str]] = {
         "ACPL when materially behind",
         "average centipawn loss when evaluation is between -500 and -120 cp",
     ),
+    "acpl_nonmate": (
+        "Non-mate ACPL",
+        "average centipawn loss excluding positions/moves touching a forced-mate "
+        "score; removes the ~9,000cp missed-mate tail from ordinary accuracy",
+    ),
+    "acpl_opening_nonmate": (
+        "Non-mate ACPL (opening)",
+        "non-mate ACPL in the opening phase",
+    ),
+    "acpl_middlegame_nonmate": (
+        "Non-mate ACPL (middlegame)",
+        "non-mate ACPL in the middlegame phase",
+    ),
+    "acpl_endgame_nonmate": (
+        "Non-mate ACPL (endgame)",
+        "non-mate ACPL in the endgame phase",
+    ),
+    "acpl_timepressure_nonmate": (
+        "Non-mate ACPL under time pressure",
+        "non-mate ACPL with a low clock",
+    ),
+    "acpl_when_behind_nonmate": (
+        "Non-mate ACPL when materially behind",
+        "non-mate ACPL when evaluation is between -500 and -120 cp",
+    ),
+    "mate_opportunity_rate": (
+        "Forced-mate opportunity rate",
+        "fraction of moves where the mover had a forced mate available",
+    ),
+    "mate_conversion_rate": (
+        "Forced-mate conversion rate",
+        "fraction of forced-mate opportunities converted (None when fewer than "
+        "min_mate_opportunities chances exist)",
+    ),
+    "mate_miss_rate": (
+        "Forced-mate miss rate",
+        "fraction of forced-mate opportunities missed (None when too few chances)",
+    ),
+    "walked_into_mate_rate": (
+        "Walked-into-mate rate",
+        "fraction of moves where the played move allowed a forced mate while a "
+        "non-mated best move existed",
+    ),
+    "mate_opportunities": (
+        "Forced-mate opportunity count",
+        "number of moves in the unit with a forced mate available",
+    ),
+    "mate_converted": (
+        "Forced-mate converted count",
+        "number of forced-mate opportunities where a mate was played",
+    ),
+    "walked_into_mate": (
+        "Walked-into-mate count",
+        "number of moves that allowed a forced mate from a non-mated position",
+    ),
     "recapture_emt_ratio": (
         "Recapture vs non-recapture pace ratio",
         "mean emt on played recaptures / mean emt on non-recaptures under normal clock",
@@ -253,11 +308,85 @@ def _fmt(x: Optional[float], nd: int = 3) -> str:
     return "n/a" if x is None else f"{x:.{nd}f}"
 
 
+def summarize_mate_conversion(bot_units: list[Unit], cfg: AnalysisConfig) -> dict:
+    """Pool mate opportunities across units and decide whether conversion is
+    scorable in-game or needs the targeted off-policy fallback."""
+    opps = 0
+    conv = 0
+    walked = 0
+    moves = 0
+    for u in bot_units:
+        f = u.features or {}
+        opps += int(round(f.get("mate_opportunities") or 0.0))
+        conv += int(round(f.get("mate_converted") or 0.0))
+        walked += int(round(f.get("walked_into_mate") or 0.0))
+        moves += int(u.n_moves or 0)
+    min_opps = max(1, int(cfg.min_aggregate_mate_opportunities))
+    enough = opps >= min_opps
+    out = {
+        "source": "in_game",
+        "status": "ok" if enough else "insufficient",
+        "opportunities": opps,
+        "converted": conv,
+        "walked_into_mate": walked,
+        "moves": moves,
+        "min_opportunities": min_opps,
+        "conversion_rate": (conv / opps) if enough else None,
+        "miss_rate": (1.0 - conv / opps) if enough else None,
+        "walked_into_mate_rate": (walked / moves) if moves else None,
+        "fallback": None if enough else "off_policy_replay",
+    }
+    return out
+
+
+def _render_mate_section(mate: dict | None) -> list[str]:
+    if not mate:
+        return []
+    lines = ["\n## Mating conversion\n"]
+    if mate.get("status") == "ok":
+        lines.append(
+            f"- In-game forced-mate opportunities: **{mate['opportunities']}**, "
+            f"converted **{mate['converted']}** "
+            f"({mate['conversion_rate']:.1%}), missed {mate['miss_rate']:.1%}. "
+            f"Walked into mate: {mate['walked_into_mate']} "
+            f"({mate['walked_into_mate_rate']:.2%} of moves)."
+        )
+    else:
+        lines.append(
+            f"- **Insufficient in-game forced-mate chances**: "
+            f"{mate.get('opportunities', 0)} < {mate.get('min_opportunities', 5)}. "
+            "Mating conversion is not judged from this sample; fallback to "
+            "targeted off-policy replay on human forced-mate positions."
+        )
+    fb = mate.get("fallback_result")
+    if fb:
+        if fb.get("status") == "ok":
+            lines.append(
+                f"- Off-policy fallback ({fb.get('moves_analyzed', 0)} moves, "
+                f"{fb.get('opportunities', 0)} forced-mate positions): bot "
+                f"converted **{fb.get('bot_converted', 0)}/{fb.get('opportunities', 0)}** "
+                f"({fb.get('bot_conversion_rate', 0.0):.1%}) vs human "
+                f"{fb.get('human_converted', 0)}/{fb.get('opportunities', 0)} "
+                f"({fb.get('human_conversion_rate', 0.0):.1%}); walked into mate "
+                f"bot {fb.get('bot_walked_into_mate', 0)} vs human "
+                f"{fb.get('human_walked_into_mate', 0)}."
+            )
+        else:
+            lines.append(
+                f"- Off-policy fallback also had insufficient mate chances "
+                f"({fb.get('opportunities', 0)} < {fb.get('min_opportunities', 5)})."
+            )
+    lines.append("")
+    return lines
+
+
+
 def render_markdown(
     comps: list[FeatureComparison],
     baseline: Baseline,
     bot_units: list[Unit],
     cfg: AnalysisConfig,
+    mate_summary: dict | None = None,
 ) -> str:
     n_moves = sum(u.n_moves for u in bot_units)
     scored = [c for c in comps if c.zscore is not None]
@@ -297,6 +426,7 @@ def render_markdown(
             f"({verdict}). {len(flagged)} feature(s) {flag_desc}.\n"
         )
 
+    lines.extend(_render_mate_section(mate_summary))
     # Most divergent features first (by p when testing, by |z| otherwise).
     lines.append("\n## Biggest divergences from human play\n")
     if flagged:
@@ -360,17 +490,23 @@ def render_markdown(
     return "\n".join(lines)
 
 
-def build_report(bot_units, baseline, cfg):
+def build_report(bot_units, baseline, cfg, mate_fallback: dict | None = None):
     from .baseline import collect_values
 
     comps = compare(bot_units, baseline, cfg)
-    md = render_markdown(comps, baseline, bot_units, cfg)
+    mate_summary = summarize_mate_conversion(bot_units, cfg)
+    if mate_summary.get("status") != "ok" and mate_fallback:
+        mate_summary["fallback_result"] = mate_fallback
+    elif mate_fallback:
+        mate_summary["fallback_result"] = mate_fallback
+    md = render_markdown(comps, baseline, bot_units, cfg, mate_summary=mate_summary)
     report_dict = {
         "baseline": {"n_units": baseline.n_units, "rating_band": list(baseline.rating_band)},
         "bot": {"n_units": len(bot_units), "n_moves": sum(u.n_moves for u in bot_units)},
         "test_mode": cfg.test_mode,
         "flag_zscore": cfg.flag_zscore,
         "flag_pvalue": cfg.flag_pvalue,
+        "mate_conversion": mate_summary,
         # Per-unit distributions for interactive drill-down (human side is
         # absent when the baseline predates the `values` field).
         "human_values": baseline.values,

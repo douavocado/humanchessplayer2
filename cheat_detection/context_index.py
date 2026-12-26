@@ -643,6 +643,7 @@ def _indexed_units_for_game(
     *,
     min_elo: int = 1650,
     min_moves: int = 10,
+    site: str = "lichess",
 ) -> list[IndexedUnit]:
     out: list[IndexedUnit] = []
     policy_model = get_policy_model()
@@ -715,6 +716,7 @@ def _indexed_units_for_game(
                 effective_tc=eff_tc,
                 berserk_mode=b_mode,
                 features=aggregate_features(mfeats, side_cfg),
+                site=site,
                 timing_stats=compute_timing_sufficient_stats(mfeats, side_cfg),
             )
         )
@@ -726,12 +728,15 @@ def _analyse_uncached_games_worker(
     cfg: AnalysisConfig,
     min_elo: int,
     min_moves: int,
+    site: str = "lichess",
 ) -> list[IndexedUnit]:
     worker_cfg = replace(cfg, workers=1)
     units: list[IndexedUnit] = []
     with EngineAnalyzer(worker_cfg) as analyzer:
         for gi, g in enumerate(games):
-            units.extend(_indexed_units_for_game(g, analyzer, worker_cfg, min_elo=min_elo, min_moves=min_moves))
+            units.extend(_indexed_units_for_game(
+                g, analyzer, worker_cfg, min_elo=min_elo, min_moves=min_moves, site=site
+            ))
             if (gi + 1) % 25 == 0:
                 analyzer.flush()
     return units
@@ -745,6 +750,7 @@ def extract_indexed_units_from_pgn(
     min_moves: int = 10,
     max_games: int | None = None,
     chunk_size: int = 500,
+    site: str = "lichess",
 ) -> list[IndexedUnit]:
     """Extract IndexedUnits across any mix of TCs/berserks in *pgn_path*."""
     cfg = cfg or AnalysisConfig()
@@ -809,7 +815,9 @@ def extract_indexed_units_from_pgn(
             try:
                 for g in cached_games:
                     all_units.extend(
-                        _indexed_units_for_game(g, dict_an, cfg, min_elo=min_elo, min_moves=min_moves)
+                        _indexed_units_for_game(
+                            g, dict_an, cfg, min_elo=min_elo, min_moves=min_moves, site=site
+                        )
                     )
             finally:
                 dict_an.close()
@@ -817,12 +825,16 @@ def extract_indexed_units_from_pgn(
         if uncached_games:
             n_workers = max(1, min(int(cfg.workers or 1), len(uncached_games)))
             if n_workers <= 1:
-                all_units.extend(_analyse_uncached_games_worker(uncached_games, cfg, min_elo, min_moves))
+                all_units.extend(_analyse_uncached_games_worker(
+                    uncached_games, cfg, min_elo, min_moves, site=site
+                ))
             else:
                 stripes = [uncached_games[i::n_workers] for i in range(n_workers)]
                 with ProcessPoolExecutor(max_workers=n_workers) as pool:
                     futs = [
-                        pool.submit(_analyse_uncached_games_worker, st, cfg, min_elo, min_moves)
+                        pool.submit(
+                            _analyse_uncached_games_worker, st, cfg, min_elo, min_moves, site
+                        )
                         for st in stripes
                         if st
                     ]

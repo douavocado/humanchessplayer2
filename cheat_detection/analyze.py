@@ -27,7 +27,10 @@ from .config import AnalysisConfig
 from .fetch_chesscom import fetch_chesscom_user_games
 from .fetch_lichess import fetch_user_games
 from .fetch_session import export_session_games, parse_iso_timestamp
-from .offpolicy_replay import add_replay_args
+from .offpolicy_replay import (
+    add_replay_args,
+    run_mate_offpolicy_fallback,
+)
 from .offpolicy_replay import run_from_args as cmd_replay
 from .orchestrate import DiagnosticSpec, run_diagnostic, save_result
 from .outlier_check import evaluate as evaluate_outliers
@@ -37,7 +40,7 @@ from .peer_audit import run_peers_from_args as cmd_peers
 from .pgn_loader import parse_tc_seconds  # re-exported for existing importers
 from .position_suite import add_suite_args
 from .position_suite import run_suite_from_args as cmd_suite
-from .report import build_report
+from .report import build_report, summarize_mate_conversion
 
 
 def _progress_printer(label: str):
@@ -113,6 +116,56 @@ def cmd_baseline(args) -> int:
     return 0
 
 
+def _maybe_run_mate_fallback(args, bot_units, cfg):
+    """Return an off-policy mate-conversion fallback result when in-game
+    forced-mate opportunities are insufficient."""
+    summary = summarize_mate_conversion(bot_units, cfg)
+    if summary.get("status") == "ok":
+        return None
+    pgn = getattr(args, "mate_offpolicy_pgn", None)
+    if not pgn:
+        print(
+            f"Insufficient in-game mate chances ({summary['opportunities']} "
+            f"< {summary['min_opportunities']}); pass --mate-offpolicy-pgn "
+            "<human corpus> to run off-policy fallback.",
+            file=sys.stderr,
+        )
+        return None
+    from simulation.game_runner import BotSpec
+    band = (
+        tuple(args.mate_offpolicy_rating)
+        if getattr(args, "mate_offpolicy_rating", None) else None
+    )
+    print(
+        f"Insufficient in-game mate chances ({summary['opportunities']} "
+        f"< {summary['min_opportunities']}); running targeted off-policy "
+        f"fallback on {pgn} ...",
+        file=sys.stderr,
+    )
+    fallback = run_mate_offpolicy_fallback(
+        pgn,
+        cfg,
+        rating_band=band,
+        bot_spec=BotSpec(
+            prob_model=getattr(args, "mate_offpolicy_prob_model", None),
+            opening_book_fast_path=getattr(
+                args, "mate_offpolicy_opening_book_fast_path", None
+            ),
+        ),
+        max_units=getattr(args, "mate_offpolicy_max_units", 20),
+        min_moves=getattr(args, "min_moves", 10),
+        workers=getattr(args, "mate_offpolicy_workers", 1),
+        seed=1,
+        on_log=print,
+    )
+    print(
+        f"Mate fallback: {fallback.get('status')} "
+        f"({fallback.get('opportunities')} mate chances)",
+        file=sys.stderr,
+    )
+    return fallback
+
+
 def cmd_report(args) -> int:
     cfg = _config_from_args(args)
     baseline = Baseline.from_json(args.baseline)
@@ -143,7 +196,8 @@ def cmd_report(args) -> int:
               file=sys.stderr)
         return 1
 
-    md, report_dict = build_report(bot_units, baseline, cfg)
+    mate_fallback = _maybe_run_mate_fallback(args, bot_units, cfg)
+    md, report_dict = build_report(bot_units, baseline, cfg, mate_fallback=mate_fallback)
 
     if args.out_md:
         with open(args.out_md, "w", encoding="utf-8") as fh:
@@ -262,7 +316,8 @@ def cmd_session(args) -> int:
               "--tc, or --player.", file=sys.stderr)
         return 1
 
-    md, report_dict = build_report(bot_units, baseline, cfg)
+    mate_fallback = _maybe_run_mate_fallback(args, bot_units, cfg)
+    md, report_dict = build_report(bot_units, baseline, cfg, mate_fallback=mate_fallback)
     out_json = args.out_json
     if args.dispersion and not out_json:
         out_json = os.path.join(workdir, "session_report.json")
@@ -365,6 +420,20 @@ def build_parser() -> argparse.ArgumentParser:
                     help="time control of the corpus, e.g. 180+0 (default "
                          "60+0). Sets the initial clock that long-think and "
                          "time-pressure thresholds derive from.")
+    pr.add_argument("--mate-offpolicy-pgn",
+                    help="human corpus PGN used for targeted off-policy mating-"
+                         "conversion fallback when the bot sample has too few "
+                         "in-game forced-mate chances")
+    pr.add_argument("--mate-offpolicy-rating", type=int, nargs=2, metavar=("MIN", "MAX"),
+                    help="rating band for the human mate-fallback corpus")
+    pr.add_argument("--mate-offpolicy-max-units", type=int, default=20,
+                    help="max human game sides containing forced mates to replay (default 20)")
+    pr.add_argument("--mate-offpolicy-workers", type=int, default=1,
+                    help="worker processes for the off-policy mate fallback")
+    pr.add_argument("--mate-offpolicy-prob-model", default=None,
+                    help="optional policy model override for the mate fallback")
+    pr.add_argument("--mate-offpolicy-opening-book-fast-path", action="store_true", default=None,
+                    help="enable opening-book fast path for the mate fallback")
     pr.set_defaults(func=cmd_report)
 
     ps = sub.add_parser(
@@ -394,6 +463,14 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--out-pgn", help="where to save the exported session PGN")
     ps.add_argument("--out-md", help="write markdown report here")
     ps.add_argument("--out-json", help="write JSON report here")
+    ps.add_argument("--mate-offpolicy-pgn",
+                    help="human corpus PGN for off-policy mate-conversion fallback")
+    ps.add_argument("--mate-offpolicy-rating", type=int, nargs=2, metavar=("MIN", "MAX"),
+                    help="rating band for the mate-fallback corpus")
+    ps.add_argument("--mate-offpolicy-max-units", type=int, default=20)
+    ps.add_argument("--mate-offpolicy-workers", type=int, default=1)
+    ps.add_argument("--mate-offpolicy-prob-model", default=None)
+    ps.add_argument("--mate-offpolicy-opening-book-fast-path", action="store_true", default=None)
     _add_engine_args(ps)
     _add_filter_args(ps)
     ps.set_defaults(func=cmd_session)

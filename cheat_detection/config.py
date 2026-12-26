@@ -60,6 +60,12 @@ class AnalysisConfig:
     # _config_from_args mutates an already-built config).
     long_think_secs_override: float | None = None
     blunder_wc_loss: float = 0.15       # win-prob drop that marks a blunder
+    # Mate-score moves are excluded from the non-mate ACPL features because a
+    # single missed mate costs ~9,000-10,000 cp and dominates ACPL. Mating
+    # conversion is reported separately, and only when enough chances exist;
+    # otherwise the workflow falls back to targeted off-policy replay.
+    min_mate_opportunities: int = 2
+    min_aggregate_mate_opportunities: int = 5
     time_pressure_secs_override: float | None = None
     # False downgrades the TimeControl header check to a skip; see
     # pgn_loader.check_time_control. Set from --allow-tc-mismatch.

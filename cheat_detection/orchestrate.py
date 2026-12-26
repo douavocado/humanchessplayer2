@@ -19,7 +19,8 @@ from .fetch_chesscom import fetch_chesscom_user_games
 from .fetch_lichess import fetch_user_games
 from .parallel import collect_units
 from .pipeline import Unit
-from .report import FeatureComparison, build_report, compare
+from .offpolicy_replay import run_mate_offpolicy_fallback
+from .report import FeatureComparison, build_report, compare, summarize_mate_conversion
 
 LogFn = Optional[Callable[[str], None]]
 ProgFn = Optional[Callable[[int], None]]
@@ -49,6 +50,10 @@ def generate_report(
     on_progress: ProgFn = None,
     opponent_band: Optional[tuple[int, int]] = None,
     diff_range: Optional[tuple[Optional[int], Optional[int]]] = None,
+    mate_fallback_pgn: Optional[str] = None,
+    mate_fallback_rating: Optional[tuple[int, int]] = None,
+    mate_fallback_workers: int = 1,
+    mate_fallback_max_units: int = 20,
 ) -> DiagnosticResult:
     """Analyse the bot's games and compare to a loaded baseline."""
     log = on_log or _noop
@@ -70,7 +75,36 @@ def generate_report(
             f"No qualifying games for player '{player}' in {bot_pgn}."
         )
 
-    md, report_dict = build_report(bot_units, baseline, cfg)
+    mate_fallback = None
+    mate_summary = summarize_mate_conversion(bot_units, cfg)
+    if mate_summary.get("status") != "ok":
+        if mate_fallback_pgn:
+            from simulation.game_runner import BotSpec
+            log(
+                f"Insufficient in-game mate chances ({mate_summary['opportunities']} "
+                f"< {mate_summary['min_opportunities']}); running off-policy mate "
+                f"fallback on {os.path.basename(mate_fallback_pgn)} ..."
+            )
+            mate_fallback = run_mate_offpolicy_fallback(
+                mate_fallback_pgn, cfg,
+                rating_band=mate_fallback_rating,
+                bot_spec=BotSpec(),
+                max_units=mate_fallback_max_units,
+                min_moves=min_moves,
+                workers=mate_fallback_workers,
+                on_log=on_log,
+            )
+            log(f"Mate fallback: {mate_fallback.get('status')} "
+                f"({mate_fallback.get('opportunities')} mate chances)")
+        else:
+            log(
+                f"Insufficient in-game mate chances ({mate_summary['opportunities']} "
+                f"< {mate_summary['min_opportunities']}); no fallback corpus given."
+            )
+
+    md, report_dict = build_report(
+        bot_units, baseline, cfg, mate_fallback=mate_fallback
+    )
     comps = compare(bot_units, baseline, cfg)
     log(f"Report ready: {len(bot_units)} bot units vs {baseline.n_units} human units.")
     return DiagnosticResult(md, report_dict, comps, bot_units, baseline)
@@ -228,6 +262,8 @@ def run_diagnostic(
         cfg, bot_pgn, spec.username, baseline,
         max_games=spec.bot_max_games, on_log=on_log, on_progress=on_progress,
         opponent_band=spec.opponent_band, diff_range=spec.diff_range,
+        mate_fallback_pgn=spec.corpus_pgn,
+        mate_fallback_rating=spec.rating_band,
     )
 
 

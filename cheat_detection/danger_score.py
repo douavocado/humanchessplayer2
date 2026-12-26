@@ -15,9 +15,12 @@ Scale calibration (anchored to held-out LOPO real human distributions):
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 from .context_index import ContextBaselineIndex, ResolvedExpectation
@@ -37,17 +40,17 @@ DEFAULT_ROLLING_WINDOW = 10
 # Calibrated against cross-site labelled ban benchmarks (Lichess tosViolation +
 # Chess.com closed:fair_play_violations): only features with consistent cross-site
 # signal and verified sign are included.
-RISK_FEATURES: tuple[tuple[str, str, int, float, str], ...] = (
+DEFAULT_RISK_FEATURES: tuple[tuple[str, str, int, float, str], ...] = (
     # 1. Selective & Forced Accuracy
     ("t1_rate_forced", "accuracy", +1, 1.30, "T1 forced"),
     ("mean_wc_loss", "accuracy", -1, 1.10, "low WC loss"),
     ("blunder_rate", "accuracy", -1, 1.05, "low blunders"),
-    ("acpl_middlegame", "accuracy", -1, 1.00, "midgame ACPL"),
+    ("acpl_middlegame_nonmate", "accuracy", -1, 1.00, "midgame non-mate ACPL"),
     ("t1_rate", "accuracy", +1, 1.00, "T1 match"),
     ("t2_rate", "accuracy", +1, 0.95, "T2 match"),
     ("t1_rate_quiet", "accuracy", +1, 0.95, "T1 quiet"),
-    ("acpl_when_behind", "accuracy", -1, 0.95, "ACPL behind"),
-    ("acpl", "accuracy", -1, 0.90, "low ACPL"),
+    ("acpl_when_behind_nonmate", "accuracy", -1, 0.95, "non-mate ACPL behind"),
+    ("acpl_nonmate", "accuracy", -1, 0.90, "low non-mate ACPL"),
     ("t1_rate_ambiguous", "accuracy", +1, 0.90, "T1 ambiguous"),
     ("t3_rate", "accuracy", +1, 0.80, "T3 match"),
     # 2. Time-Error Coupling (real humans hesitate before mistakes; engines do not)
@@ -68,15 +71,98 @@ RISK_FEATURES: tuple[tuple[str, str, int, float, str], ...] = (
     ("blunder_rate_timepressure", "scramble", -1, 0.80, "scramble blunders"),
 )
 
+# Prefer non-mate ACPL so a single missed mate (~9,000cp) cannot dominate the
+# risk score; older context indexes / saved audits only have the raw keys, so
+# fall back to them transparently until baselines are rebuilt.
+RISK_FEATURE_FALLBACKS: dict[str, str] = {
+    "acpl_nonmate": "acpl",
+    "acpl_middlegame_nonmate": "acpl_middlegame",
+    "acpl_when_behind_nonmate": "acpl_when_behind",
+}
+
 FAMILIES: tuple[str, ...] = ("accuracy", "coupling", "pacing", "cognitive", "scramble")
 
-FAMILY_WEIGHTS: dict[str, float] = {
+DEFAULT_FAMILY_WEIGHTS: dict[str, float] = {
     "accuracy": 1.15,
     "coupling": 1.35,
     "pacing": 1.15,
     "cognitive": 0.95,
     "scramble": 0.55,
 }
+
+# Runtime-overridable values (loaded from a fitted calibration JSON if present).
+RISK_FEATURES: list[tuple[str, str, int, float, str]] = list(DEFAULT_RISK_FEATURES)
+FAMILY_WEIGHTS: dict[str, float] = dict(DEFAULT_FAMILY_WEIGHTS)
+GAME_CALIBRATION: dict[str, float] = {"midpoint": 0.52, "slope": 3.80}
+ROLLING_CALIBRATION: dict[str, float] = {"midpoint": 0.69, "slope": 3.80}
+
+DEFAULT_RISK_CONFIG_PATH = Path(__file__).resolve().parent / "risk_calibration.json"
+
+
+def reset_risk_config() -> None:
+    """Restore the shipped defaults (used by tests and refit tooling)."""
+    RISK_FEATURES[:] = list(DEFAULT_RISK_FEATURES)
+    FAMILY_WEIGHTS.clear()
+    FAMILY_WEIGHTS.update(DEFAULT_FAMILY_WEIGHTS)
+    GAME_CALIBRATION.update({"midpoint": 0.52, "slope": 3.80})
+    ROLLING_CALIBRATION.update({"midpoint": 0.69, "slope": 3.80})
+
+
+def apply_risk_config(config: dict[str, Any]) -> None:
+    """Apply a fitted calibration JSON in place (keeps imported references live)."""
+    feats = config.get("risk_features")
+    if isinstance(feats, list) and feats:
+        parsed: list[tuple[str, str, int, float, str]] = []
+        for item in feats:
+            if isinstance(item, dict):
+                parsed.append((
+                    str(item["key"]),
+                    str(item["family"]),
+                    int(item.get("direction", 1)),
+                    float(item["weight"]),
+                    str(item.get("label", item["key"])),
+                ))
+            elif isinstance(item, (list, tuple)) and len(item) >= 5:
+                parsed.append((
+                    str(item[0]), str(item[1]), int(item[2]),
+                    float(item[3]), str(item[4]),
+                ))
+        if parsed:
+            RISK_FEATURES[:] = parsed
+    fw = config.get("family_weights")
+    if isinstance(fw, dict) and fw:
+        FAMILY_WEIGHTS.clear()
+        FAMILY_WEIGHTS.update({str(k): float(v) for k, v in fw.items()})
+    cal = config.get("calibration") or {}
+    for key, target in (("game", GAME_CALIBRATION), ("rolling", ROLLING_CALIBRATION)):
+        vals = cal.get(key) if isinstance(cal, dict) else None
+        if isinstance(vals, dict):
+            if vals.get("midpoint") is not None:
+                target["midpoint"] = float(vals["midpoint"])
+            if vals.get("slope") is not None:
+                target["slope"] = float(vals["slope"])
+
+
+def load_risk_config(path: Path | str | None = None) -> dict[str, Any] | None:
+    """Load a fitted risk calibration from *path* (or env/default path)."""
+    if path is None:
+        path = os.environ.get("HCP_RISK_CALIBRATION") or str(DEFAULT_RISK_CONFIG_PATH)
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _load_runtime_risk_config() -> bool:
+    cfg = load_risk_config()
+    if cfg:
+        apply_risk_config(cfg)
+        return True
+    return False
 
 
 def risk_tier(score: float | None) -> str:
@@ -264,20 +350,27 @@ def score_single_game(
     tells: list[TellDetail] = []
 
     for fk, fam, direction, weight, label in RISK_FEATURES:
-        if fk not in residuals:
+        actual = fk if fk in residuals else None
+        if actual is None:
+            fb = RISK_FEATURE_FALLBACKS.get(fk)
+            if fb is not None and fb in residuals:
+                actual = fb
+                residuals[fk] = residuals[fb]
+                bt_ratios[fk] = bt_ratios.get(fb, 0.22)
+        if actual is None:
             continue
-        z = residuals[fk]
-        prior = expectation.features[fk]
+        z = residuals[actual]
+        prior = expectation.features[actual]
         raw_anom = _directional_anomaly(z, direction, rolling=False)
         by_family[fam].append((raw_anom, weight))
         tells.append(
             TellDetail(
-                feature=fk,
+                feature=actual,
                 label=label,
                 family=fam,
                 z=z,
                 anomaly=round(raw_anom * weight, 3),
-                value=features.get(fk),
+                value=features.get(actual),
                 expected=round(prior.mean, 4),
             )
         )
@@ -311,7 +404,7 @@ def score_single_game(
 
     # Calibrated on single human games so median ~24 (Low), 85th pct ~49 (Watch),
     # 95th pct ~65 (Elevated, ~5% FPR), 99th pct ~82 (High).
-    game_risk = _map_composite_to_0_100(raw_comp, midpoint=0.52, slope=3.80)
+    game_risk = _map_composite_to_0_100(raw_comp, midpoint=GAME_CALIBRATION["midpoint"], slope=GAME_CALIBRATION["slope"])
 
     tells.sort(key=lambda t: t.anomaly, reverse=True)
     top_tells_dicts = [asdict(t) for t in tells[:4] if t.anomaly >= 0.35]
@@ -342,56 +435,57 @@ def score_single_game(
     )
 
 
-def compute_window_risk(
+_TIMING_GROUPS: dict[str, str] = {
+    "timing_beta_policy_entropy": "policy_entropy",
+    "timing_partial_policy_entropy": "policy_entropy",
+    "timing_dr2_policy_entropy": "policy_entropy",
+    "timing_beta_complexity": "complexity",
+    "timing_partial_complexity": "complexity",
+    "timing_hard_minus_easy": "hard_easy",
+}
+
+
+def window_feature_stats(
     window_audits: Sequence[GameAuditResult],
-    *,
-    game_id: str = "",
-    window_target: int = DEFAULT_ROLLING_WINDOW,
-) -> RollingRiskSnapshot:
-    """Compute account-level danger over a rolling window of valid GameAuditResults."""
+    feature_keys: Sequence[str] | None = None,
+) -> tuple[int, dict[str, dict[str, Any]]]:
+    """Per-feature rolling-window player-z statistics for *window_audits*.
+
+    Shared by the runtime scorer and the risk-calibration refit so both use
+    the exact same pooling/fallback/consistency-penalty arithmetic.
+    """
     valid = [a for a in window_audits if a.status == "ok" and a.residuals]
     m_total = len(valid)
-    if m_total == 0:
-        return RollingRiskSnapshot(
-            game_id=game_id,
-            window_target=window_target,
-            window_n=0,
-            rolling_risk=None,
-            consistency_penalty=0.0,
-            family_scores={},
-            top_tells=[],
-        )
-
-    timing_groups: dict[str, str] = {
-        "timing_beta_policy_entropy": "policy_entropy",
-        "timing_partial_policy_entropy": "policy_entropy",
-        "timing_dr2_policy_entropy": "policy_entropy",
-        "timing_beta_complexity": "complexity",
-        "timing_partial_complexity": "complexity",
-        "timing_hard_minus_easy": "hard_easy",
-    }
+    if feature_keys is None:
+        feature_keys = [fk for fk, *_ in RISK_FEATURES]
     timing_stats_list = [a.timing_stats for a in valid if a.timing_stats]
     pooled_timing: dict[str, float | None] = {}
     if timing_stats_list:
         pooled_timing = timing_effects_from_stats(sum_timing_stats(timing_stats_list))
-
-    by_family: dict[str, list[tuple[float, float]]] = {fam: [] for fam in FAMILIES}
-    tells: list[TellDetail] = []
-    low_var_penalties: list[float] = []
-
-    for fk, fam, direction, weight, label in RISK_FEATURES:
-        zs = [a.residuals[fk] for a in valid if fk in a.residuals]
+    out: dict[str, dict[str, Any]] = {}
+    for fk in feature_keys:
+        pairs = [
+            (a.residuals[fk], a.bt_ratios.get(fk, 0.22))
+            for a in valid if fk in a.residuals
+        ]
+        if not pairs:
+            fb = RISK_FEATURE_FALLBACKS.get(fk)
+            if fb is not None:
+                pairs = [
+                    (a.residuals[fb], a.bt_ratios.get(fb, 0.22))
+                    for a in valid if fb in a.residuals
+                ]
+        zs = [p[0] for p in pairs]
         m = len(zs)
-        ratios: list[float] = []
+        ratios: list[float] = [p[1] for p in pairs]
         mean_ratio = 0.22
         mean_z = 0.0
         if m > 0:
-            ratios = [a.bt_ratios.get(fk, 0.22) for a in valid if fk in a.residuals]
             mean_ratio = sum(ratios) / len(ratios) if ratios else 0.22
             mean_z = sum(zs) / m
         pooled_player_z: float | None = None
-        if fk in timing_groups:
-            group = timing_groups[fk]
+        if fk in _TIMING_GROUPS:
+            group = _TIMING_GROUPS[fk]
             pv = pooled_timing.get(fk)
             contrib = [
                 a for a in valid
@@ -426,10 +520,59 @@ def compute_window_risk(
         else:
             if m == 0:
                 continue
-            # Finite-sample predictive SD of a real human account's mean residual over m games
             pred_sd = math.sqrt(mean_ratio * mean_ratio + 1.0 / m)
             player_z = mean_z / max(pred_sd, 1e-6)
+        low_var_penalty = 0.0
+        if m >= 6:
+            var_z = sum((x - mean_z) ** 2 for x in zs) / (m - 1)
+            sd_z = math.sqrt(max(0.0, var_z))
+            expected_within_sd = math.sqrt(max(0.25, 1.0 - mean_ratio * mean_ratio))
+            ratio_sd = sd_z / expected_within_sd
+            if ratio_sd < 0.58:
+                low_var_penalty = (0.58 - ratio_sd) * math.sqrt(m / 6.0)
+        out[fk] = {
+            "player_z": player_z,
+            "m": m,
+            "mean_z": mean_z,
+            "mean_ratio": mean_ratio,
+            "zs": zs,
+            "low_var_penalty": low_var_penalty,
+        }
+    return m_total, out
 
+
+def compute_window_risk(
+    window_audits: Sequence[GameAuditResult],
+    *,
+    game_id: str = "",
+    window_target: int = DEFAULT_ROLLING_WINDOW,
+) -> RollingRiskSnapshot:
+    """Compute account-level danger over a rolling window of valid GameAuditResults."""
+    valid = [a for a in window_audits if a.status == "ok" and a.residuals]
+    m_total = len(valid)
+    if m_total == 0:
+        return RollingRiskSnapshot(
+            game_id=game_id,
+            window_target=window_target,
+            window_n=0,
+            rolling_risk=None,
+            consistency_penalty=0.0,
+            family_scores={},
+            top_tells=[],
+        )
+
+    m_total, stats_by_fk = window_feature_stats(
+        valid, [fk for fk, *_ in RISK_FEATURES]
+    )
+    by_family: dict[str, list[tuple[float, float]]] = {fam: [] for fam in FAMILIES}
+    tells: list[TellDetail] = []
+    low_var_penalties: list[float] = []
+
+    for fk, fam, direction, weight, label in RISK_FEATURES:
+        st = stats_by_fk.get(fk)
+        if st is None:
+            continue
+        player_z = st["player_z"]
         raw_anom = _directional_anomaly(player_z, direction, rolling=True)
         by_family[fam].append((raw_anom, weight))
         tells.append(
@@ -441,15 +584,8 @@ def compute_window_risk(
                 anomaly=round(raw_anom * weight, 3),
             )
         )
-
-        # Low-variance game-to-game consistency detector (requires >= 6 games in window)
-        if m >= 6:
-            var_z = sum((x - mean_z) ** 2 for x in zs) / (m - 1)
-            sd_z = math.sqrt(max(0.0, var_z))
-            expected_within_sd = math.sqrt(max(0.25, 1.0 - mean_ratio * mean_ratio))
-            ratio_sd = sd_z / expected_within_sd
-            if ratio_sd < 0.58:
-                low_var_penalties.append((0.58 - ratio_sd) * math.sqrt(m / 6.0))
+        if st["low_var_penalty"] > 0.0:
+            low_var_penalties.append(st["low_var_penalty"])
 
     fam_scores: dict[str, float] = {}
     for fam, items in by_family.items():
@@ -483,7 +619,7 @@ def compute_window_risk(
     # Calibrated against cross-site labelled ban benchmarks (Lichess + Chess.com):
     # clean median ~26 (Low), 85th pct ~45 (Watch), 95th pct ~65 (Elevated, ~5% FPR),
     # 99th pct ~82 (High, ~1-2% FPR).
-    rolling_risk = _map_composite_to_0_100(raw_comp, midpoint=0.69, slope=3.80)
+    rolling_risk = _map_composite_to_0_100(raw_comp, midpoint=ROLLING_CALIBRATION["midpoint"], slope=ROLLING_CALIBRATION["slope"])
     tells.sort(key=lambda t: t.anomaly, reverse=True)
 
     return RollingRiskSnapshot(
@@ -576,3 +712,7 @@ def score_game_against_index(
         timing_stats=timing_stats,
         audited_at=audited_at,
     )
+
+
+# Apply an optional fitted calibration file present next to the package.
+_load_runtime_risk_config()

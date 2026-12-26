@@ -562,6 +562,174 @@ def _summarize_bucket(rows: list[dict[str, Any]], cfg: AnalysisConfig) -> dict[s
     }
 
 
+def summarize_mate_conversion_rows(
+    rows: Sequence[dict[str, Any]],
+    cfg: AnalysisConfig,
+    *,
+    source: str = "off_policy_replay",
+) -> dict[str, Any]:
+    """Summarize mating-conversion accuracy from paired move rows.
+
+    A forced-mate opportunity is a position whose best move score is a mate
+    score (|cp| >= mate_cp - 50). Conversion means the side actually played a
+    mating score. "Walked into mate" means the best move was not already a
+    mate loss but the played move allowed one.
+    """
+    mate_thr = cfg.mate_cp - 50
+    mate_rows = [r for r in rows if int(r.get("best_cp") or 0) >= mate_thr]
+    opps = len(mate_rows)
+    h_conv = sum(1 for r in mate_rows if r.get("h_played_is_mate"))
+    b_conv = sum(1 for r in mate_rows if r.get("b_played_is_mate"))
+    h_walk = sum(1 for r in rows if r.get("h_walked_into_mate"))
+    b_walk = sum(1 for r in rows if r.get("b_walked_into_mate"))
+    n_rows = len(rows)
+    min_opps = max(1, int(cfg.min_aggregate_mate_opportunities))
+    enough = opps >= min_opps
+    return {
+        "source": source,
+        "status": "ok" if enough else "insufficient",
+        "opportunities": opps,
+        "min_opportunities": min_opps,
+        "moves_analyzed": n_rows,
+        "bot_converted": b_conv,
+        "human_converted": h_conv,
+        "bot_conversion_rate": (b_conv / opps) if enough else None,
+        "human_conversion_rate": (h_conv / opps) if enough else None,
+        "bot_miss_rate": (1.0 - b_conv / opps) if enough else None,
+        "human_miss_rate": (1.0 - h_conv / opps) if enough else None,
+        "bot_walked_into_mate": b_walk,
+        "human_walked_into_mate": h_walk,
+        "bot_walked_into_mate_rate": (b_walk / n_rows) if n_rows else None,
+        "human_walked_into_mate_rate": (h_walk / n_rows) if n_rows else None,
+    }
+
+
+def summarize_mate_from_replays(
+    replays: Sequence[ReplayUnit],
+    analyzer: EngineAnalyzer,
+    cfg: AnalysisConfig,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    mate_thr = cfg.mate_cp - 50
+    for unit in replays:
+        for m in unit.moves:
+            if m.bot_uci is None:
+                continue
+            pe = analyzer.analyse(m.fen_before)
+            if not pe.candidates:
+                continue
+            best = pe.best_cp()
+            h_cp = analyzer.eval_after_move(m.fen_before, m.human_uci)
+            b_cp = (
+                h_cp
+                if m.bot_uci == m.human_uci
+                else analyzer.eval_after_move(m.fen_before, m.bot_uci)
+            )
+            if h_cp is None or b_cp is None:
+                continue
+            rows.append({
+                "best_cp": best,
+                "h_played_is_mate": h_cp >= mate_thr,
+                "b_played_is_mate": b_cp >= mate_thr,
+                "h_walked_into_mate": (best > -mate_thr and h_cp <= -mate_thr),
+                "b_walked_into_mate": (best > -mate_thr and b_cp <= -mate_thr),
+            })
+    return summarize_mate_conversion_rows(rows, cfg)
+
+
+def _select_mate_replay_jobs(
+    pgn_path: str,
+    rating_band: tuple[int, int] | None,
+    cfg: AnalysisConfig,
+    *,
+    max_units: int = 20,
+    min_moves: int = 10,
+    seed: int = 1,
+    on_log: Callable[[str], None] | None = None,
+) -> list[tuple[int, GameRecord, bool, int]]:
+    """Select human game sides that actually contain forced-mate chances."""
+    log = on_log or (lambda _m: None)
+    mate_thr = cfg.mate_cp - 50
+    jobs: list[tuple[int, GameRecord, bool, int]] = []
+    with EngineAnalyzer(cfg) as analyzer:
+        for gi, game in enumerate(iter_games(pgn_path)):
+            if len(jobs) >= max_units:
+                break
+            for side, _name, _elo in _sides_of_interest(game, None, rating_band):
+                if len(jobs) >= max_units:
+                    break
+                if sum(1 for m in game.moves if m.mover == side) < min_moves:
+                    continue
+                found = False
+                for rec in game.moves:
+                    if rec.mover != side:
+                        continue
+                    pe = analyzer.analyse(rec.fen_before)
+                    if pe.candidates and pe.best_cp() >= mate_thr:
+                        found = True
+                        break
+                if found:
+                    jobs.append((gi, game, side, seed + len(jobs)))
+            if (gi + 1) % 100 == 0:
+                analyzer.flush()
+                log(f"  mate-fallback scan: {gi + 1} games, {len(jobs)} qualifying sides")
+        analyzer.flush()
+    return jobs
+
+
+def run_mate_offpolicy_fallback(
+    pgn_path: str,
+    cfg: AnalysisConfig,
+    *,
+    rating_band: tuple[int, int] | None = None,
+    bot_spec: BotSpec | None = None,
+    max_units: int = 20,
+    min_moves: int = 10,
+    seed: int = 1,
+    workers: int = 1,
+    on_log: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    """Targeted off-policy mating-conversion evaluation.
+
+    Use when an in-game sample (e.g. a self-play sim) has too few forced-mate
+    chances to score conversion. Selects human game sides with mate
+    opportunities, teacher-forces the bot through them, and reports paired
+    bot-vs-human conversion and walked-into-mate rates.
+    """
+    from common.constants import RESOLUTION_SCALE
+
+    log = on_log or (lambda _m: None)
+    spec = bot_spec or BotSpec()
+    jobs = _select_mate_replay_jobs(
+        pgn_path, rating_band, cfg,
+        max_units=max_units, min_moves=min_moves, seed=seed, on_log=log,
+    )
+    if not jobs:
+        return {
+            "source": "off_policy_replay",
+            "status": "insufficient",
+            "opportunities": 0,
+            "min_opportunities": max(1, int(cfg.min_aggregate_mate_opportunities)),
+            "moves_analyzed": 0,
+        }
+    log(f"Mate fallback: replaying {len(jobs)} human side(s) containing forced mates...")
+    if workers <= 1 or len(jobs) == 1:
+        replays = _replay_worker((0, jobs, spec, cfg.initial_time, RESOLUTION_SCALE))
+    else:
+        n_w = min(workers, len(jobs))
+        chunks = [jobs[w::n_w] for w in range(n_w)]
+        tasks = [
+            (w, chunks[w], spec, cfg.initial_time, RESOLUTION_SCALE)
+            for w in range(n_w)
+        ]
+        ctx = mp.get_context("spawn")
+        with ctx.Pool(n_w) as pool:
+            parts = pool.map(_replay_worker, tasks)
+        replays = [r for part in parts for r in part]
+    with EngineAnalyzer(cfg) as analyzer:
+        return summarize_mate_from_replays(replays, analyzer, cfg)
+
+
 def evaluate_replays(
     replays: Sequence[ReplayUnit],
     analyzer: EngineAnalyzer,
@@ -682,6 +850,11 @@ def evaluate_replays(
                 "b_blunder": b_mf.is_blunder,
                 "h_emt": h_mf.emt,
                 "b_emt": b_mf.emt,
+                "best_cp": best_cp,
+                "h_played_is_mate": h_mf.played_is_mate,
+                "b_played_is_mate": b_mf.played_is_mate,
+                "h_walked_into_mate": h_mf.walked_into_mate,
+                "b_walked_into_mate": b_mf.walked_into_mate,
             })
 
         if len(bot_mfeats) >= min_moves:
@@ -735,6 +908,7 @@ def evaluate_replays(
         "n_positions_paired": len(paired_rows),
         "resign_count": resign_count,
         "kind_counts": dict(kind_counts),
+        "mate_conversion": summarize_mate_conversion_rows(paired_rows, cfg),
         "overall": _summarize_bucket(paired_rows, cfg),
         "by_phase": _group_by("phase"),
         "by_sharpness": _group_by("sharpness_bucket"),
@@ -794,6 +968,26 @@ def format_offpolicy_markdown(eval_res: dict[str, Any]) -> str:
         ),
         f"- Decision kinds: `{eval_res['kind_counts']}`",
         "",
+    ]
+    mate = eval_res.get("mate_conversion")
+    if mate:
+        if mate.get("status") == "ok":
+            lines.append(
+                f"- Mate conversion ({mate['opportunities']} forced-mate positions): "
+                f"bot **{mate['bot_converted']}/{mate['opportunities']}** "
+                f"({mate['bot_conversion_rate']:.1%}) vs human "
+                f"{mate['human_converted']}/{mate['opportunities']} "
+                f"({mate['human_conversion_rate']:.1%}); walked into mate "
+                f"bot {mate['bot_walked_into_mate']} vs human "
+                f"{mate['human_walked_into_mate']}."
+            )
+        else:
+            lines.append(
+                f"- Mate conversion: **insufficient** forced-mate chances "
+                f"({mate['opportunities']} < {mate['min_opportunities']})."
+            )
+        lines.append("")
+    lines.extend([
         "## Overall Paired Summary",
         "",
         "| Metric | Human | Bot | Paired Diff (Bot - Human) |",
@@ -808,7 +1002,7 @@ def format_offpolicy_markdown(eval_res: dict[str, Any]) -> str:
         f"| Long-think rate | {_fmt(ov.get('human_long_think_rate'), '.3f')} | {_fmt(ov.get('bot_long_think_rate'), '.3f')} | — |",
         f"| Paired `corr(bot_emt, human_emt)` | — | {_fmt(ov.get('emt_corr'), '+.3f')} | — |",
         "",
-    ]
+    ])
 
     def _add_slice_table(title: str, mapping: dict[str, dict[str, Any]], order: list[str] | None = None) -> None:
         lines.extend([

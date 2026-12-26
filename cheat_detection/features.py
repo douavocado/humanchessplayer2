@@ -117,6 +117,14 @@ class MoveFeatures:
     is_quiet: bool = True
     best_gap_wc: float = 0.0
     policy_entropy_ratio: float | None = None
+    # Mate-score flags. A mate score is mapped to |cp| >= mate_cp - 50 by
+    # engine_analysis._score_to_cp; aggregate_features keeps a separate
+    # non-mate ACPL and mating-conversion summary so missed mates cannot
+    # inflate ordinary accuracy metrics.
+    best_is_mate: bool = False
+    played_is_mate: bool = False
+    walked_into_mate: bool = False
+    touches_mate: bool = False
 
 
 def extract_move_features(
@@ -145,6 +153,18 @@ def extract_move_features(
 
     cp_loss = max(0.0, best_cp - played_cp)
     wc_loss = max(0.0, best_wc - played_wc)
+    mate_threshold = cfg.mate_cp - 50
+    best_is_mate = best_cp >= mate_threshold
+    played_is_mate = played_cp >= mate_threshold
+    walked_into_mate = (
+        best_cp > -mate_threshold and played_cp <= -mate_threshold
+    )
+    touches_mate = (
+        best_cp >= mate_threshold
+        or best_cp <= -mate_threshold
+        or played_cp >= mate_threshold
+        or played_cp <= -mate_threshold
+    )
 
     # Ambiguity: candidates within the win-prob window of the best move.
     ambiguity = sum(
@@ -211,6 +231,10 @@ def extract_move_features(
         is_quiet=is_quiet,
         best_gap_wc=best_gap_wc,
         policy_entropy_ratio=policy_entropy_ratio(board, policy_model),
+        best_is_mate=best_is_mate,
+        played_is_mate=played_is_mate,
+        walked_into_mate=walked_into_mate,
+        touches_mate=touches_mate,
     )
 
 
@@ -560,6 +584,12 @@ FEATURE_KEYS = [
     "t1_rate_ambiguous", "t1_rate_forced", "t1_rate_quiet",
     "acpl", "acpl_opening", "acpl_middlegame", "acpl_endgame",
     "acpl_timepressure", "blunder_rate_timepressure", "acpl_when_behind",
+    "acpl_nonmate", "acpl_opening_nonmate", "acpl_middlegame_nonmate",
+    "acpl_endgame_nonmate", "acpl_timepressure_nonmate",
+    "acpl_when_behind_nonmate",
+    "mate_opportunity_rate", "mate_conversion_rate", "mate_miss_rate",
+    "walked_into_mate_rate", "mate_opportunities", "mate_converted",
+    "walked_into_mate",
     "mean_wc_loss", "blunder_rate",
     "movetime_mean", "movetime_std", "movetime_cv",
     "instant_move_rate", "long_think_rate", "instant_in_sharp_rate",
@@ -601,12 +631,40 @@ def aggregate_features(moves: list[MoveFeatures], cfg: AnalysisConfig) -> dict[s
         sum(m.matched_top1 for m in forced) / len(forced) if forced else None
     )
 
-    # Accuracy overall and by phase.
+    # Accuracy overall and by phase. Raw `acpl*` is kept for baseline
+    # compatibility, but mate-score moves are also isolated: a single missed
+    # mate contributes ~9,000-10,000 cp and can swamp a game's ACPL, so the
+    # non-mate variants are the bias-free ordinary-play accuracy metrics.
     out["acpl"] = _mean([m.cp_loss for m in moves])
     for phase in ("opening", "middlegame", "endgame"):
         out[f"acpl_{phase}"] = _mean([m.cp_loss for m in moves if m.phase == phase])
+    nonmate = [m for m in moves if not m.touches_mate]
+    out["acpl_nonmate"] = _mean([m.cp_loss for m in nonmate])
+    for phase in ("opening", "middlegame", "endgame"):
+        out[f"acpl_{phase}_nonmate"] = _mean(
+            [m.cp_loss for m in nonmate if m.phase == phase]
+        )
     out["mean_wc_loss"] = _mean([m.wc_loss for m in moves])
     out["blunder_rate"] = sum(m.is_blunder for m in moves) / n
+
+    # Separate mating-conversion diagnostic. Per-unit conversion is only
+    # scored when there are enough chances; otherwise it stays None and the
+    # report/workflow can fall back to targeted off-policy replay.
+    mate_opps = [m for m in moves if m.best_is_mate]
+    mate_converted = [m for m in mate_opps if m.played_is_mate]
+    walked = [m for m in moves if m.walked_into_mate]
+    out["mate_opportunities"] = float(len(mate_opps))
+    out["mate_converted"] = float(len(mate_converted))
+    out["walked_into_mate"] = float(len(walked))
+    out["mate_opportunity_rate"] = len(mate_opps) / n
+    out["walked_into_mate_rate"] = len(walked) / n
+    if len(mate_opps) >= int(cfg.min_mate_opportunities):
+        conv_rate = len(mate_converted) / len(mate_opps)
+        out["mate_conversion_rate"] = conv_rate
+        out["mate_miss_rate"] = 1.0 - conv_rate
+    else:
+        out["mate_conversion_rate"] = None
+        out["mate_miss_rate"] = None
 
     # Time-pressure degradation: humans get markedly worse in a scramble;
     # a bot whose quality is flat regardless of clock is a strong tell.
@@ -615,6 +673,11 @@ def aggregate_features(moves: list[MoveFeatures], cfg: AnalysisConfig) -> dict[s
         if m.clock_before is not None and m.clock_before < cfg.time_pressure_secs
     ]
     out["acpl_timepressure"] = _mean([m.cp_loss for m in pressured])
+    pressured_nonmate = [
+        m for m in nonmate
+        if m.clock_before is not None and m.clock_before < cfg.time_pressure_secs
+    ]
+    out["acpl_timepressure_nonmate"] = _mean([m.cp_loss for m in pressured_nonmate])
     out["blunder_rate_timepressure"] = (
         sum(m.is_blunder for m in pressured) / len(pressured) if pressured else None
     )
@@ -733,6 +796,10 @@ def aggregate_features(moves: list[MoveFeatures], cfg: AnalysisConfig) -> dict[s
     # 7. Comeback / rage-toggle accuracy when materially behind (-500..-120 cp).
     behind = [m for m in moves if -500 <= m.best_cp <= -120]
     out["acpl_when_behind"] = _mean([m.cp_loss for m in behind]) if len(behind) >= 4 else None
+    behind_nonmate = [m for m in behind if not m.touches_mate]
+    out["acpl_when_behind_nonmate"] = (
+        _mean([m.cp_loss for m in behind_nonmate]) if len(behind_nonmate) >= 4 else None
+    )
 
     # 8. Reflexive recapture vs non-recapture move-time ratio (normal clock, ply >= 6).
     post_open_timed = [m for m in normal_timed if m.ply >= 6]
