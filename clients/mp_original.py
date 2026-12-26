@@ -32,9 +32,12 @@ from common.move_timing import (MOVE_DELAY, DRAG_MOVE_DELAY, CLICK_MOVE_DELAY,
                                 movement_duration, drag_settle_sleep,
                                 click_settle_sleep, drag_probability,
                                 MAX_PONDER_HIT_CHAIN,
+                                contingent_reaction_floor_for_move,
+                                expected_gesture_secs,
                                 ponder_response_wait, scramble_response_wait,
                                 should_skip_ponder_after_deep_think,
                                 resign_pause)
+from common.board_information import was_move_pre_legal_before_opp
 from common.utils import patch_fens, check_safe_premove, scramble_fire_veto, scraped_fen_sanity_issues, InvalidPositionError, premove_render_placement, highlights_contradict_move, reconcile_position_history
 from common.logging import get_logger, LogLevel, LegacyLoggerAdapter
 
@@ -254,6 +257,7 @@ DYNAMIC_INFO = {"fens":[],
 PONDER_DIC = {}
 LAST_MOVE_SECS = None
 PONDER_CHAIN_LEN = 0
+TURN_DETECTED_AT = None
 
 # Uncapped mirror of the position history for the current game, as EPD strings
 # (placement + turn + castling + legal-ep, i.e. exactly what FIDE repetition
@@ -652,11 +656,12 @@ def await_new_game(timeout=180, expected_time=None, stop_check=None, stop_check_
 
 def set_game(starting_time):
     ''' Once client has found game, sets up game parameters. '''
-    global HOVER_SQUARE, GAME_INFO, LAST_KNOWN_SELF_RATING, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL, BOARD_NOT_VISIBLE, QUEUED_PREMOVE_UCI, QUEUED_PREMOVE_BASE_BOARD_FEN, CONSECUTIVE_PREMOVE_COUNT, LAST_FOLLOWON_PREMOVE_EPD
+    global HOVER_SQUARE, GAME_INFO, LAST_KNOWN_SELF_RATING, LOG, CASTLING_RIGHTS_FEN, DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, TURN_DETECTED_AT, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, LAST_GAME_END_SIGNAL, BOARD_NOT_VISIBLE, QUEUED_PREMOVE_UCI, QUEUED_PREMOVE_BASE_BOARD_FEN, CONSECUTIVE_PREMOVE_COUNT, LAST_FOLLOWON_PREMOVE_EPD
     # POSITION_HISTORY is mutated in place (cleared, not rebound), so no global needed for it
 
     # resetting hover square
     HOVER_SQUARE = None
+    TURN_DETECTED_AT = None
     AWAITING_FRESH_SCAN = False
     BOARD_NOT_VISIBLE = False
     PREMOVE_RENDER_PLACEMENT = None
@@ -931,7 +936,7 @@ def update_dynamic_info_from_screenshot(move_obj: chess.Move):
     """ The second way we can update the dynamic information, from screenshots
         and change detection. 
     """
-    global DYNAMIC_INFO, LOG, GAME_INFO, AWAITING_FRESH_SCAN, BOARD_NOT_VISIBLE
+    global DYNAMIC_INFO, LOG, GAME_INFO, AWAITING_FRESH_SCAN, BOARD_NOT_VISIBLE, TURN_DETECTED_AT
     # update fen list
     last_board = chess.Board(DYNAMIC_INFO["fens"][-1])
     last_board.push(move_obj)
@@ -983,6 +988,7 @@ def update_dynamic_info_from_screenshot(move_obj: chess.Move):
     LOG += "Updated dynamic information from move-change screenshot prompt: \n"
     LOG += "{} \n".format(DYNAMIC_INFO)
     # A move was adopted - the move loop may act on the position again.
+    TURN_DETECTED_AT = time.time() if last_board.turn == GAME_INFO["playing_side"] else None
     AWAITING_FRESH_SCAN = False
     BOARD_NOT_VISIBLE = False
     
@@ -1244,7 +1250,7 @@ def _board_is_blank(board_img):
 
 def update_dynamic_info_from_fullimage():
     """ Scrape image information from screenshot and update info dic. """
-    global LOG, DYNAMIC_INFO, GAME_INFO, MOVE_TIMING, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, PREMOVE_FRAME_LOGGED, BOARD_NOT_VISIBLE
+    global LOG, DYNAMIC_INFO, GAME_INFO, MOVE_TIMING, AWAITING_FRESH_SCAN, PREMOVE_RENDER_PLACEMENT, PREMOVE_FRAME_LOGGED, BOARD_NOT_VISIBLE, TURN_DETECTED_AT
     
     scan_start = time.time()
     
@@ -1593,6 +1599,7 @@ def update_dynamic_info_from_fullimage():
     LOG += "Updated dynamic information from full image scans: \n"
     LOG += "{} \n".format(DYNAMIC_INFO)
     # A scan was adopted - the move loop may act on the position again.
+    TURN_DETECTED_AT = scan_start if dummy_board.turn == GAME_INFO["playing_side"] else None
     AWAITING_FRESH_SCAN = False
     
 
@@ -2748,9 +2755,55 @@ def _persist_game_history(arena=False):
         pass
 
 
+def _enforce_contingent_reaction_floor(
+    move_uci: str,
+    turn_origin: float,
+    own_time: float,
+    *,
+    is_primary_ponder: bool = False,
+    opp_blundered: bool = False,
+) -> float:
+    """Sleep any remaining difference needed to satisfy the contingent reaction
+    floor before clicking ``move_uci``. Returns extra seconds slept (0.0 if none)."""
+    global LOG
+    fens = DYNAMIC_INFO.get("fens") or []
+    if len(fens) < 2:
+        return 0.0
+    curr_board = chess.Board(fens[-1])
+    if curr_board.turn != GAME_INFO["playing_side"]:
+        curr_board.turn = GAME_INFO["playing_side"]
+    prev_board = chess.Board(fens[-2])
+    prev_prev_board = chess.Board(fens[-3]) if len(fens) >= 3 else None
+    initial_time = GAME_INFO.get("self_initial_time") or 60.0
+    floor_secs, assessment = contingent_reaction_floor_for_move(
+        curr_board,
+        move_uci,
+        own_time,
+        initial_time,
+        prev_board=prev_board,
+        prev_prev_board=prev_prev_board,
+        last_moves=DYNAMIC_INFO.get("last_moves") or [],
+        is_primary_ponder=is_primary_ponder,
+        opp_blundered=opp_blundered,
+    )
+    if floor_secs is None:
+        return 0.0
+    elapsed = max(0.0, time.time() - turn_origin)
+    projected_total = elapsed + expected_gesture_secs(own_time)
+    if projected_total >= floor_secs:
+        return 0.0
+    extra_sleep = floor_secs - projected_total
+    LOG += (
+        "Contingent reaction floor ({}): sleeping extra {:.3f}s to reach {:.3f}s "
+        "total response floor (elapsed={:.3f}s). \n"
+    ).format(assessment.reason, extra_sleep, floor_secs, elapsed)
+    time.sleep(extra_sleep)
+    return extra_sleep
+
+
 def run_game(arena=False):
     """ The main lopp for the client while playing the game. """
-    global DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, GAME_INFO, ENGINE, LOG, AWAITING_FRESH_SCAN
+    global DYNAMIC_INFO, PONDER_DIC, LAST_MOVE_SECS, PONDER_CHAIN_LEN, TURN_DETECTED_AT, GAME_INFO, ENGINE, LOG, AWAITING_FRESH_SCAN
     # ponder_proc = Process(target=ponder_position)
     # ponder_proc.start()
     while True:
@@ -2771,8 +2824,14 @@ def run_game(arena=False):
             GAME_INFO["caps_lock_used"] = True
             continue
         
-        # start timing
+        # start timing (anchor turn_origin to the scan that first saw our turn,
+        # bounded to 0.6s before `start` so a manual capslock pause never skews it)
         start = time.time()
+        if TURN_DETECTED_AT is not None and TURN_DETECTED_AT <= start:
+            turn_origin = max(TURN_DETECTED_AT, start - 0.6)
+        else:
+            turn_origin = start
+        TURN_DETECTED_AT = None
         
         # Then it is our move
         # If we have sufficient time, he first thing we check if the current board 
@@ -2814,6 +2873,12 @@ def run_game(arena=False):
                                                      prev_move_secs=LAST_MOVE_SECS)
                     LOG += "Spending {} seconds wait for ponder dic response. \n".format(wait_time)
                     time.sleep(wait_time)
+                    _enforce_contingent_reaction_floor(
+                        response_uci,
+                        turn_origin,
+                        own_time,
+                        is_primary_ponder=bool(response_dic.get("primary", False)),
+                    )
                     successful = make_move(response_uci, premove=premove)
                     if successful == True:
                         # We made clicks for the move successfully
@@ -2846,8 +2911,12 @@ def run_game(arena=False):
                                 _after_p, FAST_PONDER_TIME_ALLOWED, _fw, use_ponder=True
                             )
                             if _chained:
-                                for _bfen, _ruci in _chained.items():
-                                    PONDER_DIC[_bfen] = {"move": _ruci, "premove": None}
+                                for _idx, (_bfen, _ruci) in enumerate(_chained.items()):
+                                    PONDER_DIC[_bfen] = {
+                                        "move": _ruci,
+                                        "premove": None,
+                                        "primary": (_idx == 0),
+                                    }
                     PONDER_CHAIN_LEN += 1
                     write_log() 
                     continue
@@ -2859,12 +2928,14 @@ def run_game(arena=False):
                 # exact hit above -- the stale move is usually the shuffle)
                 last_pondered_move_obj = chess.Move.from_uci(list(PONDER_DIC.values())[-1]["move"])
                 last_board = chess.Board(DYNAMIC_INFO["fens"][-2])
-                curr_board = chess.Board(current_board_fen)
+                curr_board = chess.Board(DYNAMIC_INFO["fens"][-1])
                 #switch the trun
                 dummy_board = curr_board.copy()
                 dummy_board.turn = GAME_INFO["playing_side"]
                 if last_pondered_move_obj in dummy_board.legal_moves:
-                    if (check_safe_premove(last_board, last_pondered_move_obj.uci())
+                    if (last_board.turn != GAME_INFO["playing_side"]
+                            and last_board.color_at(last_pondered_move_obj.from_square) == GAME_INFO["playing_side"]
+                            and check_safe_premove(last_board, last_pondered_move_obj.uci())
                             and not scramble_fire_veto(dummy_board, last_pondered_move_obj.uci())):
                         # then with some probability play it
                         # the lower the time control the more likely we do this
@@ -2872,12 +2943,18 @@ def run_game(arena=False):
                         prob = np.sqrt(1/initial_time)
                         if initial_time < 200 and np.random.random() < prob:
                             # then we do it
-                            LOG += "Did not find position in ponder_dic, but the last ponder move {} was considered a safe premove in position {}. By chance making this pondered move anyway. \n".format(curr_board.san(last_pondered_move_obj), last_board.fen())
+                            LOG += "Did not find position in ponder_dic, but the last ponder move {} was considered a safe premove in position {}. By chance making this pondered move anyway. \n".format(dummy_board.san(last_pondered_move_obj), last_board.fen())
                             wait_time = ponder_response_wait(initial_time, QUICKNESS,
                                                              pace_sf=ENGINE.ponder_pace_sf,
                                                              prev_move_secs=LAST_MOVE_SECS)
                             LOG += "Spending {} seconds wait for ponder dic response. \n".format(wait_time)
                             time.sleep(wait_time)
+                            _enforce_contingent_reaction_floor(
+                                last_pondered_move_obj.uci(),
+                                turn_origin,
+                                own_time,
+                                is_primary_ponder=False,
+                            )
                             successful = make_move(last_pondered_move_obj.uci())
                             if successful == True:
                                 # We made clicks for the move successfully
@@ -2895,9 +2972,10 @@ def run_game(arena=False):
                 
         elif own_time < 10 and len(DYNAMIC_INFO["fens"]) >= 2 and len(PONDER_DIC) >= 1:
             last_board = chess.Board(DYNAMIC_INFO["fens"][-2])
-            curr_board = chess.Board(current_board_fen)
+            curr_board = chess.Board(DYNAMIC_INFO["fens"][-1])
             dummy_board = curr_board.copy()
             dummy_board.turn = GAME_INFO["playing_side"]
+            _opp_hint = DYNAMIC_INFO["last_moves"][-1] if DYNAMIC_INFO.get("last_moves") else None
             # Exact ponder hit first: the opponent played the move we
             # prepared for, so bang out the prepared reply like a human
             # scrambling. Strong humans fire ~60% of their sub-10s moves
@@ -2916,6 +2994,12 @@ def run_game(arena=False):
                     wait_time = scramble_response_wait()
                     LOG += "Spending {} seconds wait for scramble ponder response. \n".format(wait_time)
                     time.sleep(wait_time)
+                    _enforce_contingent_reaction_floor(
+                        response_uci,
+                        turn_origin,
+                        own_time,
+                        is_primary_ponder=bool(response_dic.get("primary", False)),
+                    )
                     successful = make_move(response_uci, premove=response_dic["premove"])
                     if successful == True:
                         LOG += "Made pondered moves successfully. \n"
@@ -2926,6 +3010,7 @@ def run_game(arena=False):
                     else:
                         LOG += "Board on screen no longer matches scramble ponder position; skipping retry to rescan. \n"
                         AWAITING_FRESH_SCAN = False
+                    LAST_MOVE_SECS = time.time() - start
                     write_log()
                     continue
             # when we are super low on time, we are likely to premove even more.
@@ -2935,19 +3020,34 @@ def run_game(arena=False):
             # character: a snappy game fires more stale moves, a low-skill
             # game doesn't check where they land (skill-gated veto -- an
             # unconditional veto collapsed the blunder tail to 0.37x human).
+            # Only consider stale moves that were already pre-legal before the
+            # opponent's move so blind fires behave like genuine late premoves.
             prob = (30 - own_time)/50 * (ENGINE.game_scramble_fire_sf or 1.0)
             veto_p = ENGINE.scramble_veto_p
             # we consider last 10 pondered moves here instead
-            candidate_moves = [chess.Move.from_uci(x["move"]) for x in list(PONDER_DIC.values())[-10:] if chess.Move.from_uci(x["move"]) in dummy_board.legal_moves]
+            candidate_moves = [
+                chess.Move.from_uci(x["move"])
+                for x in list(PONDER_DIC.values())[-10:]
+                if chess.Move.from_uci(x["move"]) in dummy_board.legal_moves
+                and was_move_pre_legal_before_opp(
+                    last_board, dummy_board, x["move"], opp_move_uci=_opp_hint
+                )
+            ]
             fired_scramble_move = False
             for move_obj in candidate_moves:
                 if check_safe_premove(last_board, move_obj.uci()) or \
                         (np.random.random() < prob and not (np.random.random() < veto_p and scramble_fire_veto(dummy_board, move_obj.uci()))):
                     # then we do it
-                    LOG += "Did not find position in ponder_dic, but the last ponder move {} was considered a safe premove in position {}. By chance making this pondered move anyway. \n".format(curr_board.san(move_obj), curr_board.fen())
+                    LOG += "Did not find position in ponder_dic, but the last ponder move {} was considered a safe premove in position {}. By chance making this pondered move anyway. \n".format(dummy_board.san(move_obj), dummy_board.fen())
                     wait_time = scramble_response_wait()
                     LOG += "Spending {} seconds wait for ponder dic response. \n".format(wait_time)
                     time.sleep(wait_time)
+                    _enforce_contingent_reaction_floor(
+                        move_obj.uci(),
+                        turn_origin,
+                        own_time,
+                        is_primary_ponder=False,
+                    )
                     successful = make_move(move_obj.uci())
                     if successful == True:
                         # We made clicks for the move successfully
@@ -2959,6 +3059,7 @@ def run_game(arena=False):
                     else:
                         LOG += "Board on screen no longer matches scramble position; skipping retry to rescan. \n"
                         AWAITING_FRESH_SCAN = False
+                    LAST_MOVE_SECS = time.time() - start
                     fired_scramble_move = True
                     write_log()
                     break
@@ -3092,8 +3193,14 @@ def run_game(arena=False):
             LOG += "Engine outputted ponder_dic, updating our ponder_dic. \n"
             LOG += "Current ponder dic is: \n {} \n".format(PONDER_DIC)
         write_log()
-        
-        
+
+        _enforce_contingent_reaction_floor(
+            move_made_uci,
+            turn_origin,
+            own_time,
+            is_primary_ponder=False,
+            opp_blundered=(getattr(ENGINE, "opponent_just_blundered", False) is True),
+        )
         successful = make_move(move_made_uci, premove=premove)
         if successful == True:
             # We made clicks for the move successfully

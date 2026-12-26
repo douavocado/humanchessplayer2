@@ -6,10 +6,12 @@ Created on Sat Sep  2 19:10:11 2023
 """
 import chess
 import chess.engine
+from dataclasses import dataclass
 import numpy as np
 import math
 import sys
 import os
+from typing import Optional
 
 from common.constants import (
     PATH_TO_STOCKFISH, FORK_MIN_GAIN, PHASE_BRIDGE_WIDTH,
@@ -1170,6 +1172,40 @@ def mouse_streak_score(board: chess.Board, move: chess.Move,
     return dist_cost, streak_bonus, undo_penalty
 
 
+def practical_bait_move_info(board: chess.Board, move: chess.Move) -> tuple[bool, dict]:
+    """Detect a low-time practical "bait"/gamble move.
+
+    The pattern: a quiet non-capture move that leaves the moved piece
+    capturable for a net material gain (``moved_threat > 0``) while creating a
+    new immediate threat against an opponent piece (``created_opp_hang > 0``).
+    If the opponent's hurried reply misses the refutation, the moved piece can
+    take the newly-hanging material next turn.  The objective eval cost is
+    bounded by the caller; this helper only checks the board pattern.
+    """
+    try:
+        if board.is_capture(move) or board.gives_check(move):
+            return False, {}
+    except Exception:
+        return False, {}
+    after = board.copy(stack=False)
+    try:
+        after.push(move)
+    except Exception:
+        return False, {}
+    if after.piece_at(move.to_square) is None:
+        return False, {}
+    moved_threat = calculate_threatened_levels(move.to_square, after)
+    if not moved_threat or moved_threat <= 0:
+        return False, {}
+    opp_color = not board.turn
+    before_threat = sum(get_threatened_board(board, opp_color))
+    after_threat = sum(get_threatened_board(after, opp_color))
+    created = float(after_threat) - float(before_threat)
+    if created <= 0.0:
+        return False, {}
+    return True, {"moved_threat": float(moved_threat), "created_opp_hang": created}
+
+
 def focused_win_conversion_score(
     board: chess.Board,
     move: chess.Move,
@@ -1479,3 +1515,344 @@ def defends_against_fork(board: chess.Board, move_uci: str, threat: dict,
         return True
 
     return evaluate_fork(after, fork_move, min_gain)[0] <= 0
+
+
+# ===========================================================================
+# Contingent Reaction-Floor Classifiers (pure python-chess + static SEE)
+# ===========================================================================
+
+@dataclass(frozen=True)
+class ReactionAssessment:
+    """Classification of whether our move was contingent on the opponent's last
+    move and whether that opponent move was predictable enough to pre-cock."""
+    is_contingent: bool
+    newly_legal: bool
+    opp_predictable: bool
+    reason: str
+
+    @property
+    def requires_reaction_floor(self) -> bool:
+        return self.is_contingent and not self.opp_predictable
+
+
+def _infer_single_ply_move(
+    prev_board: chess.Board,
+    curr_board: chess.Board,
+    move_hint_uci: Optional[str] = None,
+) -> Optional[chess.Move]:
+    """Return the legal move on ``prev_board`` that leads to ``curr_board``'s
+    piece placement, or ``None`` if the boards are not 1 ply apart."""
+    if prev_board.turn == curr_board.turn:
+        return None
+    target_placement = curr_board.board_fen()
+    if move_hint_uci:
+        try:
+            hinted = chess.Move.from_uci(move_hint_uci)
+            if hinted in prev_board.legal_moves:
+                probe = prev_board.copy()
+                probe.push(hinted)
+                if probe.board_fen() == target_placement:
+                    return hinted
+        except ValueError:
+            pass
+    for cand in prev_board.legal_moves:
+        probe = prev_board.copy()
+        probe.push(cand)
+        if probe.board_fen() == target_placement:
+            return cand
+    return None
+
+
+def _unconditional_board(prev_board: chess.Board, our_side: bool) -> chess.Board:
+    """Copy of ``prev_board`` (before opponent's move) with turn flipped to us
+    and en-passant cleared so we can test whether our move already existed."""
+    uncond = prev_board.copy()
+    uncond.turn = our_side
+    uncond.ep_square = None
+    return uncond
+
+
+def was_move_pre_legal_before_opp(
+    prev_board: Optional[chess.Board],
+    curr_board: chess.Board,
+    move_or_uci,
+    opp_move_uci: Optional[str] = None,
+) -> bool:
+    """True if ``move_or_uci`` could already have been played as the same legal
+    non-check-evasion action before the opponent's last move landed.
+
+    Used to prevent `<10s` blind stale-ponder fires from playing moves that only
+    just became legal (or turned into captures on a newly occupied square)
+    because of an unexpected opponent move.
+    """
+    if prev_board is None or prev_board.turn == curr_board.turn:
+        return False
+    if curr_board.is_check():
+        return False
+    move_obj = (
+        move_or_uci
+        if isinstance(move_or_uci, chess.Move)
+        else chess.Move.from_uci(move_or_uci)
+    )
+    if move_obj not in curr_board.legal_moves:
+        return False
+    opp_move = _infer_single_ply_move(prev_board, curr_board, opp_move_uci)
+    if opp_move is None:
+        return False
+    if move_obj.to_square == opp_move.to_square:
+        return False
+    uncond = _unconditional_board(prev_board, curr_board.turn)
+    if uncond.piece_type_at(move_obj.to_square) == chess.KING:
+        return False
+    return move_obj in uncond.legal_moves
+
+
+def _move_net_see_loss(board: chess.Board, move_obj: chess.Move) -> float:
+    """Static exchange loss on ``move_obj.to_square`` immediately after pushing
+    ``move_obj`` onto ``board`` (positive means ``move_obj`` hangs material)."""
+    victim = board.piece_type_at(move_obj.to_square)
+    if victim is not None:
+        gain = float(PIECE_VALS.get(victim, 0))
+    elif board.is_en_passant(move_obj):
+        gain = 1.0
+    else:
+        gain = 0.0
+    after = board.copy()
+    after.push(move_obj)
+    return float(calculate_threatened_levels(move_obj.to_square, after)) - gain
+
+
+def is_opponent_move_predictable(
+    prev_board: chess.Board,
+    curr_board: chess.Board,
+    move_obj: chess.Move,
+    opp_move: chess.Move,
+    our_prev_move: Optional[chess.Move] = None,
+    prev_prev_board: Optional[chess.Board] = None,
+    is_primary_ponder: bool = False,
+) -> tuple[bool, str]:
+    """Return ``(True, reason)`` when ``opp_move`` was predictable enough that a
+    strong human could realistically have ``move_obj`` pre-cocked:
+
+      1. Forced / near-forced legal move count (`<= 2` legal moves on `prev_board`).
+      2. Forced check evasion (`prev_board.is_check()` with `<= 2` non-hanging
+         legal evasions, and `opp_move` is one of them).
+      3. Obvious opponent recapture: our previous move captured on square `X`,
+         and `opp_move` is the unique non-losing recapture on `X` (or one of the
+         sensible recaptures on `X` when our reply immediately recaptures on `X`).
+      4. Primary (#1) pre-pondered branch for either a check evasion or an
+         anticipated capture-recapture trade on the same square.
+    """
+    legal_opp_moves = list(prev_board.legal_moves)
+    if len(legal_opp_moves) <= 2:
+        return True, "predictable:forced_legal_count"
+
+    if prev_board.is_check():
+        if is_primary_ponder:
+            return True, "predictable:primary_ponder_check_evasion"
+        if len(legal_opp_moves) <= 8:
+            sensible_evasions = [
+                ev for ev in legal_opp_moves if _move_net_see_loss(prev_board, ev) <= 0.6
+            ]
+            if len(sensible_evasions) <= 2 and (
+                not sensible_evasions or opp_move in sensible_evasions
+            ):
+                return True, "predictable:forced_check_evasion"
+
+    if prev_board.is_capture(opp_move):
+        target_sq = opp_move.to_square
+        victim_type = prev_board.piece_type_at(target_sq)
+        attacker_type = prev_board.piece_type_at(opp_move.from_square)
+        if victim_type is not None and attacker_type is not None:
+            victim_val = float(PIECE_VALS.get(victim_type, 0))
+            attacker_val = float(PIECE_VALS.get(attacker_type, 0))
+            opp_capture_sound = (
+                (victim_val - attacker_val) >= -0.6
+                and _move_net_see_loss(prev_board, opp_move) <= 0.6
+            )
+            if opp_capture_sound:
+                # Primary (#1) anticipated trade where our prepared reply
+                # recaptures on that exact contested square.
+                if is_primary_ponder and move_obj.to_square == target_sq:
+                    return True, "predictable:primary_ponder_recapture"
+
+                # Obvious takeback after *our* capture on target_sq on the prior ply.
+                our_captured_here = False
+                if our_prev_move is not None and our_prev_move.to_square == target_sq:
+                    if prev_prev_board is not None and prev_prev_board.turn == curr_board.turn:
+                        our_captured_here = prev_prev_board.is_capture(our_prev_move)
+                    else:
+                        our_captured_here = True
+
+                if our_captured_here:
+                    sensible_recaptures = []
+                    for cand in legal_opp_moves:
+                        if cand.to_square != target_sq or not prev_board.is_capture(cand):
+                            continue
+                        c_att = prev_board.piece_type_at(cand.from_square)
+                        c_att_val = float(PIECE_VALS.get(c_att, 0)) if c_att is not None else 0.0
+                        if (victim_val - c_att_val) >= -0.6 and _move_net_see_loss(prev_board, cand) <= 0.6:
+                            sensible_recaptures.append(cand)
+                    if len(sensible_recaptures) == 1 and opp_move == sensible_recaptures[0]:
+                        return True, "predictable:obvious_recapture"
+                    if len(sensible_recaptures) >= 2 and move_obj.to_square == target_sq:
+                        return True, "predictable:obvious_recapture_chain"
+
+    return False, ""
+
+
+def assess_move_contingency(
+    curr_board: chess.Board,
+    move_uci: str,
+    prev_board: Optional[chess.Board] = None,
+    prev_prev_board: Optional[chess.Board] = None,
+    last_moves: Optional[list[str]] = None,
+    is_primary_ponder: bool = False,
+) -> ReactionAssessment:
+    """Classify whether ``move_uci`` on ``curr_board`` depends on the opponent's
+    last move and whether that opponent move was super predictable.
+
+    Pure ``python-chess`` + static SEE (<0.5ms, zero Stockfish/RNG calls).
+    """
+    if prev_board is None or prev_board.turn == curr_board.turn:
+        return ReactionAssessment(False, False, False, "no_prev_board")
+
+    try:
+        move_obj = chess.Move.from_uci(move_uci)
+    except ValueError:
+        return ReactionAssessment(False, False, False, "invalid_move")
+    if move_obj not in curr_board.legal_moves:
+        return ReactionAssessment(False, False, False, "illegal_move")
+
+    opp_hint = last_moves[-1] if last_moves else None
+    opp_move = _infer_single_ply_move(prev_board, curr_board, opp_hint)
+    if opp_move is None:
+        return ReactionAssessment(False, False, False, "unlinked_prev_board")
+
+    our_prev_move: Optional[chess.Move] = None
+    our_hint = last_moves[-2] if (last_moves and len(last_moves) >= 2) else None
+    if prev_prev_board is not None and prev_prev_board.turn == curr_board.turn:
+        our_prev_move = _infer_single_ply_move(prev_prev_board, prev_board, our_hint)
+    elif our_hint:
+        try:
+            our_prev_move = chess.Move.from_uci(our_hint)
+        except ValueError:
+            our_prev_move = None
+
+    our_side = curr_board.turn
+    opp_side = not our_side
+    uncond = _unconditional_board(prev_board, our_side)
+
+    is_contingent = False
+    newly_legal = False
+    cont_reason = "non_contingent"
+
+    # 1. Newly legal / check evasion / capture of the piece that just moved.
+    if curr_board.is_check():
+        is_contingent = True
+        newly_legal = True
+        cont_reason = "contingent:in_check"
+    elif move_obj.to_square == opp_move.to_square:
+        is_contingent = True
+        newly_legal = True
+        cont_reason = "contingent:captures_arrived_piece"
+    elif (
+        uncond.piece_type_at(move_obj.to_square) == chess.KING
+        or move_obj not in uncond.legal_moves
+    ):
+        is_contingent = True
+        newly_legal = True
+        cont_reason = "contingent:newly_legal"
+    else:
+        # 2. Move was already legal before opp_move: check if opp_move made an
+        # otherwise-blundering destination newly safe / profitable.
+        loss_now = _move_net_see_loss(curr_board, move_obj)
+        loss_before = _move_net_see_loss(uncond, move_obj)
+        if loss_before > 0.9 and loss_now <= 0.6 and (loss_before - max(loss_now, 0.0)) > 0.6:
+            is_contingent = True
+            newly_legal = False
+            cont_reason = "contingent:newly_safe_target"
+        elif loss_now <= 0.6:
+            # 3. Reactive rescue / defence of one of our pieces (minor or higher)
+            # that opp_move newly put en pris.
+            curr_after = curr_board.copy()
+            curr_after.push(move_obj)
+            prev_was_check = prev_board.is_check()
+            for sq in chess.SquareSet(curr_board.occupied_co[our_side]):
+                pt = curr_board.piece_type_at(sq)
+                if pt is None or pt in (chess.PAWN, chess.KING):
+                    continue
+                if float(PIECE_VALS.get(pt, 0)) < 3.0:
+                    continue
+                if not curr_board.is_attacked_by(opp_side, sq):
+                    continue
+                if prev_was_check:
+                    # Avoid intermediate-check artifacts where opp couldn't
+                    # capture sq on prev_board solely because opp was in check.
+                    new_attackers = bool(
+                        chess.SquareSet(curr_board.attackers(opp_side, sq))
+                        - chess.SquareSet(prev_board.attackers(opp_side, sq))
+                    )
+                    captured_defender = (
+                        prev_board.is_capture(opp_move)
+                        and sq in prev_board.attacks(opp_move.to_square)
+                    )
+                    if not (
+                        sq in curr_board.attacks(opp_move.to_square)
+                        or new_attackers
+                        or captured_defender
+                    ):
+                        continue
+                threat_now = float(calculate_threatened_levels(sq, curr_board))
+                if threat_now < 1.5:
+                    continue
+                threat_before = (
+                    0.0 if prev_was_check else float(calculate_threatened_levels(sq, prev_board))
+                )
+                if threat_now - threat_before <= 0.9:
+                    continue
+
+                if sq == move_obj.from_square:
+                    is_contingent = True
+                    newly_legal = False
+                    cont_reason = "contingent:reactive_escape"
+                    break
+
+                # Non-moving piece at `sq`: verify `move_obj` geometrically
+                # interacts with the attack/defence of `sq` (so an unrelated
+                # counter-check elsewhere doesn't look like a defence of `sq`).
+                took_attacker = move_obj.to_square in curr_board.attackers(opp_side, sq)
+                blocked_ray = len(curr_after.attackers(opp_side, sq)) < len(
+                    curr_board.attackers(opp_side, sq)
+                )
+                added_defender = bool(
+                    chess.SquareSet(curr_after.attackers(our_side, sq))
+                    - chess.SquareSet(curr_board.attackers(our_side, sq))
+                )
+                if took_attacker or blocked_ray or added_defender:
+                    probe_after = curr_after.copy()
+                    # Test SEE on `sq` directly (calculate_threatened_levels
+                    # sets turn = opp_side, unaffected unless our move left our
+                    # own king illegal, which legal move_obj cannot).
+                    if float(calculate_threatened_levels(sq, probe_after)) <= 0.6:
+                        is_contingent = True
+                        newly_legal = False
+                        cont_reason = "contingent:reactive_defense"
+                        break
+
+    if not is_contingent:
+        return ReactionAssessment(False, False, False, "non_contingent")
+
+    predictable, pred_reason = is_opponent_move_predictable(
+        prev_board,
+        curr_board,
+        move_obj,
+        opp_move,
+        our_prev_move=our_prev_move,
+        prev_prev_board=prev_prev_board,
+        is_primary_ponder=is_primary_ponder,
+    )
+    if predictable:
+        return ReactionAssessment(True, newly_legal, True, pred_reason)
+
+    return ReactionAssessment(True, newly_legal, False, cont_reason)

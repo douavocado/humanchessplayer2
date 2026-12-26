@@ -216,6 +216,9 @@ INITIAL_SCAN_MULTIPV_CAP = 50
 # diagnostic will disagree about which positions are "critical".
 SHARPNESS_SCAN_MULTIPV = 5
 SHARPNESS_SCAN_DEPTH = 12
+# Low-clock scrambles need only a coarse stake/ambiguity read; depth 8 is
+# enough and keeps the analytics scan under the engine-path budget.
+SHARPNESS_SCAN_DEPTH_TIME_SCRAMBLE = 8
 
 # Ambiguity is read off the *same* sharpness scan: how many candidates sit
 # within this win-probability window of the best one. 1 means the position

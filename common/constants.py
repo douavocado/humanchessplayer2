@@ -171,6 +171,43 @@ QUICKNESS = 2.5 # adjust depending on computer fastness. The bigger the number t
 # Keeping the old mean as a constant preserves average movetime calibration
 # without any between-game pace variance.
 PACE_SCALE = 0.74
+# Time-scramble pacing / own-plan behaviour, keyed on the *current* clocks
+# rather than the starting time control (common/clock_conditions.py).
+# In a 15+0 game both clocks are <=15s from the first move; in a 60+0 game the
+# same branches only engage once both players actually reach the scramble.
+TIME_SCRAMBLE_MAX_BOTH_CLOCKS_SECONDS = 15.0
+# Low-time thresholds scale with expected moves remaining in the game: a 15+0
+# game starts with its whole ~37-move game left and 15s on both clocks is a
+# real scramble, whereas a 60+0 game reaching the same clocks has usually
+# played most of its moves. Expected total fullmoves are fitted lightly to
+# the human baseline (37 at 15+0, ~39 at 60+0, ~42 at 180+0).
+TIME_SCRAMBLE_EXPECTED_MOVES_BASE = 37.0
+TIME_SCRAMBLE_EXPECTED_MOVES_SLOPE = 0.03
+TIME_SCRAMBLE_EXPECTED_MOVES_CAP_SECONDS = 240.0
+TIME_SCRAMBLE_MIN_THRESHOLD_SECONDS = 2.0
+# The base_time formula is fitted at 60+0 and scales with the *starting* clock;
+# very short starting controls need a separate pace calibration (60+0/180+0
+# already have their own low-clock paths via the relative-clock factor).
+SHORT_TC_PACE_MAX_SECONDS = 20.0
+SHORT_TC_BASE_TIME_SCALE = 0.65
+# Humans in a low-clock scramble often play their own pre-planned moves instead
+# of reacting to the opponent (and premove heavily); steering candidates away
+# from moves that require the contingent reaction floor both matches that style
+# and lets more moves bypass the floor.
+SCRAMBLE_OWN_PLAN_CONTINGENT_PRIOR_FACTOR = 0.55
+SCRAMBLE_OWN_PLAN_CONTINGENT_UTILITY_PENALTY_CP = 45.0
+SCRAMBLE_FULL_PREMOVE_PROB = 0.95
+SCRAMBLE_PREMOVE_SAFE_TOLERANCE = 0.7
+SCRAMBLE_MAX_CONSECUTIVE_PREMOVES = 30
+SCRAMBLE_HUMAN_SEARCH_MODE = "recalibrated"
+# Practical "bait" moves in a both-sides low-clock scramble: leave the moved
+# piece en prise while creating an immediate counter-threat, hoping the
+# opponent's hurried/premoved reply misses it.  Only a lever, never a blanket
+# rule; the opponent-clock gate and objective-cost cap keep it bounded.
+TIME_SCRAMBLE_BAIT_MAX_OPP_CLOCK = 15.0
+TIME_SCRAMBLE_BAIT_MAX_CP_LOSS = 300.0
+TIME_SCRAMBLE_BAIT_BONUS_CP = 140.0
+TIME_SCRAMBLE_BAIT_MAX_CANDIDATES = 1
 # Per-game premove appetite: one multiplier per game scaling every
 # premove-search probability in make_move (full and takeback-only alike).
 # Some games the bot premoves everything, some games barely at all --
@@ -345,9 +382,11 @@ INSTINCT_OVERRIDE_BOUNDS = (0.85, 1.40)
 # chain (0s -> 0s flow streaks) and deep thinks can cluster across a tactical
 # sequence (restoring positive emt_lag1_autocorr).
 # 0.45 overshot: the coefficient maps ~1:1 into autocorrelation, pushing 60+0
-# games to ~0.4 vs the human baseline ~0.08 (2026-12-25 audit). 0.12 keeps a
-# mild positive streak without flagging as suspicious.
-PACING_INERTIA_STRENGTH = 0.12
+# games to ~0.4 vs the human baseline ~0.08 (2026-12-25 audit). 0.12 still
+# left live Lichess 60+0 games averaging ~0.19-0.25 (2026-12-25/26), though
+# most of that came from ponder-chain streaks (see MAX_PONDER_HIT_CHAIN in
+# common/move_timing.py); 0.05 keeps only a slight streak.
+PACING_INERTIA_STRENGTH = 0.05
 PACING_INERTIA_BOUNDS = (0.55, 1.45)
 PACING_INERTIA_MIN_TIME = 10
 # Smooth opening-to-middlegame pacing ramp (decision_logic.get_time_taken):

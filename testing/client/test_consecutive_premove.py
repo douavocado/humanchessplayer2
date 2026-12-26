@@ -364,6 +364,7 @@ class TestSimulatorConsecutivePremoves(unittest.TestCase):
             initial_time=60.0,
             rating=2400,
             opp_rating=2400,
+            site="chess_com",  # PREMOVE_FIRE_SECS=0.1; Lichess charges ~0s
         )
         sim.queued_premove = "a5a6"
 

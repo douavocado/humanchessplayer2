@@ -18,6 +18,16 @@ import common.constants as constants
 from common.logging import init_logging, get_logger, LogLevel
 from common.platform_compat import init as init_platform, play_sound
 
+# The policy nets are small single-position CPU models; letting torch spin up
+# 8 intra-op threads makes each forward slower and jittery when the live
+# client is also running Stockfish. One thread matches the simulator/offline
+# workers and keeps inference ~9ms stable (vs ~15ms + spikes).
+try:
+    import torch as _torch
+    _torch.set_num_threads(1)
+except Exception:
+    pass
+
 # Before anything reads a screen coordinate or captures a frame. On Windows
 # this declares DPI awareness; without it every click silently lands at the
 # display-scaling fraction of where it should. No-op on Linux.

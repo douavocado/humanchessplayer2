@@ -54,9 +54,13 @@ from common.constants import (
     SCRAMBLE_PREMOVE_SAFE_TOL_BASE,
     SCRAMBLE_PREMOVE_SAFE_TOL_MAX,
     TAKEBACK_PREMOVE_MIN_SEARCH_PROB,
+    SCRAMBLE_FULL_PREMOVE_PROB,
+    SCRAMBLE_MAX_CONSECUTIVE_PREMOVES,
+    SCRAMBLE_PREMOVE_SAFE_TOLERANCE,
     WIN_SCRAMBLE_MAX_TIME,
 )
 from common.search_constants import PREMOVE_SCAN_MULTIPV
+from common.clock_conditions import is_time_scramble_frenzy
 from common.utils import check_safe_premove, scraped_fen_sanity_issues
 from engine_components import opening_book, state
 
@@ -244,6 +248,105 @@ def effective_premove_sf(engine) -> float:
     if clocks and float(clocks[-1]) < FLAG_RACE_TIME:
         premove_sf = max(premove_sf, SCRAMBLE_PREMOVE_PROPENSITY_FLOOR)
     return float(premove_sf)
+
+
+def get_own_plan_premove(engine, board, side, deadline: float | None = None):
+    """Choose a non-capture own-plan premove for `side` while it is the
+    opponent's turn (low-clock scramble style: queue a move that stays legal
+    across most opponent replies instead of predicting one exact reply).
+
+    Skips when the opponent is in check (their reply is forced-ish and the
+    normal reactive premove path is more appropriate). Candidates are our
+    legal non-capture moves on a null-move copy of the board, ranked by a
+    shallow Stockfish look and vetted with check_safe_premove.
+    """
+    if board.outcome() is not None or board.turn == side:
+        return None
+    if board.is_check():
+        return None
+    if _deadline_expired(deadline):
+        return None
+    probe = board.copy(stack=False)
+    probe.turn = side
+    try:
+        if not probe.is_valid() or probe.is_check():
+            return None
+    except Exception:
+        return None
+    cands = []
+    for mv in probe.legal_moves:
+        if probe.is_capture(mv):
+            continue
+        if mv.promotion not in (None, chess.QUEEN):
+            continue
+        cands.append(mv)
+    if not cands:
+        return None
+    # Prefer non-king own-plan moves; king moves are more often invalidated by
+    # an unexpected check/capture.
+    non_king = [mv for mv in cands if probe.piece_type_at(mv.from_square) != chess.KING]
+    if non_king:
+        cands = non_king
+    # Prefer moves that stay legal across most opponent replies: an own-plan
+    # premove is only useful if it actually fires when the opponent plays
+    # something else. Compute a cheap survival ratio against every legal
+    # opponent move and keep the most robust candidates.
+    opp_moves = list(board.legal_moves)
+    if opp_moves:
+        def _survives(mv):
+            ok = 0
+            for om in opp_moves:
+                probe_b = board.copy(stack=False)
+                probe_b.push(om)
+                if mv in probe_b.legal_moves:
+                    ok += 1
+            return ok / len(opp_moves)
+        scored = sorted(((cands_i, _survives(cands_i)) for cands_i in cands), key=lambda x: x[1], reverse=True)
+        robust = [mv for mv, r in scored if r >= 0.45]
+        cands = (robust or [mv for mv, _ in scored])[:24]
+    else:
+        cands = cands[:24]
+    limit = _analysis_limit(deadline, time_cap=0.012)
+    if limit is None:
+        return None
+    try:
+        lines = engine.stockfish_engine.analyse(
+            probe,
+            chess.engine.Limit(depth=6, time=max(0.001, float(limit.time or 0.012))),
+            multipv=min(12, len(cands)),
+            root_moves=cands,
+        )
+    except Exception:
+        lines = []
+    if isinstance(lines, dict):
+        lines = [lines]
+    safe_tolerance = _scramble_premove_safe_tolerance(engine)
+    if is_time_scramble_frenzy(engine):
+        safe_tolerance = max(safe_tolerance, SCRAMBLE_PREMOVE_SAFE_TOLERANCE)
+    ordered: list[chess.Move] = []
+    seen_u: set[str] = set()
+    for line in lines or []:
+        pv = line.get("pv") if isinstance(line, dict) else None
+        if not pv:
+            continue
+        u = pv[0].uci()
+        if u not in seen_u:
+            seen_u.add(u); ordered.append(pv[0])
+    for mv in cands:
+        if mv.uci() not in seen_u:
+            seen_u.add(mv.uci()); ordered.append(mv)
+    for pm in ordered:
+        uci = pm.uci()
+        if board.color_at(pm.to_square) == side:
+            continue
+        try:
+            if not check_safe_premove(board, uci, max_extra_threat=safe_tolerance):
+                continue
+        except Exception:
+            continue
+        engine.log += "Own-plan premove selected: {}. \n".format(uci)
+        return uci
+    return None
 
 
 def get_premove(engine, board, side, takeback_only=False, deadline: float | None = None):
@@ -461,8 +564,13 @@ def get_follow_on_premove(
     side = engine.input_info.get("side")
     if side is None or board.turn == side or board.outcome() is not None:
         return None
-    if consecutive_count > MAX_CONSECUTIVE_PREMOVES:
-        engine.log += f"Reached max consecutive premoves ({MAX_CONSECUTIVE_PREMOVES}); pausing chain. \n"
+    max_consec = (
+        SCRAMBLE_MAX_CONSECUTIVE_PREMOVES
+        if is_time_scramble_frenzy(engine)
+        else MAX_CONSECUTIVE_PREMOVES
+    )
+    if consecutive_count > max_consec:
+        engine.log += f"Reached max consecutive premoves ({max_consec}); pausing chain. \n"
         return None
     if scraped_fen_sanity_issues(board, turn_reliable=True):
         return None
@@ -496,6 +604,23 @@ def get_follow_on_premove(
     game_phase = phase_of_game(board)
 
     safe_tolerance = _scramble_premove_safe_tolerance(engine)
+
+    # Low-clock both-sides scramble: keep chaining own-plan premoves, unless a
+    # clear passed-pawn promotion ladder should take priority (handled below).
+    lead_passer_early = designated_lead_passer(board, side, cursor_sq=None)
+    if (
+        is_time_scramble_frenzy(engine)
+        and lead_passer_early is None
+        and not _deadline_expired(deadline)
+        and consecutive_count <= max_consec
+        and np.random.random() < min(SCRAMBLE_FULL_PREMOVE_PROB * max(premove_sf, 1.0), 0.95)
+    ):
+        own_pm = get_own_plan_premove(engine, board, side, deadline=deadline)
+        if own_pm is not None and check_safe_premove(
+            board, own_pm, max_extra_threat=safe_tolerance
+        ):
+            engine.log += f"Follow-on own-plan premove (#{consecutive_count}): {own_pm}. \n"
+            return own_pm
 
     # 2. Bullet opening-book premove chain.
     if (

@@ -54,10 +54,12 @@ import numpy as np
 
 from common.board_information import (
     PIECE_VALS,
+    assess_move_contingency,
     calculate_threatened_levels,
     designated_lead_passer,
     king_danger,
     phase_of_game,
+    practical_bait_move_info,
     resolve_own_last_move,
 )
 from common.constants import (
@@ -65,6 +67,12 @@ from common.constants import (
     DEPTH_PENALTY,
     LIQUIDATE_HUMAN_EVAL_CAP,
     SCRAMBLE_MOUSE_MAX_TIME,
+    SCRAMBLE_OWN_PLAN_CONTINGENT_PRIOR_FACTOR,
+    SCRAMBLE_OWN_PLAN_CONTINGENT_UTILITY_PENALTY_CP,
+    TIME_SCRAMBLE_BAIT_BONUS_CP,
+    TIME_SCRAMBLE_BAIT_MAX_CANDIDATES,
+    TIME_SCRAMBLE_BAIT_MAX_CP_LOSS,
+    TIME_SCRAMBLE_BAIT_MAX_OPP_CLOCK,
     WIN_PLAN_MIN_EVAL,
     WIN_SCRAMBLE_MAX_TIME,
     ZERO_DEPTH_PENALTY,
@@ -78,6 +86,7 @@ from common.search_constants import (
     MOOD_BREADTH_DELTAS,
 )
 from common.tension import TensionBreakdown, compute_tension
+from common.clock_conditions import is_time_scramble_frenzy, scramble_urgency
 from common.utils import cap_winning_mate_score, extend_mate_score
 from engine_components import human_move_logic, liquidation, opening_book
 
@@ -193,12 +202,81 @@ def _root_mate_map(engine, side: bool) -> dict[str, int]:
     return out
 
 
+def _shallow_candidate_eval(engine, board: chess.Board, move_uci: str, depth: int = 8) -> float | None:
+    """One quick Stockfish read for an augmented (e.g. bait) candidate that
+    usually sits outside the root multipv-5 scan."""
+    try:
+        mv = chess.Move.from_uci(move_uci)
+        if mv not in board.legal_moves:
+            return None
+        after = board.copy(stack=False)
+        after.push(mv)
+    except Exception:
+        return None
+    outcome = after.outcome()
+    if outcome is not None:
+        if outcome.winner is None:
+            return 0.0
+        return float(extend_mate_score(2500)) if outcome.winner == engine.input_info["side"] else -2500.0
+    try:
+        info = engine.stockfish_engine.analyse(
+            after, chess.engine.Limit(depth=depth, time=0.02)
+        )
+    except Exception:
+        return None
+    if isinstance(info, list):
+        info = info[0] if info else None
+    if not isinstance(info, dict) or info.get("score") is None:
+        return None
+    return float(cap_winning_mate_score(info["score"].pov(engine.input_info["side"])))
+
+
+def _scan_bait_candidates(
+    engine,
+    board: chess.Board,
+    move_probs: dict[str, float],
+    *,
+    max_scan: int = 18,
+) -> list[str]:
+    """Find low-time practical-trap candidates among the policy's top moves."""
+    if not move_probs:
+        return []
+    urgency = scramble_urgency(
+        engine, max_clock=TIME_SCRAMBLE_BAIT_MAX_OPP_CLOCK
+    )
+    if urgency <= 0.0:
+        return []
+    out: list[str] = []
+    scanned = 0
+    legal = board.legal_moves
+    for u, p in move_probs.items():
+        if float(p) < 0.004:
+            break
+        if scanned >= max_scan:
+            break
+        scanned += 1
+        try:
+            mv = chess.Move.from_uci(u)
+        except ValueError:
+            continue
+        if mv not in legal:
+            continue
+        is_bait, _info = practical_bait_move_info(board, mv)
+        if is_bait:
+            out.append(u)
+            if len(out) >= TIME_SCRAMBLE_BAIT_MAX_CANDIDATES:
+                break
+    return out
+
+
 def _augment_scramble_root_moves(
     engine,
     board: chess.Board,
     root_moves: list[str],
     move_probs: dict[str, float],
     own_clock: float,
+    *,
+    bait_candidates: list[str] | None = None,
 ) -> list[str]:
     """Deterministically ensure critical low-time human instincts aren't missed
     when `k_root` narrows to 1..2 under `<15s` time pressure (zero RNG calls):
@@ -264,6 +342,15 @@ def _augment_scramble_root_moves(
                 if mv.from_square == lead_sq:
                     out.append(u)
                     break
+
+    # 4. Low-clock practical bait/gamble: quiet move that leaves the moved
+    # piece en prise while creating a counter-threat. Kept as a tuned, bounded
+    # lever (never a blanket rule) and only injected in a both-sides scramble.
+    if bait_candidates is None:
+        bait_candidates = _scan_bait_candidates(engine, board, move_probs)
+    for u in bait_candidates:
+        if u not in out:
+            out.append(u)
 
     return out
 
@@ -496,9 +583,28 @@ def get_human_move_recalibrated(engine, target_time: float = 0.5) -> str:
             return played_move_obj.uci()
 
     altered_move_dic, un_altered_move_dic = engine.get_human_move_dists(board)
-    engine.last_move_probs = altered_move_dic
     if not altered_move_dic:
         return engine.get_stockfish_move(log=False)
+
+    fens_chain = engine.current_fen_chain()
+    last_moves_for_contingency = list(engine.input_info.get("last_moves") or [])
+    in_scramble = is_time_scramble_frenzy(engine)
+    bait_urgency = scramble_urgency(engine, max_clock=TIME_SCRAMBLE_BAIT_MAX_OPP_CLOCK) if in_scramble else 0.0
+    bait_candidates = _scan_bait_candidates(engine, board, altered_move_dic) if bait_urgency > 0.0 else []
+    bait_set = set(bait_candidates)
+    if in_scramble:
+        biased: dict[str, float] = {}
+        floor_moves = 0
+        for u, p in altered_move_dic.items():
+            if u not in bait_set and _move_requires_reaction_floor(board, u, fens_chain, last_moves_for_contingency):
+                p *= SCRAMBLE_OWN_PLAN_CONTINGENT_PRIOR_FACTOR
+                floor_moves += 1
+            biased[u] = p
+        total_p = sum(v for v in biased.values() if v > 0.0)
+        if total_p > 0.0 and floor_moves:
+            altered_move_dic = dict(sorted(((u, v / total_p) for u, v in biased.items() if v > 0.0), key=lambda kv: kv[1], reverse=True))
+            engine.log += f"[recalibrated] time-scramble own-plan bias downweighted {floor_moves}/{len(biased)} contingent candidates\n"
+    engine.last_move_probs = altered_move_dic
 
     no_root_moves = decide_breadth_recalibrated(engine, target_time)
     min_cands = 1 if (no_root_moves <= 1 or engine.playing_level <= 1) else 2
@@ -512,7 +618,10 @@ def get_human_move_recalibrated(engine, target_time: float = 0.5) -> str:
         min_candidates=min_cands,
     )
     own_clock_recal = max(engine.input_info["self_clock_times"][-1], 1) if engine.input_info.get("self_clock_times") else 30.0
-    root_moves = _augment_scramble_root_moves(engine, board, root_moves, altered_move_dic, own_clock_recal)
+    root_moves = _augment_scramble_root_moves(
+        engine, board, root_moves, altered_move_dic, own_clock_recal,
+        bait_candidates=bait_candidates if bait_candidates else None,
+    )
     engine.log += f"[recalibrated] Nucleus root moves: {[board.san(chess.Move.from_uci(x)) for x in root_moves]}\n"
 
     assert engine.stockfish_analysis is not None
@@ -521,6 +630,13 @@ def get_human_move_recalibrated(engine, target_time: float = 0.5) -> str:
         u = ao["pv"][0].uci()
         if u in root_moves:
             human_move_evals[u] = float(cap_winning_mate_score(ao["score"].pov(engine.input_info["side"])))
+    # A bait candidate is usually outside the multipv-5 root scan; evaluate it
+    # explicitly (one shallow read) so it can compete in the utility stage.
+    for u in bait_candidates:
+        if u in root_moves and u not in human_move_evals:
+            ev = _shallow_candidate_eval(engine, board, u)
+            if ev is not None:
+                human_move_evals[u] = ev
     if not human_move_evals:
         return root_moves[0]
 
@@ -574,6 +690,10 @@ def get_human_move_recalibrated(engine, target_time: float = 0.5) -> str:
 
     noise_dic = {"opening": 0.9, "midgame": 1.25, "endgame": 0.45}
     noise_phase = noise_dic[game_phase]
+    best_eval_for_bait = max(
+        (float(v[0]) for v in new_human_move_evals.values() if v[0] is not None),
+        default=0.0,
+    )
     eval_only_dic: dict[str, float] = {}
     for move_uci, (eval_, dc) in new_human_move_evals.items():
         base_noise_sd = 40.0 * (np.tanh(eval_ / (max(engine.playing_level, 1) * 50.0))) ** 2 + 24.0
@@ -594,6 +714,20 @@ def get_human_move_recalibrated(engine, target_time: float = 0.5) -> str:
         else:
             effective_eval = eval_
 
+        own_plan_bonus = 0.0
+        bait_bonus = 0.0
+        is_bait = bool(bait_urgency > 0.0 and move_uci in bait_set)
+        if is_bait:
+            bait_loss = best_eval_for_bait - float(eval_)
+            if 0.0 < bait_loss <= TIME_SCRAMBLE_BAIT_MAX_CP_LOSS:
+                bait_bonus = TIME_SCRAMBLE_BAIT_BONUS_CP * bait_urgency
+                engine.log += (
+                    f"[recalibrated] time-scramble bait bonus {bait_bonus:.0f}cp "
+                    f"(loss {bait_loss:.0f}cp, urgency {bait_urgency:.2f}) for "
+                    f"{board.san(chess.Move.from_uci(move_uci))}\n"
+                )
+        if (not is_bait) and in_scramble and _move_requires_reaction_floor(board, move_uci, fens_chain, last_moves_for_contingency):
+            own_plan_bonus = -SCRAMBLE_OWN_PLAN_CONTINGENT_UTILITY_PENALTY_CP
         eval_only_dic[move_uci] = (
             effective_eval
             + noise
@@ -601,6 +735,8 @@ def get_human_move_recalibrated(engine, target_time: float = 0.5) -> str:
             + liq_bonuses.get(move_uci, 0.0)
             + progress_adjustments.get(move_uci, 0.0)
             + prior_adjustments.get(move_uci, 0.0)
+            + own_plan_bonus
+            + bait_bonus
         )
 
     top_move = max(eval_only_dic.keys(), key=lambda x: eval_only_dic[x])
@@ -923,6 +1059,30 @@ def _myopic_quiescence_budget(engine, real_target_time: float) -> tuple[int, int
     return extra_nodes, max_plies, branch_w, min_prob, leaf_w
 
 
+def _move_requires_reaction_floor(
+    board: chess.Board,
+    move_uci: str,
+    fens_chain: list[str],
+    last_moves: list[str],
+) -> bool:
+    """Cheap static contingency check for candidate filtering."""
+    if len(fens_chain) < 2:
+        return False
+    try:
+        prev_board = chess.Board(fens_chain[-2])
+        prev_prev_board = chess.Board(fens_chain[-3]) if len(fens_chain) >= 3 else None
+        res = assess_move_contingency(
+            board,
+            move_uci,
+            prev_board=prev_board,
+            prev_prev_board=prev_prev_board,
+            last_moves=list(last_moves),
+        )
+        return bool(res.requires_reaction_floor)
+    except Exception:
+        return False
+
+
 def get_human_move_myopic(engine, target_time: float = 0.5) -> str:
     """Option B move selection:
       1. System-1 nucleus proposal from ``P_human``
@@ -941,13 +1101,42 @@ def get_human_move_myopic(engine, target_time: float = 0.5) -> str:
             return played_move_obj.uci()
 
     altered_move_dic, un_altered_move_dic = engine.get_human_move_dists(board)
-    engine.last_move_probs = altered_move_dic
     if not altered_move_dic:
         return engine.get_stockfish_move(log=False)
 
     eff_t = tc_normalised_target_time(engine, target_time)
     real_t = max(0.10, float(target_time))
     init_t = float(engine.input_info.get("base_initial_time") or engine.input_info.get("self_initial_time") or 60.0)
+    fens_chain = engine.current_fen_chain()
+    last_moves_for_contingency = list(engine.input_info.get("last_moves") or [])
+    in_scramble = is_time_scramble_frenzy(engine)
+    if in_scramble:
+        # Ultrabullet humans often ignore the opponent's last move and play
+        # their own pre-planned move; downweight candidates that require the
+        # contingent reaction floor when a pre-legal own-plan move exists.
+        biased: dict[str, float] = {}
+        floor_moves = 0
+        for u, p in altered_move_dic.items():
+            if _move_requires_reaction_floor(
+                board, u, fens_chain, last_moves_for_contingency
+            ):
+                p *= SCRAMBLE_OWN_PLAN_CONTINGENT_PRIOR_FACTOR
+                floor_moves += 1
+            biased[u] = p
+        total_p = sum(v for v in biased.values() if v > 0.0)
+        if total_p > 0.0 and floor_moves:
+            altered_move_dic = dict(
+                sorted(
+                    ((u, v / total_p) for u, v in biased.items() if v > 0.0),
+                    key=lambda kv: kv[1],
+                    reverse=True,
+                )
+            )
+            engine.log += (
+                f"[myopic_tree] time-scramble own-plan bias downweighted "
+                f"{floor_moves}/{len(biased)} contingent candidates\n"
+            )
+    engine.last_move_probs = altered_move_dic
     root_ent = policy_entropy(altered_move_dic)
     k_root = decide_breadth_myopic(engine, target_time)
     min_cands = 1 if (k_root <= 1 or engine.playing_level <= 1) else 2
@@ -967,7 +1156,6 @@ def get_human_move_myopic(engine, target_time: float = 0.5) -> str:
 
     extra_nodes, max_plies, branch_w, min_prob, leaf_w = _myopic_quiescence_budget(engine, real_t)
     own_side = engine.input_info["side"]
-    fens_chain = engine.current_fen_chain()
     prev_root = chess.Board(fens_chain[-2]) if len(fens_chain) >= 2 else None
     own_clock = max(engine.input_info["self_clock_times"][-1], 1) if engine.input_info.get("self_clock_times") else 30.0
     root_moves = _augment_scramble_root_moves(engine, board, root_moves, altered_move_dic, own_clock)
@@ -1082,12 +1270,18 @@ def get_human_move_myopic(engine, target_time: float = 0.5) -> str:
         else:
             cbon = 0.0
 
+        own_plan_bonus = 0.0
+        if in_scramble and _move_requires_reaction_floor(
+            board, u, fens_chain, last_moves_for_contingency
+        ):
+            own_plan_bonus = -SCRAMBLE_OWN_PLAN_CONTINGENT_UTILITY_PENALTY_CP
         utilities[u] = (
             effective_eval
             + cbon
             + liq_bonuses.get(u, 0.0)
             + progress_adjustments.get(u, 0.0)
             + prior_adjustments.get(u, 0.0)
+            + own_plan_bonus
         )
 
     chosen = max(utilities.keys(), key=lambda u: utilities[u])

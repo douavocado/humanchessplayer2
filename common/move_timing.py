@@ -18,7 +18,12 @@ from typing import Optional
 # The amount of time we take per move minus the engine calc time, covering
 # other aspects (time scrape, position updates, moving pieces etc.). The
 # client sleeps up to (time_take - MOVE_DELAY) before executing the move.
-MOVE_DELAY = 0.25
+#
+# Empirically measured from 2,619 recent live moves' [PERF] records:
+# main drag/click gesture to move registration mean 0.195s, median 0.194s
+# (p25 0.179s, p75 0.209s, p90 0.226s); premove gesture mean 0.193s / median
+# 0.191s. The previous 0.25s was an unmeasured placeholder ~55ms too high.
+MOVE_DELAY = 0.195
 # Time to allow a move to snap onto the board before taking a screenshot.
 DRAG_MOVE_DELAY = 0.07
 CLICK_MOVE_DELAY = 0.03
@@ -85,9 +90,14 @@ def drag_probability(own_time: float) -> float:
 
 
 # Maximum consecutive quick-pondered ponder_hit chains before returning to the
-# full engine path. Allows realistic 2-3 move fast streaks (0s -> 0s) without
-# runaway ponder chains collapsing movetime_mean / long_think_rate in blitz.
-MAX_PONDER_HIT_CHAIN = 1
+# full engine path. 0 disables opponent-turn chaining entirely: after a fast
+# ponder hit the bot no longer immediately pre-ponders another reply, so two
+# fast hits can't lock into a fast->fast streak. With chaining enabled the
+# Lichess 60+0 audit cell's emt_lag1_autocorr averaged ~0.20-0.25 vs the ~0.08
+# human baseline and saturated the top-tell list (2026-12-26 audit; seeded
+# simulation with chaining removed drops it to ~0.07 while movetime mean/CV
+# move toward the human baseline).
+MAX_PONDER_HIT_CHAIN = 0
 
 
 def deep_think_threshold(initial_time: float) -> float:
@@ -157,3 +167,121 @@ def scramble_response_wait(rng: Optional[_random.Random] = None) -> float:
 def resign_pause(rng: Optional[_random.Random] = None) -> float:
     """Human hesitation between deciding to resign and clicking resign."""
     return 2 + 3 * _rng(rng).random()
+
+
+# ---------------------------------------------------------------------------
+# Contingent Reaction Floor (anti-superhuman reaction gate)
+# ---------------------------------------------------------------------------
+# Total wall-clock response time (turn detected -> move registered) floor for
+# moves that are *contingent* on an *unpredictable* opponent move.
+#
+# Scaled smoothly by min(own_time, initial_time) via a saturating Hill curve:
+#   - ~0.40s physiological median in deep scrambles (<10s left, any TC)
+#   - ~0.50s median at 1+0 full clock (60s)
+#   - ~0.89s median at 3+0 full clock (180s)
+#   - ~1.29s median at 5+0 full clock (300s)
+#   - ~2.00s median at 10+0 full clock (600s; drops smoothly to ~0.41s when
+#     a 10+0 game burns down to 10s remaining)
+CONTINGENT_FLOOR_PHYSIOLOGICAL_MIN = 0.40
+CONTINGENT_FLOOR_HARD_MIN = 0.36
+CONTINGENT_FLOOR_600S_ANCHOR = 2.00
+CONTINGENT_FLOOR_HALF_SAT = 455.0
+CONTINGENT_FLOOR_EXPONENT = 1.60
+CONTINGENT_FLOOR_JITTER_SD = 0.14
+CONTINGENT_FLOOR_JITTER_BOUNDS = (0.82, 1.38)
+
+# In <10s time scrambles, allow a small (~4%) "lucky pre-committed guess"
+# bypass ONLY when the move was already legal before the opponent moved (never
+# on newly-legal moves / check evasions / captures on newly occupied squares,
+# and never when scooping up an opponent blunder).
+CONTINGENT_SCRAMBLE_BYPASS_TIME = 10.0
+CONTINGENT_SCRAMBLE_BYPASS_PROB = 0.04
+
+
+def expected_gesture_secs(own_time: float) -> float:
+    """Expected wall-clock duration of the upcoming mouse gesture up to move
+    registration (mouseUp for drag, second click for click-move)."""
+    return 0.13 + 0.04 * drag_probability(max(float(own_time), 0.0))
+
+
+def contingent_reaction_floor_median(own_time: float, initial_time: float) -> float:
+    """Deterministic median total-response-time floor (seconds) as a smooth
+    sublinear function of remaining and initial clock time."""
+    init_cap = max(float(initial_time or 60.0), 1.0)
+    t_eff = max(0.0, min(float(own_time), init_cap))
+    p = CONTINGENT_FLOOR_EXPONENT
+    k_p = CONTINGENT_FLOOR_HALF_SAT ** p
+    ref_p = 600.0 ** p
+    amp = (
+        (CONTINGENT_FLOOR_600S_ANCHOR - CONTINGENT_FLOOR_PHYSIOLOGICAL_MIN)
+        * (k_p + ref_p)
+        / ref_p
+    )
+    t_p = t_eff ** p
+    return CONTINGENT_FLOOR_PHYSIOLOGICAL_MIN + amp * t_p / (k_p + t_p)
+
+
+def sample_contingent_reaction_floor(
+    own_time: float,
+    initial_time: float,
+    *,
+    newly_legal: bool = True,
+    opp_blundered: bool = False,
+    rng: Optional[_random.Random] = None,
+) -> Optional[float]:
+    """Sample a jittered total-response-time floor (seconds), or ``None`` on
+    the rare `<10s` pre-legal lucky-guess bypass."""
+    r = _rng(rng)
+    if (
+        float(own_time) < CONTINGENT_SCRAMBLE_BYPASS_TIME
+        and not newly_legal
+        and not opp_blundered
+        and r.random() < CONTINGENT_SCRAMBLE_BYPASS_PROB
+    ):
+        return None
+
+    median = contingent_reaction_floor_median(own_time, initial_time)
+    lo, hi = CONTINGENT_FLOOR_JITTER_BOUNDS
+    jitter = min(hi, max(lo, math.exp(r.gauss(0.0, CONTINGENT_FLOOR_JITTER_SD))))
+    return max(CONTINGENT_FLOOR_HARD_MIN, median * jitter)
+
+
+def contingent_reaction_floor_for_move(
+    curr_board,
+    move_uci: str,
+    own_time: float,
+    initial_time: float,
+    *,
+    prev_board=None,
+    prev_prev_board=None,
+    last_moves: Optional[list[str]] = None,
+    is_primary_ponder: bool = False,
+    opp_blundered: bool = False,
+    rng: Optional[_random.Random] = None,
+):
+    """Evaluate contingency + predictability for ``move_uci`` and sample a
+    reaction floor only when required (zero RNG draws otherwise).
+
+    Returns ``(floor_secs_or_None, ReactionAssessment)``.
+    """
+    from common.board_information import assess_move_contingency
+
+    assessment = assess_move_contingency(
+        curr_board,
+        move_uci,
+        prev_board=prev_board,
+        prev_prev_board=prev_prev_board,
+        last_moves=last_moves,
+        is_primary_ponder=is_primary_ponder,
+    )
+    if not assessment.requires_reaction_floor:
+        return None, assessment
+
+    floor_secs = sample_contingent_reaction_floor(
+        own_time,
+        initial_time,
+        newly_legal=assessment.newly_legal,
+        opp_blundered=opp_blundered,
+        rng=rng,
+    )
+    return floor_secs, assessment

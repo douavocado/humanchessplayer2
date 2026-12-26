@@ -31,11 +31,14 @@ from common.constants import (PATH_TO_STOCKFISH,
                               TAKEBACK_PREMOVE_MIN_SEARCH_PROB,
                               FLAG_RACE_TIME,
                               SCRAMBLE_PREMOVE_PROPENSITY_FLOOR,
+                              SCRAMBLE_FULL_PREMOVE_PROB,
+                              SCRAMBLE_HUMAN_SEARCH_MODE,
                               )
 
 from common.board_information import (
     phase_of_game, calculate_threatened_levels,
-            )
+    )
+from common.clock_conditions import is_time_scramble_frenzy
 from common.search_constants import (
     MAX_CALC_DEPTH_COEFF, PONDER_TIME_PER_POSITION, MODERATE_SHARPNESS_BREADTH_BONUS,
     STOCKFISH_THREADS, STOCKFISH_HASH_MB, MIDGAME_PREMOVE_VETO_P,
@@ -421,15 +424,25 @@ class Engine:
             self.log += f"Switched human search mode: {self.human_search_mode}\n"
         return self.human_search_mode
 
+    def _effective_human_search_mode(self) -> str:
+        """Search mode for the current clock. Ultrabullet routes the expensive
+        myopic tree to the lighter recalibrated policy-net path; 60+0 keeps
+        whatever mode was configured."""
+        mode = self.human_search_mode
+        if mode == "myopic_tree" and is_time_scramble_frenzy(self):
+            return SCRAMBLE_HUMAN_SEARCH_MODE
+        return mode
+
     def _decide_breadth(self, total_time=None):
         """ Given our current board information and amount of time, decide how many of our human moves
             to consider and pass onto the engine.
 
             Returns integer
         """
-        if self.human_search_mode == "recalibrated":
+        mode = self._effective_human_search_mode()
+        if mode == "recalibrated":
             return human_search.decide_breadth_recalibrated(self, total_time=total_time)
-        if self.human_search_mode == "myopic_tree":
+        if mode == "myopic_tree":
             return human_search.decide_breadth_myopic(self, total_time=total_time)
         return decision_logic.decide_breadth(self, total_time=total_time)
 
@@ -440,9 +453,10 @@ class Engine:
             
             Return move_uci of move made
         """
-        if self.human_search_mode == "recalibrated":
+        mode = self._effective_human_search_mode()
+        if mode == "recalibrated":
             return human_search.get_human_move_recalibrated(self, target_time=target_time)
-        if self.human_search_mode == "myopic_tree":
+        if mode == "myopic_tree":
             return human_search.get_human_move_myopic(self, target_time=target_time)
         start = time.time()
         
@@ -936,6 +950,11 @@ class Engine:
         """
         return premover.get_premove(self, board, side, takeback_only=takeback_only)
 
+    def get_own_plan_premove(self, board: chess.Board, side: bool,
+                             deadline: Optional[float] = None) -> Optional[str]:
+        """Own-plan (non-capture) premove for both-sides low-clock scrambles."""
+        return premover.get_own_plan_premove(self, board, side, deadline=deadline)
+
     def get_follow_on_premove(self, board: chess.Board, info_dic: Optional[dict] = None,
                               consecutive_count: int = 1,
                               time_budget: Optional[float] = None) -> Optional[str]:
@@ -1031,6 +1050,10 @@ class Engine:
                 return_dic["premove"] = book_pm[0]
                 self.log += "Opening book fast path queuing book premove {} (expecting {}). \n".format(
                     book_pm[0], book_pm[1])
+            elif is_time_scramble_frenzy(self):
+                return_dic["premove"] = self.get_own_plan_premove(
+                    after_board, self.input_info["side"]
+                )
             else:
                 return_dic["premove"] = None
             return_dic["ponder_dic"] = None
@@ -1127,25 +1150,58 @@ class Engine:
             # style draw still varies ordinary play, but a reluctant game must
             # not starve the scramble/flag-race channel.
             premove_sf = premover.effective_premove_sf(self)
-            if self.mood == "hurry" and own_time < 20:
-                full_premove_prob = 0.3*self_initial_time/(own_time + 0.3*self_initial_time)
-            elif self_initial_time <= 60 and phase_of_game(self.current_board) == "opening":
-                # 0.55 rather than 0.9: at 0.9, 0.9*premove_sf saturated at
-                # 0.98 across the entire top half of games (premove_sf >= 1.1),
-                # compressing between-game opening instant-rate spread to half
-                # of human (0.108 vs 0.195). 0.55 lets reluctant games rarely
-                # premove the opening while snappy games (premove_sf >= 1.8)
-                # still reach 0.98, without adding <20s hurry premoves.
-                full_premove_prob = 0.55
+            premove_chosen = False
+            if is_time_scramble_frenzy(self):
+                # Both clocks low: humans pre-plan/premove heavily; prefer an
+                # own-plan non-capture premove that survives most opponent
+                # replies over predicting one exact reply.
+                own_plan_pm = None
+                scramble_pm_sf = max(premove_sf, 1.0)
+                if np.random.random() < min(SCRAMBLE_FULL_PREMOVE_PROB * scramble_pm_sf, 0.98):
+                    own_plan_pm = self.get_own_plan_premove(
+                        after_board, self.input_info["side"]
+                    )
+                if own_plan_pm is not None:
+                    return_dic["premove"] = own_plan_pm
+                    premove_chosen = True
+                elif np.random.random() < min(
+                    SCRAMBLE_FULL_PREMOVE_PROB * scramble_pm_sf, 0.98
+                ):
+                    # Fallback to the reactive search if no own-plan premove
+                    # is safe/robust on this position.
+                    return_dic["premove"] = self.get_premove(
+                        after_board, self.input_info["side"]
+                    )
+                    premove_chosen = True
+                elif np.random.random() < max(premove_sf, TAKEBACK_PREMOVE_MIN_SEARCH_PROB):
+                    return_dic["premove"] = self.get_premove(
+                        after_board, self.input_info["side"], takeback_only=True
+                    )
+                    premove_chosen = True
             else:
-                full_premove_prob = 0.0
-            if np.random.random() < min(full_premove_prob * premove_sf, 0.98):
-                return_dic["premove"] = self.get_premove(after_board, self.input_info["side"])
-            elif np.random.random() < max(premove_sf, TAKEBACK_PREMOVE_MIN_SEARCH_PROB):
-                # look for takeback premoves only; cheap and safe enough to
-                # keep a probability floor even in reluctant-premove games
-                return_dic["premove"] = self.get_premove(after_board, self.input_info["side"], takeback_only=True)
-            else:
+                if self.mood == "hurry" and own_time < 20:
+                    full_premove_prob = 0.3*self_initial_time/(own_time + 0.3*self_initial_time)
+                elif self_initial_time <= 60 and phase_of_game(self.current_board) == "opening":
+                    # 0.55 rather than 0.9: at 0.9, 0.9*premove_sf saturated at
+                    # 0.98 across the entire top half of games (premove_sf >= 1.1),
+                    # compressing between-game opening instant-rate spread to half
+                    # of human (0.108 vs 0.195). 0.55 lets reluctant games rarely
+                    # premove the opening while snappy games (premove_sf >= 1.8)
+                    # still reach 0.98, without adding <20s hurry premoves.
+                    full_premove_prob = 0.55
+                else:
+                    full_premove_prob = 0.0
+                if np.random.random() < min(full_premove_prob * premove_sf, 0.98):
+                    return_dic["premove"] = self.get_premove(after_board, self.input_info["side"])
+                    premove_chosen = True
+                elif np.random.random() < max(premove_sf, TAKEBACK_PREMOVE_MIN_SEARCH_PROB):
+                    # look for takeback premoves only; cheap and safe enough to
+                    # keep a probability floor even in reluctant-premove games
+                    return_dic["premove"] = self.get_premove(
+                        after_board, self.input_info["side"], takeback_only=True
+                    )
+                    premove_chosen = True
+            if not premove_chosen:
                 return_dic["premove"] = None
                 self.log += "Skipped premove search this move (premove propensity {:.2f}, takeback floor {:.2f}). \n".format(
                     premove_sf, TAKEBACK_PREMOVE_MIN_SEARCH_PROB)
@@ -1170,7 +1226,7 @@ class Engine:
         if time_left > time_per_position*search_width * 1.15:
             self.log += "Have enough time to ponder for he next position. Time taken so far: {} \n".format(time_spent)
             ponder_start = time.time()
-            if self.human_search_mode == "myopic_tree":
+            if self._effective_human_search_mode() == "myopic_tree":
                 max_p = self.game_ponder_width if self.game_ponder_width is not None else (3 if (self.input_info.get("self_initial_time") or 60) <= 180 else 4)
                 if max_p <= 0:
                     ponder_dic = None
@@ -1195,11 +1251,11 @@ class Engine:
             fast_width = min((self.game_ponder_width or 0) - FAST_PONDER_WIDTH_OFFSET,
                              FAST_PONDER_MAX_WIDTH)
             ponder_start = time.time()
-            if self.human_search_mode in ("recalibrated", "myopic_tree"):
+            if self._effective_human_search_mode() in ("recalibrated", "myopic_tree"):
                 ponder_dic = human_search.human_fast_ponder(
                     self, after_board, max_opp_replies=fast_width,
                     fens_chain=self.current_fen_chain() + [after_board.fen()],
-                    myopic=(self.human_search_mode == "myopic_tree"),
+                    myopic=(self._effective_human_search_mode() == "myopic_tree"),
                 )
             else:
                 ponder_dic = self.stockfish_ponder(after_board, FAST_PONDER_TIME_ALLOWED,
@@ -1214,7 +1270,8 @@ class Engine:
         # If ponder dic is not None, for every position in ponder dic, also see if there is a premove we can make
         if ponder_dic is not None:
             return_ponder_dic = {}
-            for board_fen, response_move_uci in ponder_dic.items():
+            for _idx, (board_fen, response_move_uci) in enumerate(ponder_dic.items()):
+                is_primary = (_idx == 0)
                 b = chess.Board()
                 b.set_board_fen(board_fen)
                 b.turn = self.input_info["side"]
@@ -1232,12 +1289,12 @@ class Engine:
                     else:
                         premove = None
                     if premove is not None:
-                        return_ponder_dic[board_fen] = {"move":response_move_uci, "premove":premove}
+                        return_ponder_dic[board_fen] = {"move":response_move_uci, "premove":premove, "primary": is_primary}
                     else:
-                        return_ponder_dic[board_fen] = {"move":response_move_uci, "premove":None}
+                        return_ponder_dic[board_fen] = {"move":response_move_uci, "premove":None, "primary": is_primary}
                 else:
                     # no premove for this position
-                    return_ponder_dic[board_fen] = {"move":response_move_uci, "premove":None}                
+                    return_ponder_dic[board_fen] = {"move":response_move_uci, "premove":None, "primary": is_primary}                
         else:
             return_ponder_dic = None
 

@@ -42,6 +42,7 @@ from common.constants import (
     PACING_INERTIA_STRENGTH, PACING_INERTIA_BOUNDS, PACING_INERTIA_MIN_TIME,
     OPENING_PACE_MIDGAME_FRACTION, OPENING_PACE_RAMP_START_PLY,
     OPENING_PACE_RAMP_END_PLY,
+    SHORT_TC_PACE_MAX_SECONDS, SHORT_TC_BASE_TIME_SCALE,
     OPP_BLUNDER_STARTLE_MULTIPLIER, OPP_BLUNDER_STARTLE_MULTIPLIER_LOW_TIME,
     OPP_BLUNDER_STARTLE_LOW_TIME_THRESHOLD,
     CLOCK_BUDGET_TOTAL_MOVES, CLOCK_BUDGET_MIN_MOVES_LEFT,
@@ -272,6 +273,10 @@ def get_time_taken(engine, obvious=False, human_filters=True):
     engine.log += "Deciding time taken to make the move from receiving input. \n"
     self_initial_time = engine.input_info["self_initial_time"]
     base_time = max(engine.quickness*self_initial_time**1.1/(100 + self_initial_time**0.7),0.1)
+    if self_initial_time <= SHORT_TC_PACE_MAX_SECONDS:
+        base_time *= SHORT_TC_BASE_TIME_SCALE
+        engine.log += "Short-TC base pace scale x{:.2f} -> {} \n".format(
+            SHORT_TC_BASE_TIME_SCALE, base_time)
     engine.log += "Initial base time without calculations: {} \n".format(base_time)
     # we move faster depending on whether we are proportionally behind on time
     # or move slower if we are ahead
@@ -287,6 +292,16 @@ def get_time_taken(engine, obvious=False, human_filters=True):
         # if we have made obvious move, we don't need to take much time
         time_taken = base_time * obvious_sf * (1 + np.random.uniform(-0.5, 0.5))
         time_taken *= PACE_SCALE
+        if getattr(engine, "opponent_just_blundered", False) is True:
+            startle_mult = (
+                OPP_BLUNDER_STARTLE_MULTIPLIER_LOW_TIME
+                if own_time < OPP_BLUNDER_STARTLE_LOW_TIME_THRESHOLD
+                else OPP_BLUNDER_STARTLE_MULTIPLIER
+            )
+            time_taken *= startle_mult
+            engine.log += "Obvious move after opponent blunder: applying startle multiplier x{}. \n".format(
+                startle_mult
+            )
         engine.log += "We have made obvious mode, so move quickly in {} seconds. \n".format(time_taken)
         return time_taken
     elif human_filters == True:
@@ -459,6 +474,12 @@ def get_time_taken(engine, obvious=False, human_filters=True):
         # clamp to the 0.1s floor instead of falling back to the 1.0s default.
         scramble_scale = min(1.0, (3 * own_time / max(self_initial_time, 1)) ** 0.9)
         time_taken = base_time * (0.20 + np.random.uniform(-0.10, 0.15)) * scramble_scale
+        if getattr(engine, "opponent_just_blundered", False) is True:
+            time_taken *= OPP_BLUNDER_STARTLE_MULTIPLIER_LOW_TIME
+            engine.log += (
+                "Opponent has just blundered in scramble fast-path ({:.1f}s left) -- "
+                "acting startled (x{}). \n"
+            ).format(own_time, OPP_BLUNDER_STARTLE_MULTIPLIER_LOW_TIME)
         engine.log += "Scramble fast-path time taken (no human filters): {} \n".format(time_taken)
     else:
         time_taken = 1.0

@@ -166,6 +166,8 @@ def main(argv=None) -> int:
                                 description="Simulate bot self-play games")
     p.add_argument("--games", type=int, default=10)
     p.add_argument("--tc", default="60+0", help="time control, e.g. 60+0")
+    p.add_argument("--site", choices=["lichess", "chess_com"], default="lichess",
+                   help="source site semantics (premove clock charge: Lichess ~0s, chess.com 0.1s)")
     p.add_argument("--seed", type=int, default=0,
                    help="base seed; game i uses seed+i")
     p.add_argument("--workers", type=int, default=1,
@@ -383,6 +385,7 @@ def main(argv=None) -> int:
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
 
     cfg = SimConfig(initial_time=float(base), increment=float(inc),
+                    site=args.site,
                     bot_a=bot_a, bot_b=bot_b, max_plies=args.max_plies,
                     simulate_full=args.simulate_full)
 

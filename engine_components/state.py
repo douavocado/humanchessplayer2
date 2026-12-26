@@ -25,7 +25,7 @@ from common.board_information import get_lucas_analytics, phase_of_game
 from engine_components import opening_book
 from common.utils import scraped_fen_sanity_issues, InvalidPositionError
 from common.search_constants import (
-    SHARPNESS_SCAN_MULTIPV, SHARPNESS_SCAN_DEPTH,
+    SHARPNESS_SCAN_MULTIPV, SHARPNESS_SCAN_DEPTH, SHARPNESS_SCAN_DEPTH_TIME_SCRAMBLE,
     STOCKFISH_THREADS, STOCKFISH_HASH_MB,
     AMBIGUITY_WC_WINDOW,
 )
@@ -300,10 +300,16 @@ def compute_sharpness(engine):
             return 0.25
         self_clocks = (engine.input_info or {}).get("self_clock_times") or []
         own_time = self_clocks[-1] if self_clocks else None
+        from common.clock_conditions import is_time_scramble_frenzy
+        scan_depth = (
+            SHARPNESS_SCAN_DEPTH_TIME_SCRAMBLE
+            if is_time_scramble_frenzy(engine)
+            else SHARPNESS_SCAN_DEPTH
+        )
         if own_time is not None and own_time <= 6:
-            scan_limit = chess.engine.Limit(depth=SHARPNESS_SCAN_DEPTH, time=0.025)
+            scan_limit = chess.engine.Limit(depth=scan_depth, time=0.025)
         else:
-            scan_limit = chess.engine.Limit(depth=SHARPNESS_SCAN_DEPTH)
+            scan_limit = chess.engine.Limit(depth=scan_depth)
         analysis = engine.stockfish_engine.analyse(
             engine.current_board,
             limit=scan_limit,

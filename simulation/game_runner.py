@@ -125,6 +125,7 @@ class BotSpec:
 class SimConfig:
     initial_time: float = 60.0
     increment: float = 0.0
+    site: str = "lichess"            # lichess | chess_com (premove charge differs)
     resolution_scale: float = None   # None -> common.constants.RESOLUTION_SCALE
     bot_a: BotSpec = field(default_factory=BotSpec)
     bot_b: BotSpec = field(default_factory=BotSpec)
@@ -178,6 +179,7 @@ class GameRunner:
                 cfg.initial_time,
                 rating=bots[side].rating,
                 opp_rating=bots[not side].rating,
+                site=cfg.site,
             )
             for side in (chess.WHITE, chess.BLACK)
         }

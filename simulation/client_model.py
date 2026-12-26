@@ -26,6 +26,7 @@ from common.move_timing import (
     MOVE_DELAY,
     BOOK_FAST_PATH_COMPUTE_FRACTION,
     MAX_PONDER_HIT_CHAIN,
+    contingent_reaction_floor_for_move,
     ponder_response_wait,
     resign_pause,
     scramble_response_wait,
@@ -38,13 +39,17 @@ from common.search_constants import (
     FAST_PONDER_WIDTH_OFFSET,
 )
 from common.utils import check_safe_premove, scramble_fire_veto
-from common.board_information import phase_of_game
+from common.board_information import phase_of_game, was_move_pre_legal_before_opp
 
 from .latency_model import LatencyModel
 
-# A fired premove registers essentially instantly; Lichess charges on the
-# order of a tenth of a second (integer-second PGN clocks usually show 0).
+# A fired premove registers essentially instantly. Lichess charges effectively
+# 0s (human centisecond PGNs show 36.7% of moves at exactly 0.00; the bot's own
+# Lichess premove chains also leave the clock unchanged), while chess.com
+# charges a tenth of a second.
 PREMOVE_FIRE_SECS = 0.1
+PREMOVE_FIRE_SECS_LICHESS = 0.0
+PREMOVE_FIRE_SECS_CHESS_COM = 0.1
 
 
 @dataclass
@@ -60,8 +65,14 @@ class SimClient:
 
     def __init__(self, engine, side: bool, latency: LatencyModel,
                  rng: random.Random, quickness: float,
-                 initial_time: float, rating: int, opp_rating: int):
+                 initial_time: float, rating: int, opp_rating: int,
+                 site: str = "lichess"):
         self.engine = engine
+        self.site = (site or "lichess").strip().lower()
+        self.premove_fire_secs = (
+            PREMOVE_FIRE_SECS_CHESS_COM
+            if self.site == "chess_com" else PREMOVE_FIRE_SECS_LICHESS
+        )
         self.side = side
         self.latency = latency
         self.rng = rng
@@ -114,13 +125,54 @@ class SimClient:
             after, FAST_PONDER_TIME_ALLOWED, fast_width, use_ponder=True
         )
         if pdic:
-            for bfen, resp_uci in pdic.items():
-                self.ponder_dic[bfen] = {"move": resp_uci, "premove": None}
+            for idx, (bfen, resp_uci) in enumerate(pdic.items()):
+                self.ponder_dic[bfen] = {
+                    "move": resp_uci,
+                    "premove": None,
+                    "primary": (idx == 0),
+                }
+
+    def _apply_contingent_floor(
+        self,
+        board: chess.Board,
+        fens: list[str],
+        last_moves: list[str],
+        move_uci: str,
+        own_time: float,
+        total_secs: float,
+        *,
+        is_primary_ponder: bool = False,
+        opp_blundered: bool = False,
+    ) -> float:
+        """Clamp ``total_secs`` up to the contingent reaction floor when
+        ``move_uci`` depends on an unpredictable opponent move."""
+        prev_board = chess.Board(fens[-2]) if len(fens) >= 2 else None
+        prev_prev_board = chess.Board(fens[-3]) if len(fens) >= 3 else None
+        floor_secs, _ = contingent_reaction_floor_for_move(
+            board,
+            move_uci,
+            own_time,
+            self.initial_time,
+            prev_board=prev_board,
+            prev_prev_board=prev_prev_board,
+            last_moves=last_moves,
+            is_primary_ponder=is_primary_ponder,
+            opp_blundered=opp_blundered,
+            rng=self.rng,
+        )
+        if floor_secs is not None and total_secs < floor_secs:
+            return floor_secs
+        return total_secs
 
     def _try_ponder_fast_paths(self, board: chess.Board, fens: list[str],
-                               own_time: float) -> Optional[MoveDecision]:
-        """The PONDER_DIC branches of run_game, in the live client's order."""
+                               last_moves: list[str],
+                               own_time: float) -> Optional[tuple[MoveDecision, bool]]:
+        """The PONDER_DIC branches of run_game, in the live client's order.
+
+        Returns ``(MoveDecision, is_primary_ponder)`` or ``None``.
+        """
         board_fen = board.board_fen()
+        opp_hint = last_moves[-1] if last_moves else None
         if own_time > 10:
             entry = self.ponder_dic.get(board_fen)
             if entry is not None:
@@ -137,9 +189,12 @@ class SimClient:
                 self.queued_premove = entry.get("premove")
                 self._chain_fast_ponder(board, entry["move"], own_time)
                 self._ponder_chain_len += 1
-                return MoveDecision(entry["move"],
-                                    wait + self._gesture(entry["move"], own_time),
-                                    "ponder_hit")
+                return (
+                    MoveDecision(entry["move"],
+                                 wait + self._gesture(entry["move"], own_time),
+                                 "ponder_hit"),
+                    bool(entry.get("primary", False)),
+                )
             if len(fens) >= 2 and self.ponder_dic:
                 last_uci = list(self.ponder_dic.values())[-1]["move"]
                 move_obj = chess.Move.from_uci(last_uci)
@@ -147,17 +202,24 @@ class SimClient:
                 dummy.turn = self.side
                 if move_obj in dummy.legal_moves:
                     last_board = chess.Board(fens[-2])
-                    if check_safe_premove(last_board, last_uci):
+                    if (
+                        last_board.turn != self.side
+                        and last_board.color_at(move_obj.from_square) == self.side
+                        and check_safe_premove(last_board, last_uci)
+                    ):
                         prob = math.sqrt(1 / self.initial_time)
                         if self.initial_time < 200 and self.rng.random() < prob:
                             wait = ponder_response_wait(self.initial_time,
                                                         self.quickness, self.rng,
                                                         pace_sf=self.engine.ponder_pace_sf,
                                                         prev_move_secs=self.prev_move_secs)
-                            return MoveDecision(
-                                last_uci,
-                                wait + self._gesture(last_uci, own_time),
-                                "safe_ponder")
+                            return (
+                                MoveDecision(
+                                    last_uci,
+                                    wait + self._gesture(last_uci, own_time),
+                                    "safe_ponder"),
+                                False,
+                            )
         elif len(fens) >= 2 and self.ponder_dic:
             last_board = chess.Board(fens[-2])
             dummy = board.copy()
@@ -172,29 +234,42 @@ class SimClient:
                     chess.Move.from_uci(entry["move"]) in dummy.legal_moves:
                 wait = scramble_response_wait(self.rng)
                 self.queued_premove = entry.get("premove")
-                return MoveDecision(
-                    entry["move"],
-                    wait + self._gesture(entry["move"], own_time),
-                    "scramble_hit")
+                return (
+                    MoveDecision(
+                        entry["move"],
+                        wait + self._gesture(entry["move"], own_time),
+                        "scramble_hit"),
+                    bool(entry.get("primary", False)),
+                )
             # Fire eagerness and hang-blindness both follow this game's
             # character: a snappy game fires more stale moves, a low-skill
             # game doesn't check where they land (skill-gated veto -- an
             # unconditional veto collapsed the blunder tail to 0.37x human).
+            # Filter out stale moves that only just became legal because of the
+            # opponent's move so blind fires genuinely behave like late premoves.
             prob = (30 - own_time) / 50 * (self.engine.game_scramble_fire_sf or 1.0)
             veto_p = self.engine.scramble_veto_p
-            candidates = [chess.Move.from_uci(e["move"])
-                          for e in list(self.ponder_dic.values())[-10:]
-                          if chess.Move.from_uci(e["move"]) in dummy.legal_moves]
+            candidates = [
+                chess.Move.from_uci(e["move"])
+                for e in list(self.ponder_dic.values())[-10:]
+                if chess.Move.from_uci(e["move"]) in dummy.legal_moves
+                and was_move_pre_legal_before_opp(
+                    last_board, dummy, e["move"], opp_move_uci=opp_hint
+                )
+            ]
             for move_obj in candidates:
                 if check_safe_premove(last_board, move_obj.uci()) or \
                         (self.rng.random() < prob
                          and not (self.rng.random() < veto_p
                                   and scramble_fire_veto(dummy, move_obj.uci()))):
                     wait = scramble_response_wait(self.rng)
-                    return MoveDecision(
-                        move_obj.uci(),
-                        wait + self._gesture(move_obj.uci(), own_time),
-                        "scramble")
+                    return (
+                        MoveDecision(
+                            move_obj.uci(),
+                            wait + self._gesture(move_obj.uci(), own_time),
+                            "scramble"),
+                        False,
+                    )
         return None
 
     # ---------------------------------------------------------------- main
@@ -213,7 +288,7 @@ class SimClient:
             if pm_move in board.legal_moves:
                 self._consecutive_premoves += 1
                 self.cursor_square = pm_move.to_square
-                self.prev_move_secs = PREMOVE_FIRE_SECS
+                self.prev_move_secs = self.premove_fire_secs
                 after_pm = board.copy()
                 after_pm.push(pm_move)
                 follow_fn = getattr(self.engine, "get_follow_on_premove", None)
@@ -234,7 +309,7 @@ class SimClient:
                             info_dic=follow_info,
                             consecutive_count=self._consecutive_premoves,
                         )
-                return MoveDecision(premove, PREMOVE_FIRE_SECS, "premove")
+                return MoveDecision(premove, self.premove_fire_secs, "premove")
             # Illegal after the opponent's actual move: Lichess cancels it.
             self._consecutive_premoves = 0
 
@@ -245,9 +320,19 @@ class SimClient:
                     + self.latency.network_lag())
 
         # 2. Ponder-dic fast paths (no engine call at all).
-        fast = self._try_ponder_fast_paths(board, fens, own_time)
-        if fast is not None:
-            fast.charged_secs += overhead
+        fast_res = self._try_ponder_fast_paths(board, fens, last_moves, own_time)
+        if fast_res is not None:
+            fast, is_primary = fast_res
+            fast.charged_secs = self._apply_contingent_floor(
+                board,
+                fens,
+                last_moves,
+                fast.move_uci,
+                own_time,
+                fast.charged_secs + overhead,
+                is_primary_ponder=is_primary,
+                opp_blundered=False,
+            )
             self.prev_move_secs = fast.charged_secs
             return fast
 
@@ -295,6 +380,15 @@ class SimClient:
 
         gesture = self._gesture(move_uci, own_time)
         kind = "book" if out.get("book_fast") else "engine"
-        total_secs = overhead + think + gesture
+        total_secs = self._apply_contingent_floor(
+            board,
+            fens,
+            last_moves,
+            move_uci,
+            own_time,
+            overhead + think + gesture,
+            is_primary_ponder=False,
+            opp_blundered=(getattr(self.engine, "opponent_just_blundered", False) is True),
+        )
         self.prev_move_secs = total_secs
         return MoveDecision(move_uci, total_secs, kind)
