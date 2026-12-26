@@ -54,9 +54,25 @@ class SiteRematchInteractionTest(unittest.TestCase):
         self.assertEqual((x, y), (1500, 580))
 
         actions.reset_mock()
-        with patch.object(site, "_ocr_status_panel_words", return_value=[("MOVES", 1, 2)]):
+        with (
+            patch.object(site, "_ocr_status_panel_words", return_value=[("MOVES", 1, 2)]),
+            patch("sites.lichess.time.sleep"),
+        ):
             self.assertEqual(site.rematch(actions), "")
         actions.click.assert_not_called()
+
+        # Transient OCR miss (e.g. panel still settling) is retried.
+        actions.reset_mock()
+        with (
+            patch.object(
+                site,
+                "_ocr_status_panel_words",
+                side_effect=[[("ANALYSIS", 1, 2)], [("REMATCH", 1538, 581)]],
+            ),
+            patch("sites.lichess.time.sleep"),
+        ):
+            self.assertEqual(site.rematch(actions), "offered")
+        actions.click.assert_called_once()
 
     def test_chess_com_clicks_offer_or_accept_control(self):
         site = ChessComSite()

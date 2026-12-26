@@ -761,14 +761,28 @@ class LichessSite(Site):
             words.append((text, cx, cy))
         return words
 
-    def find_rematch_control(self):
-        """Locate Lichess's REMATCH / ACCEPT control in the status panel."""
-        return parse_rematch_action(self._ocr_status_panel_words())
+    def find_rematch_control(self, attempts=3, retry_delay=0.35):
+        """Locate Lichess's REMATCH / ACCEPT control in the status panel.
+
+        OCR occasionally misses the button on the first pass while the
+        post-game panel is still settling, so retry briefly before giving up
+        and falling back to matchmaking.
+        """
+        for attempt in range(max(1, int(attempts))):
+            control = parse_rematch_action(self._ocr_status_panel_words())
+            if control is not None:
+                return control
+            if attempt + 1 < attempts:
+                time.sleep(retry_delay)
+        return None
 
     def rematch(self, actions):
         control = self.find_rematch_control()
         if control is None:
-            actions.log("Lichess: no rematch control found on the post-game screen. \n")
+            actions.log(
+                "Lichess: no rematch control found on the post-game screen "
+                "after 3 OCR attempts. \n"
+            )
             return ""
         kind, (x, y) = control
         label = "Accept rematch" if kind == "accepted" else "Rematch"
