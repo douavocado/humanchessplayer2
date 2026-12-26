@@ -86,6 +86,7 @@ def new_game(engine):
         the last one ended.
     """
     engine._last_seen_ply = None
+    engine.tunnel_focus = None
     engine._sample_game_character()
 
 
@@ -151,6 +152,7 @@ def update_info(engine, info_dic, auto_update_analytics=True):
     engine._last_seen_ply = ply
     if new_game:
         engine._fen_history = []
+        engine.tunnel_focus = None
 
     # Keep the longest FEN chain we have been given this game, for the
     # policy-net models' move history / previous boards. The client sends

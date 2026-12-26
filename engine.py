@@ -263,6 +263,8 @@ class Engine:
         self.game_scramble_skill: Optional[float] = None
         self.game_scramble_fire_sf: Optional[float] = None
         self.game_ponder_width: Optional[int] = None
+        # UltraBullet tunnel-vision focus (see engine_components/tunnel_vision.py)
+        self.tunnel_focus: Optional[dict] = None
         self._last_seen_ply: Optional[int] = None
         # Last FEN window seen this game (longest legally-linked chain we
         # have been given), used to keep move history / previous boards for

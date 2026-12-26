@@ -58,6 +58,8 @@ from common.constants import (
     HUMAN_PROGRESS_MIN_EVAL, HUMAN_PROGRESS_SCALE_CP, PROGRESS_EVAL_TOLERANCE,
     HUMAN_PRIOR_MIN_EVAL, HUMAN_PRIOR_WEIGHT, HUMAN_PRIOR_MIN_LOG_RATIO,
     SCRAMBLE_MOUSE_MAX_TIME, SAME_PIECE_STREAK_CP, MOUSE_DIST_CP_PER_SQ,
+    MOUSE_DIST_FLOOR_FACTOR, MOUSE_DIST_URGENCY_RAMP,
+    MOUSE_TO_DIST_MOVE_MULTIPLIER,
     SCRAMBLE_UNDO_CP_PENALTY, WIN_SCRAMBLE_MAX_TIME, WIN_PLAN_MIN_EVAL,
     WIN_CONVERSION_CP_SCALE,
     DECIDED_ENDGAME_MIN_EVAL, DECIDED_ENDGAME_STILL_WINNING_EVAL,
@@ -1055,7 +1057,10 @@ def human_scramble_mouse_adjustments(
             continue
         from_dist = euclidean_square_distance(cursor_sq, move_obj.from_square)
         move_span = euclidean_square_distance(move_obj.from_square, move_obj.to_square)
-        delta_cp = -MOUSE_DIST_CP_PER_SQ * (0.35 + 0.65 * urgency) * (from_dist + 0.30 * move_span)
+        dist_factor = MOUSE_DIST_FLOOR_FACTOR + MOUSE_DIST_URGENCY_RAMP * urgency
+        delta_cp = -MOUSE_DIST_CP_PER_SQ * dist_factor * (
+            from_dist + MOUSE_TO_DIST_MOVE_MULTIPLIER * move_span
+        )
 
         if move_obj.from_square == cursor_sq:
             is_non_cap_undo = (

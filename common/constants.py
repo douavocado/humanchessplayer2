@@ -678,8 +678,42 @@ MOUSE_TO_DIST_WEIGHT = 0.35
 SAME_PIECE_STREAK_APPEAL = 2.6
 SCRAMBLE_UNDO_APPEAL_PENALTY = 2.5
 SAME_PIECE_STREAK_CP = 65.0
-MOUSE_DIST_CP_PER_SQ = 22.0
+# Human-path cursor-distance pricing (human_scramble_mouse_adjustments).
+# Pushed up from 22cp/sq with a 0.30 * (0.35 + 0.65*urgency) profile: in
+# UltraBullet the early-game clock is still ~10-14s so the urgency factor sat
+# near its floor and distant-piece moves cost only ~10cp/sq, not enough to
+# create the flick-to-one-piece rhythm of real 15s play. The floor/ramp and
+# span multiplier now make from-distance ~2x and move-to ~3x stronger.
+MOUSE_DIST_CP_PER_SQ = 44.0
+MOUSE_DIST_FLOOR_FACTOR = 0.45
+MOUSE_DIST_URGENCY_RAMP = 0.55
+MOUSE_TO_DIST_MOVE_MULTIPLIER = 0.45
 SCRAMBLE_UNDO_CP_PENALTY = 55.0
+
+# --- UltraBullet tunnel vision / directional focus ---
+# Extreme time pressure narrows attention onto a local objective for a few
+# moves (hunt a loose piece, check/mate the king, set a bait, or keep pushing
+# the same piece) instead of re-scanning the whole board every move. Focus is
+# chosen in engine_components/tunnel_vision.py and lasts 2-4 of our moves,
+# with a bonus large enough to beat small eval/prior gaps but not a real
+# tactical drop.
+ULTRABULLET_TUNNEL_MIN_DURATION_PLIES = 4
+ULTRABULLET_TUNNEL_MAX_DURATION_PLIES = 8
+ULTRABULLET_TUNNEL_MAX_EXTRA_ROOT_MOVES = 3
+ULTRABULLET_TUNNEL_CHECK_CP = 70.0
+ULTRABULLET_TUNNEL_MATE_CP = 100.0
+ULTRABULLET_TUNNEL_TARGET_CAPTURE_CP = 120.0
+ULTRABULLET_TUNNEL_TARGET_ATTACK_CP = 95.0
+ULTRABULLET_TUNNEL_CAPTURE_CP = 30.0
+ULTRABULLET_TUNNEL_SAME_PIECE_CP = 55.0
+ULTRABULLET_TUNNEL_APPROACH_CP = 30.0
+ULTRABULLET_TUNNEL_PAWN_PUSH_CP = 20.0
+ULTRABULLET_TUNNEL_BAIT_CP = 95.0
+ULTRABULLET_TUNNEL_THREAT_PER_POINT_CP = 6.0
+ULTRABULLET_TUNNEL_THREAT_CAP_CP = 40.0
+ULTRABULLET_TUNNEL_OFF_FOCUS_CP = 50.0
+ULTRABULLET_TUNNEL_LOSING_EVAL = -150.0
+ULTRABULLET_TUNNEL_LOSING_MULT = 0.75
 
 # --- Focused winning conversion in time scrambles (common/board_information.py) ---
 # When low on time (<= WIN_SCRAMBLE_MAX_TIME) and decisively winning

@@ -88,7 +88,7 @@ from common.search_constants import (
 from common.tension import TensionBreakdown, compute_tension
 from common.clock_conditions import is_time_scramble_frenzy, scramble_urgency
 from common.utils import cap_winning_mate_score, extend_mate_score
-from engine_components import human_move_logic, liquidation, opening_book
+from engine_components import human_move_logic, liquidation, opening_book, tunnel_vision
 
 # ---------------------------------------------------------------------------
 # Shared helpers: TC-normalised time, entropy, nucleus sampling, pricing
@@ -420,6 +420,12 @@ def _apply_downstream_pricing_and_bonuses(
         for u, delta in mouse_adjustments.items():
             progress_adjustments[u] = progress_adjustments.get(u, 0.0) + delta
 
+    tunnel_adjustments = tunnel_vision.adjustments(engine, board, priced)
+    if tunnel_adjustments:
+        progress_adjustments = dict(progress_adjustments)
+        for u, delta in tunnel_adjustments.items():
+            progress_adjustments[u] = progress_adjustments.get(u, 0.0) + delta
+
     # All-position human prior (min_eval=-100000 ungates it across all evals!)
     prior_adjustments = human_move_logic.compute_human_prior_adjustments(
         priced,
@@ -605,6 +611,7 @@ def get_human_move_recalibrated(engine, target_time: float = 0.5) -> str:
             altered_move_dic = dict(sorted(((u, v / total_p) for u, v in biased.items() if v > 0.0), key=lambda kv: kv[1], reverse=True))
             engine.log += f"[recalibrated] time-scramble own-plan bias downweighted {floor_moves}/{len(biased)} contingent candidates\n"
     engine.last_move_probs = altered_move_dic
+    tunnel_focus = tunnel_vision.prepare_focus(engine, board, altered_move_dic)
 
     no_root_moves = decide_breadth_recalibrated(engine, target_time)
     min_cands = 1 if (no_root_moves <= 1 or engine.playing_level <= 1) else 2
@@ -621,6 +628,9 @@ def get_human_move_recalibrated(engine, target_time: float = 0.5) -> str:
     root_moves = _augment_scramble_root_moves(
         engine, board, root_moves, altered_move_dic, own_clock_recal,
         bait_candidates=bait_candidates if bait_candidates else None,
+    )
+    root_moves = tunnel_vision.augment_root_moves(
+        board, tunnel_focus, altered_move_dic, root_moves
     )
     engine.log += f"[recalibrated] Nucleus root moves: {[board.san(chess.Move.from_uci(x)) for x in root_moves]}\n"
 
@@ -1137,6 +1147,7 @@ def get_human_move_myopic(engine, target_time: float = 0.5) -> str:
                 f"{floor_moves}/{len(biased)} contingent candidates\n"
             )
     engine.last_move_probs = altered_move_dic
+    tunnel_focus = tunnel_vision.prepare_focus(engine, board, altered_move_dic)
     root_ent = policy_entropy(altered_move_dic)
     k_root = decide_breadth_myopic(engine, target_time)
     min_cands = 1 if (k_root <= 1 or engine.playing_level <= 1) else 2
@@ -1159,6 +1170,9 @@ def get_human_move_myopic(engine, target_time: float = 0.5) -> str:
     prev_root = chess.Board(fens_chain[-2]) if len(fens_chain) >= 2 else None
     own_clock = max(engine.input_info["self_clock_times"][-1], 1) if engine.input_info.get("self_clock_times") else 30.0
     root_moves = _augment_scramble_root_moves(engine, board, root_moves, altered_move_dic, own_clock)
+    root_moves = tunnel_vision.augment_root_moves(
+        board, tunnel_focus, altered_move_dic, root_moves
+    )
     settled_glance_d = 2 if (int(engine.playing_level) >= 2 and own_clock >= 10.0 and (init_t >= 120.0 or real_t >= 0.80)) else 1
 
     # Baseline glance of current root position to measure 1-step TD eval swings
