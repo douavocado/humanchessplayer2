@@ -247,18 +247,18 @@ class ButtonDetector:
         
         return results
     
-    def find_create_game_button(
+    def find_create_lobby_game_button(
         self,
         image: np.ndarray = None,
         search_region: Optional[Tuple[int, int, int, int]] = None,
     ) -> Optional[Tuple[int, int]]:
         """
-        Find the "Create a game" submit button in the Lichess custom seek modal.
+        Find the "Create lobby game" submit button in the Lichess custom seek modal.
 
-        The modal heading also reads "Create a game" (and can be drawn with the
-        same glyphs as the footer button), so the coloured-button scan is tried
-        first and the OCR fallback is restricted to the modal's lower half to
-        avoid clicking the title.
+        The modal heading also reads "Create lobby game" (and can be drawn with
+        the same glyphs as the footer button), so the coloured-button scan is
+        tried first and the OCR fallback is restricted to the modal's lower half
+        to avoid clicking the title.
         """
         if image is None:
             image = capture_screenshot()
@@ -266,7 +266,10 @@ class ButtonDetector:
                 return None
 
         img_h, img_w = image.shape[:2]
-        pattern = re.compile(r"\bcreate\s+(?:a\s+)?game\b", re.IGNORECASE)
+        pattern = re.compile(
+            r"\bcreate\s+(?:lobby\s+game|(?:a\s+|the\s+)?game)\b",
+            re.IGNORECASE,
+        )
 
         if search_region is None:
             modal_box = (
@@ -1357,13 +1360,15 @@ def find_time_control_button(time_control: str, image: np.ndarray = None) -> Opt
     return detector.get_button_position(time_control, image)
 
 
-def find_create_game_button(
+def find_create_lobby_game_button(
     image: np.ndarray = None,
     search_region: Optional[Tuple[int, int, int, int]] = None,
 ) -> Optional[Tuple[int, int]]:
-    """Find the "Create a game" button in the Lichess custom seek modal."""
+    """Find the "Create lobby game" button in the Lichess custom seek modal."""
     detector = ButtonDetector()
-    return detector.find_create_game_button(image, search_region=search_region)
+    return detector.find_create_lobby_game_button(
+        image, search_region=search_region
+    )
 
 
 def find_new_opponent_button(image: np.ndarray = None) -> Optional[Tuple[int, int]]:

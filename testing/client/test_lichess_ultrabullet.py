@@ -1,4 +1,4 @@
-"""Casual UltraBullet (15s / ¼+0) seek support on Lichess."""
+"""Rated UltraBullet (15s / ¼+0) seek support on Lichess."""
 from __future__ import annotations
 
 import unittest
@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import cv2
 import numpy as np
 
-from auto_calibration.button_detector import find_create_game_button
+from auto_calibration.button_detector import find_create_lobby_game_button
 from common.time_control import format_time_control
 from sites.lichess import LichessSite
 
@@ -22,15 +22,15 @@ def _make_setup_modal_image(button_center=(960, 760), dark_theme=False):
     font = cv2.FONT_HERSHEY_SIMPLEX
 
     # Modal heading (same text as the footer button; must NOT be clicked).
-    (hw, _hh), _ = cv2.getTextSize("Create a game", font, 0.9, 2)
+    (hw, _hh), _ = cv2.getTextSize("Create lobby game", font, 0.9, 2)
     cv2.putText(
-        img, "Create a game",
+        img, "Create lobby game",
         (960 - hw // 2, 200), font, 0.9, fg, 2, cv2.LINE_AA,
     )
 
     cx, cy = button_center
     scale, thickness = 0.72, 2
-    (tw, th), _ = cv2.getTextSize("Create a game", font, scale, thickness)
+    (tw, th), _ = cv2.getTextSize("Create lobby game", font, scale, thickness)
     pad_x, pad_y = 28, 16
     cv2.rectangle(
         img,
@@ -40,7 +40,7 @@ def _make_setup_modal_image(button_center=(960, 760), dark_theme=False):
         -1,
     )
     cv2.putText(
-        img, "Create a game",
+        img, "Create lobby game",
         (cx - tw // 2, cy + th // 2), font, scale, button_fg, thickness,
         cv2.LINE_AA,
     )
@@ -60,11 +60,11 @@ class TestLichessUltrabulletSeek(unittest.TestCase):
         site = LichessSite()
         self.assertEqual(
             site._custom_seek_url("¼+0"),
-            "https://lichess.org/?minutesPerSide=0.25&increment=0&gameMode=casual#hook",
+            "https://lichess.org/?minutesPerSide=0.25&increment=0&gameMode=rated#hook",
         )
         self.assertEqual(
             site._custom_seek_url("½+0"),
-            "https://lichess.org/?minutesPerSide=0.5&increment=0&gameMode=casual#hook",
+            "https://lichess.org/?minutesPerSide=0.5&increment=0&gameMode=rated#hook",
         )
         self.assertIsNone(site._custom_seek_url("1+0"))
         self.assertIsNone(site._custom_seek_url("3+2"))
@@ -73,12 +73,12 @@ class TestLichessUltrabulletSeek(unittest.TestCase):
         for dark in (False, True):
             target = (960, 760)
             img = _make_setup_modal_image(button_center=target, dark_theme=dark)
-            pos = find_create_game_button(image=img)
+            pos = find_create_lobby_game_button(image=img)
             self.assertIsNotNone(pos, f"heading/button not detected (dark={dark})")
             self.assertLess(abs(pos[0] - target[0]), 30)
             self.assertLess(abs(pos[1] - target[1]), 25)
 
-    def test_start_new_game_seeks_casual_ultrabullet_via_custom_modal(self):
+    def test_start_new_game_seeks_rated_ultrabullet_via_custom_modal(self):
         site = LichessSite()
         actions = MagicMock()
         actions.navigate_url = MagicMock()
@@ -90,7 +90,7 @@ class TestLichessUltrabulletSeek(unittest.TestCase):
 
         self.assertTrue(ok)
         actions.navigate_url.assert_called_once_with(
-            "https://lichess.org/?minutesPerSide=0.25&increment=0&gameMode=casual#hook"
+            "https://lichess.org/?minutesPerSide=0.25&increment=0&gameMode=rated#hook"
         )
         click_x, click_y = actions.click.call_args[0][:2]
         self.assertLess(abs(click_x - 960), 30)

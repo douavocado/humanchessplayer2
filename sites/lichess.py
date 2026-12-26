@@ -550,7 +550,7 @@ class LichessSite(Site):
 
         Lichess quick pairing has no UltraBullet button, so a 15s game is
         sought through the lobby modal: ``minutesPerSide=0.25`` is 15 seconds
-        and ``gameMode=casual`` keeps it unrated.
+        and ``gameMode=rated`` keeps it a rated seek.
         """
         m = re.fullmatch(r"\s*([¼½¾]|\d*\.?\d+)\+(\d+)\s*", str(time_control or ""))
         if not m:
@@ -565,7 +565,7 @@ class LichessSite(Site):
         if minutes >= 1.0:
             return None
         return (
-            "https://lichess.org/?minutesPerSide={}&increment={}&gameMode=casual#hook"
+            "https://lichess.org/?minutesPerSide={}&increment={}&gameMode=rated#hook"
             .format(f"{minutes:g}", int(inc))
         )
 
@@ -573,34 +573,37 @@ class LichessSite(Site):
         navigate = getattr(actions, "navigate_url", None)
         if navigate is None:
             actions.log(
-                "Cannot seek {} via custom lobby: URL navigation unavailable. \n"
-                .format(time_control)
+                f"Cannot seek {time_control} via custom lobby: URL navigation unavailable. \n"
             )
             return False
         actions.log(
-            "Opening custom casual seek for {} at {}. \n".format(time_control, url)
+            f"Opening custom seek for {time_control} at {url}. \n"
         )
         navigate(url)
         actions.sleep(2.5)
         try:
-            from auto_calibration.button_detector import find_create_game_button
+            from auto_calibration.button_detector import (
+                find_create_lobby_game_button,
+            )
         except ImportError:
             actions.log("Button detector unavailable for custom seek. \n")
             return False
         for _attempt in range(4):
             full_img = SCREEN_CAPTURE.capture()
             if full_img is not None and getattr(full_img, "size", 0) > 0:
-                pos = find_create_game_button(image=full_img[:, :, :3])
+                pos = find_create_lobby_game_button(image=full_img[:, :, :3])
                 if pos is not None:
                     x, y = pos
                     actions.log(
-                        "Found Create a game button at ({}, {}). \n".format(x, y)
+                        f"Found Create lobby game button at ({x}, {y}). \n"
                     )
                     actions.click(x, y, tolerance=12, clicks=1,
                                   duration=np.random.uniform(0.3, 0.7))
                     return True
             actions.sleep(1.0)
-        actions.log("Create a game button not found for {}. \n".format(time_control))
+        actions.log(
+            f"Create lobby game button not found for {time_control}. \n"
+        )
         return False
 
     def start_new_game(self, actions, time_control="1+0"):
