@@ -49,6 +49,37 @@ MOUSE_SLIP_PROB = 0.03
 # _verify_move_registered: poll interval and give-up timeout.
 VERIFY_POLL_INTERVAL = 0.04
 VERIFY_TIMEOUT = 0.5
+# Low-clock failures need fast retries: on a 15s clock the normal 0.5s wait
+# plus a 0.1s retry pause burns most of the attempt budget per miss.  In a low
+# clock accept a shorter verification window and allow more attempts before
+# handing control back to the scan/engine loop.
+VERIFY_TIMEOUT_LOW_TIME = 0.15
+VERIFY_LOW_TIME_THRESHOLD = 20.0
+VERIFY_RETRY_DELAY = 0.1
+VERIFY_RETRY_DELAY_LOW_TIME = 0.02
+MOVE_RETRY_ATTEMPTS = 2
+MOVE_RETRY_ATTEMPTS_LOW_TIME = 4
+
+
+def move_verify_timeout(own_time: float) -> float:
+    """How long to wait for a clicked move to appear before retrying."""
+    if float(own_time or 0.0) <= VERIFY_LOW_TIME_THRESHOLD:
+        return VERIFY_TIMEOUT_LOW_TIME
+    return VERIFY_TIMEOUT
+
+
+def move_retry_delay(own_time: float) -> float:
+    """Pause between failed click attempts (near-zero under time pressure)."""
+    if float(own_time or 0.0) <= VERIFY_LOW_TIME_THRESHOLD:
+        return VERIFY_RETRY_DELAY_LOW_TIME
+    return VERIFY_RETRY_DELAY
+
+
+def move_retry_attempts(own_time: float) -> int:
+    """Attempts per move before returning to the scan/engine loop."""
+    if float(own_time or 0.0) <= VERIFY_LOW_TIME_THRESHOLD:
+        return MOVE_RETRY_ATTEMPTS_LOW_TIME
+    return MOVE_RETRY_ATTEMPTS
 
 
 def _rng(rng: Optional[_random.Random]) -> _random.Random:

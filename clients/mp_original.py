@@ -36,7 +36,10 @@ from common.move_timing import (MOVE_DELAY, DRAG_MOVE_DELAY, CLICK_MOVE_DELAY,
                                 expected_gesture_secs,
                                 ponder_response_wait, scramble_response_wait,
                                 should_skip_ponder_after_deep_think,
-                                resign_pause)
+                                resign_pause,
+                                VERIFY_POLL_INTERVAL, VERIFY_TIMEOUT,
+                                move_verify_timeout, move_retry_delay,
+                                move_retry_attempts)
 from common.board_information import was_move_pre_legal_before_opp
 from common.utils import patch_fens, check_safe_premove, scramble_fire_veto, scraped_fen_sanity_issues, InvalidPositionError, premove_render_placement, highlights_contradict_move, reconcile_position_history
 from common.logging import get_logger, LogLevel, LegacyLoggerAdapter
@@ -2055,7 +2058,7 @@ def hover(duration=0.1, noise=STEP*2):
     
     return True
 
-def _verify_move_registered(move_uci: str, timeout: float = 0.5):
+def _verify_move_registered(move_uci: str, timeout: float = None):
     """
     Poll the board until the moved piece has left its origin square.
 
@@ -2066,6 +2069,8 @@ def _verify_move_registered(move_uci: str, timeout: float = 0.5):
     happens within the timeout (the move likely did not register, e.g. the
     game is already over or the drop was rejected).
     """
+    if timeout is None:
+        timeout = VERIFY_TIMEOUT
     bottom = "w" if GAME_INFO["playing_side"] == chess.WHITE else "b"
     from_square = chess.parse_square(move_uci[:2])
     deadline = time.time() + timeout
@@ -2078,7 +2083,7 @@ def _verify_move_registered(move_uci: str, timeout: float = 0.5):
                 return True
         except Exception:
             pass
-        time.sleep(0.04)
+        time.sleep(VERIFY_POLL_INTERVAL)
     return False
 
 
@@ -2102,6 +2107,48 @@ def _should_retry_failed_move(expected_board_fen: str) -> bool:
         return chess.Board(fen_now).board_fen() == expected_board_fen
     except (OSError, RuntimeError, ValueError):
         return True
+
+
+def _execute_move_with_retries(move_uci, premove=None,
+                               expected_board_fen=None, own_time=None, *,
+                               label="Move"):
+    """Call ``make_move``, retrying quickly while the board still matches.
+
+    Low-clock failures use a much shorter verification timeout and tighter
+    retry spacing than the normal 0.5s/0.1s path, and get more attempts
+    before control returns to the scan/engine loop. Returns
+    ``(successful, board_diverged)``.
+    """
+    global LOG
+    if own_time is None:
+        clocks = DYNAMIC_INFO.get("self_clock_times") or []
+        own_time = clocks[-1] if clocks else 60.0
+    max_attempts = move_retry_attempts(own_time)
+    for attempt in range(1, max_attempts + 1):
+        successful = make_move(move_uci, premove=premove)
+        if successful:
+            if attempt > 1:
+                LOG += (
+                    f"{label} {move_uci} registered on attempt "
+                    f"{attempt}/{max_attempts}. \n"
+                )
+            return True, False
+        if expected_board_fen is None or not _should_retry_failed_move(expected_board_fen):
+            LOG += "Board on screen no longer matches tracked position; skipping retry to rescan. \n"
+            return False, True
+        if attempt < max_attempts:
+            delay = move_retry_delay(own_time)
+            LOG += (
+                f"Didn't make move successfully, trying again "
+                f"({attempt + 1}/{max_attempts}) in {delay:.2f}s. \n"
+            )
+            if delay > 0:
+                time.sleep(delay)
+    LOG += (
+        f"{label} {move_uci} failed to register after {max_attempts} "
+        f"attempts; rescanning. \n"
+    )
+    return False, False
 
 
 def make_premove(premove_uci: str, expected_board_fen: str) -> bool:
@@ -2260,7 +2307,7 @@ def make_move(move_uci:str, premove:str=None):
     # Confirm the move actually landed before queueing the premove or
     # handing control back to the scan loop; stray premove clicks on an
     # unregistered move select the wrong squares and cancel premoves
-    if not _verify_move_registered(move_uci):
+    if not _verify_move_registered(move_uci, timeout=move_verify_timeout(own_time)):
         debug_files = save_debug_screenshot(
             "move_not_registered",
             extra_info={'move_uci': move_uci, 'premove': premove,
@@ -2879,16 +2926,13 @@ def run_game(arena=False):
                         own_time,
                         is_primary_ponder=bool(response_dic.get("primary", False)),
                     )
-                    successful = make_move(response_uci, premove=premove)
-                    if successful == True:
-                        # We made clicks for the move successfully
+                    successful, _diverged = _execute_move_with_retries(
+                        response_uci, premove=premove,
+                        expected_board_fen=current_board_fen,
+                        own_time=own_time, label="Pondered move")
+                    if successful:
                         LOG += "Made pondered moves successfully. \n"
-                    elif _should_retry_failed_move(current_board_fen):
-                        # We try one more time, in case it was mouse slip
-                        LOG += "Did not make pondered move successfully, trying once more. \n"
-                        successful = make_move(response_uci, premove=premove)
-                    else:
-                        LOG += "Board on screen no longer matches pondered position; skipping retry to rescan. \n"
+                    elif _diverged:
                         AWAITING_FRESH_SCAN = False
                     LAST_MOVE_SECS = time.time() - start
                     # Quick opponent-turn ponder after a fast ponder hit so fast
@@ -2955,16 +2999,13 @@ def run_game(arena=False):
                                 own_time,
                                 is_primary_ponder=False,
                             )
-                            successful = make_move(last_pondered_move_obj.uci())
-                            if successful == True:
-                                # We made clicks for the move successfully
+                            successful, _diverged = _execute_move_with_retries(
+                                last_pondered_move_obj.uci(),
+                                expected_board_fen=current_board_fen,
+                                own_time=own_time, label="Pondered move")
+                            if successful:
                                 LOG += "Made pondered moves successfully. \n"
-                            elif _should_retry_failed_move(current_board_fen):
-                                # We try one more time, in case it was mouse slip
-                                LOG += "Did not make pondered move successfully, trying once more. \n"
-                                successful = make_move(last_pondered_move_obj.uci())
-                            else:
-                                LOG += "Board on screen no longer matches pondered position; skipping retry to rescan. \n"
+                            elif _diverged:
                                 AWAITING_FRESH_SCAN = False
                             LAST_MOVE_SECS = time.time() - start
                             write_log()
@@ -3000,15 +3041,13 @@ def run_game(arena=False):
                         own_time,
                         is_primary_ponder=bool(response_dic.get("primary", False)),
                     )
-                    successful = make_move(response_uci, premove=response_dic["premove"])
-                    if successful == True:
+                    successful, _diverged = _execute_move_with_retries(
+                        response_uci, premove=response_dic["premove"],
+                        expected_board_fen=current_board_fen,
+                        own_time=own_time, label="Scramble ponder move")
+                    if successful:
                         LOG += "Made pondered moves successfully. \n"
-                    elif _should_retry_failed_move(current_board_fen):
-                        # We try one more time, in case it was mouse slip
-                        LOG += "Did not make pondered move successfully, trying once more. \n"
-                        successful = make_move(response_uci, premove=response_dic["premove"])
-                    else:
-                        LOG += "Board on screen no longer matches scramble ponder position; skipping retry to rescan. \n"
+                    elif _diverged:
                         AWAITING_FRESH_SCAN = False
                     LAST_MOVE_SECS = time.time() - start
                     write_log()
@@ -3048,16 +3087,12 @@ def run_game(arena=False):
                         own_time,
                         is_primary_ponder=False,
                     )
-                    successful = make_move(move_obj.uci())
-                    if successful == True:
-                        # We made clicks for the move successfully
+                    successful, _diverged = _execute_move_with_retries(
+                        move_obj.uci(), expected_board_fen=current_board_fen,
+                        own_time=own_time, label="Scramble move")
+                    if successful:
                         LOG += "Made pondered moves successfully. \n"
-                    elif _should_retry_failed_move(current_board_fen):
-                        # We try one more time, in case it was mouse slip
-                        LOG += "Did not make pondered move successfully, trying once more. \n"
-                        successful = make_move(move_obj.uci())
-                    else:
-                        LOG += "Board on screen no longer matches scramble position; skipping retry to rescan. \n"
+                    elif _diverged:
                         AWAITING_FRESH_SCAN = False
                     LAST_MOVE_SECS = time.time() - start
                     fired_scramble_move = True
@@ -3201,21 +3236,16 @@ def run_game(arena=False):
             is_primary_ponder=False,
             opp_blundered=(getattr(ENGINE, "opponent_just_blundered", False) is True),
         )
-        successful = make_move(move_made_uci, premove=premove)
-        if successful == True:
-            # We made clicks for the move successfully
+        successful, _diverged = _execute_move_with_retries(
+            move_made_uci, premove=premove,
+            expected_board_fen=current_board_fen,
+            own_time=own_time, label="Move")
+        if successful:
             GAME_INFO["bot_moves"] = GAME_INFO.get("bot_moves", 0) + 1
             LOG += "Made moves and/or premoves successfully. \n"
             if own_time >= 15:
                 time.sleep(0.1)
-        elif _should_retry_failed_move(current_board_fen):
-            LOG += "Didn't make move successfully, trying one more time. \n"
-            time.sleep(0.1)
-            successful = make_move(move_made_uci, premove=premove)
-            if successful == True:
-                GAME_INFO["bot_moves"] = GAME_INFO.get("bot_moves", 0) + 1
-        else:
-            LOG += "Board on screen no longer matches tracked position; skipping retry to rescan. \n"
+        elif _diverged:
             AWAITING_FRESH_SCAN = False
         LAST_MOVE_SECS = time.time() - start
 
