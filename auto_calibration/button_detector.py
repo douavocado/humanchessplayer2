@@ -247,6 +247,60 @@ class ButtonDetector:
         
         return results
     
+    def find_create_game_button(
+        self,
+        image: np.ndarray = None,
+        search_region: Optional[Tuple[int, int, int, int]] = None,
+    ) -> Optional[Tuple[int, int]]:
+        """
+        Find the "Create a game" submit button in the Lichess custom seek modal.
+
+        The modal heading also reads "Create a game" (and can be drawn with the
+        same glyphs as the footer button), so the coloured-button scan is tried
+        first and the OCR fallback is restricted to the modal's lower half to
+        avoid clicking the title.
+        """
+        if image is None:
+            image = capture_screenshot()
+            if image is None:
+                return None
+
+        img_h, img_w = image.shape[:2]
+        pattern = re.compile(r"\bcreate\s+(?:a\s+)?game\b", re.IGNORECASE)
+
+        if search_region is None:
+            modal_box = (
+                int(img_w * 0.20),
+                int(img_h * 0.08),
+                int(img_w * 0.60),
+                int(img_h * 0.86),
+            )
+            lower_box = (
+                int(img_w * 0.20),
+                int(img_h * 0.45),
+                int(img_w * 0.60),
+                int(img_h * 0.50),
+            )
+        else:
+            modal_box = search_region
+            rx, ry, rw, rh = search_region
+            lower_box = (rx, ry + int(rh * 0.45), rw, int(rh * 0.55))
+
+        region, ox, oy = self._crop_search_region(image, modal_box)
+        if region is not None:
+            pos = self._find_colored_button_in_region(
+                region, pattern, offset_x=ox, offset_y=oy
+            )
+            if pos is not None:
+                return pos
+
+        lower, lox, loy = self._crop_search_region(image, lower_box)
+        if lower is None:
+            return None
+        return self._find_phrase_in_region(
+            lower, [pattern], offset_x=lox, offset_y=loy, upscale=2
+        )
+
     def find_new_opponent_button(self, image: np.ndarray = None) -> Optional[Tuple[int, int]]:
         """
         Find the "NEW OPPONENT" button that appears after a game ends.
@@ -1301,6 +1355,15 @@ def find_time_control_button(time_control: str, image: np.ndarray = None) -> Opt
     """Find a specific time control button position."""
     detector = QuickPairingDetector()
     return detector.get_button_position(time_control, image)
+
+
+def find_create_game_button(
+    image: np.ndarray = None,
+    search_region: Optional[Tuple[int, int, int, int]] = None,
+) -> Optional[Tuple[int, int]]:
+    """Find the "Create a game" button in the Lichess custom seek modal."""
+    detector = ButtonDetector()
+    return detector.find_create_game_button(image, search_region=search_region)
 
 
 def find_new_opponent_button(image: np.ndarray = None) -> Optional[Tuple[int, int]]:

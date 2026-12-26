@@ -79,6 +79,7 @@ from gui.theme import COLORS, Card, CollapsibleSection, build_stylesheet, set_pi
 IS_LINUX = sys.platform.startswith("linux")
 
 TC_PRESETS = [
+    ("¼+0", 15, 0),
     ("1+0", 60, 0),
     ("2+1", 120, 1),
     ("3+0", 180, 0),

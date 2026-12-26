@@ -1218,8 +1218,11 @@ if args.arena == True:
                 session_logger.client_info("No arena pairing after 5 minutes; continuing to wait...")
                 idle_cycles = 0
 else:
-    # Map time/increment combination to time control string
+    # Map time/increment combination to a Lichess time control string.
+    # Fractional glyphs matter: a 15s base clock is "¼+0" (UltraBullet), not "0+0".
     time_control_map = {
+        (15, 0): "¼+0",
+        (30, 0): "½+0",
         (60, 0): "1+0",
         (120, 1): "2+1",
         (180, 0): "3+0",
@@ -1234,9 +1237,8 @@ else:
     if tc_key in time_control_map:
         tc_str = time_control_map[tc_key]
     else:
-        # Try to construct the time control string
-        minutes = args.time // 60
-        tc_str = f"{minutes}+{args.increment}"
+        from common.time_control import format_time_control
+        tc_str = format_time_control(args.time, args.increment)
         print(f"Note: Using constructed time control string: {tc_str}")
     
     print(f"Time control: {tc_str}")
