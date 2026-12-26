@@ -48,10 +48,10 @@ from common.constants import (
     FLAG_RACE_TIME,
     FOLLOW_ON_PREMOVE_MAX_BUDGET,
     FOLLOW_ON_PREMOVE_MIN_CLOCK,
-    GENERAL_OWN_PLAN_PREMOVE_PROB,
-    GENERAL_PREMOVE_MAX_INITIAL_SECONDS,
-    GENERAL_PREMOVE_PROPENSITY_FLOOR,
     MAX_CONSECUTIVE_PREMOVES,
+    ULTRABULLET_OWN_PLAN_PREMOVE_PROB,
+    ULTRABULLET_PREMOVE_PROPENSITY_FLOOR,
+    ULTRABULLET_PREMOVE_SAFE_TOLERANCE,
     SCRAMBLE_MOUSE_MAX_TIME,
     SCRAMBLE_PREMOVE_PROPENSITY_FLOOR,
     SCRAMBLE_PREMOVE_SAFE_TOL_BASE,
@@ -63,7 +63,7 @@ from common.constants import (
     WIN_SCRAMBLE_MAX_TIME,
 )
 from common.search_constants import PREMOVE_SCAN_MULTIPV
-from common.clock_conditions import is_time_scramble_frenzy
+from common.clock_conditions import is_time_scramble_frenzy, is_ultrabullet_time_control
 from common.utils import check_safe_premove, scraped_fen_sanity_issues
 from engine_components import opening_book, state
 
@@ -219,7 +219,11 @@ def _our_last_move_uci_on_opp_turn(engine, board: chess.Board, side: bool) -> st
 
 def _scramble_premove_safe_tolerance(engine) -> float:
     """Safety-vet tolerance: 0.6 normally, ramping up to 2.5 as our clock drops
-    from FLAG_RACE_TIME to 1s so a flag race doesn't veto every premove."""
+    from FLAG_RACE_TIME to 1s so a flag race doesn't veto every premove.
+    UltraBullet starts at 15s, so it uses the loose end-of-scramble margin
+    from move 1 instead of waiting for the 10s ramp."""
+    if is_ultrabullet_time_control(engine):
+        return max(SCRAMBLE_PREMOVE_SAFE_TOL_BASE, ULTRABULLET_PREMOVE_SAFE_TOLERANCE)
     input_info = getattr(engine, "input_info", None) or {}
     clocks = input_info.get("self_clock_times") or []
     if not clocks:
@@ -382,6 +386,8 @@ def get_premove(engine, board, side, takeback_only=False, deadline: float | None
     if takeback_only == True: # if we are only looking for takeback premoves
         return None
 
+    safe_tolerance = _scramble_premove_safe_tolerance(engine)
+
     # If no takebacks, then use computer moves to determine best premove to make.
     # We pretend opponent makes top engine move, and we respond using get_stockfish_move
     # perform analysis on current position
@@ -403,7 +409,7 @@ def get_premove(engine, board, side, takeback_only=False, deadline: float | None
         if played_move_obj is not None:
             engine.log += "Chosen premove from opening book: {} \n".format(dummy_board.san(played_move_obj))
             # we need to check whether this is a safe premove or not
-            if check_safe_premove(board, played_move_obj.uci()) == True:
+            if check_safe_premove(board, played_move_obj.uci(), max_extra_threat=safe_tolerance) == True:
                 engine.log += "Double checked that premove is safe. \n"
                 candidate_premove = played_move_obj.uci()
             else:
@@ -452,7 +458,6 @@ def get_premove(engine, board, side, takeback_only=False, deadline: float | None
         return None
 
     # Check destination SEE safety on dummy_board (after opponent's predicted move)
-    safe_tolerance = _scramble_premove_safe_tolerance(engine)
     cap_on_dummy = dummy_board.piece_type_at(move_obj.to_square)
     cap_val_dummy = PIECE_VALS.get(cap_on_dummy, 1 if dummy_board.is_en_passant(move_obj) else 0)
     after_dummy = dummy_board.copy(stack=False)
@@ -477,7 +482,7 @@ def get_premove(engine, board, side, takeback_only=False, deadline: float | None
     else:
         # if we are in the opening, then check the premove is safe
         if game_phase == "opening":
-            if check_safe_premove(board, candidate_premove) == True:
+            if check_safe_premove(board, candidate_premove, max_extra_threat=safe_tolerance) == True:
                 premove_uci = candidate_premove
             else:
                 engine.log += "Discovered game phase is opening, and premove {} is not considered a safe premove. Filtering out. \n".format(candidate_premove)
@@ -510,7 +515,7 @@ def get_premove(engine, board, side, takeback_only=False, deadline: float | None
         elif np.random.random() < engine.midgame_premove_veto_p:
             # Ordinary (non-opening, non-scramble) premove. Tunable strength
             # lever, not a hardcoded check -- see module docstring.
-            if check_safe_premove(board, candidate_premove) == True:
+            if check_safe_premove(board, candidate_premove, max_extra_threat=safe_tolerance) == True:
                 premove_uci = candidate_premove
             else:
                 engine.log += "Premove {} is not a safe premove, filtering out. \n".format(candidate_premove)
@@ -612,7 +617,7 @@ def get_follow_on_premove(
     # chaining robust non-capture premoves across opponent replies, unless a
     # clear passed-pawn promotion ladder should take priority (handled below).
     in_scramble = is_time_scramble_frenzy(engine)
-    fast_general_channel = self_initial_time <= GENERAL_PREMOVE_MAX_INITIAL_SECONDS
+    ultrabullet_channel = is_ultrabullet_time_control(engine)
     lead_passer_early = designated_lead_passer(board, side, cursor_sq=None)
     if in_scramble:
         own_plan_prob = min(
@@ -620,16 +625,16 @@ def get_follow_on_premove(
             * max(premove_sf, SCRAMBLE_PREMOVE_PROPENSITY_FLOOR),
             0.95,
         )
-    elif fast_general_channel:
+    elif ultrabullet_channel:
         own_plan_prob = min(
-            GENERAL_OWN_PLAN_PREMOVE_PROB
-            * max(premove_sf, GENERAL_PREMOVE_PROPENSITY_FLOOR),
+            ULTRABULLET_OWN_PLAN_PREMOVE_PROB
+            * max(premove_sf, ULTRABULLET_PREMOVE_PROPENSITY_FLOOR),
             0.95,
         )
     else:
         own_plan_prob = 0.0
     if (
-        (in_scramble or fast_general_channel)
+        (in_scramble or ultrabullet_channel)
         and lead_passer_early is None
         and not _deadline_expired(deadline)
         and consecutive_count <= max_consec

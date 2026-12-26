@@ -200,13 +200,16 @@ TIME_SCRAMBLE_MIN_THRESHOLD_SECONDS = 2.0
 # already have their own low-clock paths via the relative-clock factor).
 SHORT_TC_PACE_MAX_SECONDS = 20.0
 SHORT_TC_BASE_TIME_SCALE = 0.65
-# Outside the both-clocks-low scramble, use the same own-plan -> reactive
-# premove channel throughout fast games (not just while phase_of_game says
-# 'opening' or both clocks are below the scramble threshold). This restores
-# the scramble-style premove queue refill across opening and middlegame.
-GENERAL_OWN_PLAN_PREMOVE_PROB = 0.95
-GENERAL_PREMOVE_PROPENSITY_FLOOR = 1.0
-GENERAL_PREMOVE_MAX_INITIAL_SECONDS = 60.0
+# UltraBullet only: extend the scramble's own-plan -> reactive premove
+# channel across the whole game (opening included), since 15s controls are
+# premove-driven from move 1. Slower controls keep the old opening/hurry gates.
+ULTRABULLET_OWN_PLAN_PREMOVE_PROB = 0.95
+ULTRABULLET_PREMOVE_PROPENSITY_FLOOR = 1.0
+# UltraBullet starts at 15s, so the FLAG_RACE_TIME (10s) safety ramp would
+# keep the opening and most of the middlegame on the strict 0.6 margin. Use
+# the loose end-of-scramble margin from move 1 so safe premoving is gated
+# much more permissively in UltraBullet.
+ULTRABULLET_PREMOVE_SAFE_TOLERANCE = 2.5
 # Humans in a low-clock scramble often play their own pre-planned moves instead
 # of reacting to the opponent (and premove heavily); steering candidates away
 # from moves that require the contingent reaction floor both matches that style

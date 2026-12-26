@@ -7,20 +7,47 @@ from unittest.mock import patch
 
 import chess
 
+from common.clock_conditions import is_ultrabullet_time_control
 from common.constants import (
-    GENERAL_OWN_PLAN_PREMOVE_PROB,
-    GENERAL_PREMOVE_MAX_INITIAL_SECONDS,
-    GENERAL_PREMOVE_PROPENSITY_FLOOR,
     SCRAMBLE_FULL_PREMOVE_PROB,
+    ULTRABULLET_OWN_PLAN_PREMOVE_PROB,
+    ULTRABULLET_PREMOVE_PROPENSITY_FLOOR,
+    ULTRABULLET_PREMOVE_SAFE_TOLERANCE,
 )
 from engine_components import premover
 
 
-class TestGeneralPremoveDefaults(unittest.TestCase):
-    def test_general_channel_is_as_aggressive_as_the_scramble(self):
-        self.assertGreaterEqual(GENERAL_OWN_PLAN_PREMOVE_PROB, SCRAMBLE_FULL_PREMOVE_PROB)
-        self.assertGreaterEqual(GENERAL_PREMOVE_PROPENSITY_FLOOR, 1.0)
-        self.assertGreaterEqual(GENERAL_PREMOVE_MAX_INITIAL_SECONDS, 60.0)
+class TestUltrabulletPremoveDefaults(unittest.TestCase):
+    def test_ultrabullet_channel_is_as_aggressive_as_the_scramble(self):
+        self.assertGreaterEqual(
+            ULTRABULLET_OWN_PLAN_PREMOVE_PROB, SCRAMBLE_FULL_PREMOVE_PROB
+        )
+        self.assertGreaterEqual(ULTRABULLET_PREMOVE_PROPENSITY_FLOOR, 1.0)
+        self.assertGreater(ULTRABULLET_PREMOVE_SAFE_TOLERANCE, 1.5)
+
+    def test_ultrabullet_time_control_detection(self):
+        self.assertTrue(is_ultrabullet_time_control({"base_initial_time": 15}))
+        self.assertTrue(is_ultrabullet_time_control({"self_initial_time": 15}))
+        self.assertFalse(is_ultrabullet_time_control({"base_initial_time": 30}))
+        self.assertFalse(is_ultrabullet_time_control({"self_initial_time": 60}))
+        self.assertFalse(is_ultrabullet_time_control(
+            {"base_initial_time": 15, "increment_seconds": 1}
+        ))
+    def test_safe_premove_tolerance_is_loose_from_move_one_in_ultrabullet(self):
+        eng_ultra = types.SimpleNamespace(
+            input_info={"base_initial_time": 15.0, "self_clock_times": [14.0]}
+        )
+        eng_bullet = types.SimpleNamespace(
+            input_info={"base_initial_time": 60.0, "self_clock_times": [50.0]}
+        )
+        self.assertEqual(
+            premover._scramble_premove_safe_tolerance(eng_ultra),
+            ULTRABULLET_PREMOVE_SAFE_TOLERANCE,
+        )
+        self.assertEqual(
+            premover._scramble_premove_safe_tolerance(eng_bullet),
+            premover.SCRAMBLE_PREMOVE_SAFE_TOL_BASE,
+        )
 
     def test_follow_on_own_plan_channel_works_outside_scramble_for_fast_games(self):
         board = chess.Board("8/7k/8/8/8/8/6K1/6NR b - - 0 45")

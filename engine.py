@@ -33,15 +33,14 @@ from common.constants import (PATH_TO_STOCKFISH,
                               SCRAMBLE_PREMOVE_PROPENSITY_FLOOR,
                               SCRAMBLE_FULL_PREMOVE_PROB,
                               SCRAMBLE_HUMAN_SEARCH_MODE,
-                              GENERAL_OWN_PLAN_PREMOVE_PROB,
-                              GENERAL_PREMOVE_PROPENSITY_FLOOR,
-                              GENERAL_PREMOVE_MAX_INITIAL_SECONDS,
+                              ULTRABULLET_OWN_PLAN_PREMOVE_PROB,
+                              ULTRABULLET_PREMOVE_PROPENSITY_FLOOR,
                               )
 
 from common.board_information import (
     phase_of_game, calculate_threatened_levels,
     )
-from common.clock_conditions import is_time_scramble_frenzy
+from common.clock_conditions import is_time_scramble_frenzy, is_ultrabullet_time_control
 from common.search_constants import (
     MAX_CALC_DEPTH_COEFF, PONDER_TIME_PER_POSITION, MODERATE_SHARPNESS_BREADTH_BONUS,
     STOCKFISH_THREADS, STOCKFISH_HASH_MB, MIDGAME_PREMOVE_VETO_P,
@@ -1052,8 +1051,7 @@ class Engine:
             premove = None
             own_plan_channel = (
                 is_time_scramble_frenzy(self)
-                or (self.input_info.get("self_initial_time") or 60.0)
-                <= GENERAL_PREMOVE_MAX_INITIAL_SECONDS
+                or is_ultrabullet_time_control(self)
             )
             if own_plan_channel:
                 # Prefer the robust own-plan reply over a book premove that
@@ -1170,8 +1168,7 @@ class Engine:
             premove_chosen = False
             in_scramble = is_time_scramble_frenzy(self)
             use_own_plan_channel = (
-                in_scramble
-                or self_initial_time <= GENERAL_PREMOVE_MAX_INITIAL_SECONDS
+                in_scramble or is_ultrabullet_time_control(self)
             )
             if use_own_plan_channel:
                 # Both-clocks-low scramble and ordinary fast-game play share
@@ -1187,8 +1184,8 @@ class Engine:
                     )
                 else:
                     pm_prob = min(
-                        GENERAL_OWN_PLAN_PREMOVE_PROB
-                        * max(premove_sf, GENERAL_PREMOVE_PROPENSITY_FLOOR),
+                        ULTRABULLET_OWN_PLAN_PREMOVE_PROB
+                        * max(premove_sf, ULTRABULLET_PREMOVE_PROPENSITY_FLOOR),
                         0.98,
                     )
                 own_plan_pm = None
@@ -1212,8 +1209,13 @@ class Engine:
                     )
                     premove_chosen = True
             else:
+                # Non-UltraBullet controls keep the original opening/hurry
+                # premove gates; only UltraBullet extends the scramble-style
+                # channel through the whole game.
                 if self.mood == "hurry" and own_time < 20:
                     full_premove_prob = 0.3*self_initial_time/(own_time + 0.3*self_initial_time)
+                elif self_initial_time <= 60 and phase_of_game(self.current_board) == "opening":
+                    full_premove_prob = 0.55
                 else:
                     full_premove_prob = 0.0
                 if np.random.random() < min(full_premove_prob * premove_sf, 0.98):

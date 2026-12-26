@@ -20,6 +20,34 @@ from common.constants import (
 )
 
 
+def is_ultrabullet_time_control(engine_or_info: Any) -> bool:
+    """True for Lichess UltraBullet-class controls
+    (estimated duration = initial + 40*increment < 30s).
+
+    Uses the starting clock (``base_initial_time`` before any berserk halving)
+    rather than the current clock, so this is a time-control property and not a
+    scramble-condition check.  Increment is optional and defaults to 0 when
+    the caller's info dict does not carry it.
+    """
+    info = (
+        engine_or_info
+        if isinstance(engine_or_info, dict)
+        else (getattr(engine_or_info, "input_info", None) or {})
+    )
+    initial = info.get("base_initial_time") or info.get("self_initial_time")
+    try:
+        initial_f = float(initial)
+    except (TypeError, ValueError):
+        return False
+    if initial_f <= 0:
+        return False
+    try:
+        increment_f = float(info.get("increment_seconds") or 0.0)
+    except (TypeError, ValueError):
+        increment_f = 0.0
+    return initial_f + 40.0 * increment_f < 30.0
+
+
 def _last_clock(info: dict[str, Any], key: str) -> float | None:
     clocks = info.get(key) or []
     if not clocks:
