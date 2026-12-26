@@ -48,6 +48,7 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
                 midgame_breadth_bonus="2",
                 prob_model="policy_m2_mixed.pt",
                 human_search_mode="recalibrated",
+                rematch_probability=0.75,
             )
             original.save(cfg_path)
             loaded = LauncherConfig.load(cfg_path)
@@ -175,9 +176,16 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
         self.assertIn("--human-search-mode", cmd)
         self.assertEqual(cmd[cmd.index("--human-search-mode") + 1], "legacy")
 
-        casual_auto = LauncherConfig(arena=False, auto_start=True)
+        casual_auto = LauncherConfig(
+            arena=False, auto_start=True, rematch_probability=0.35
+        )
         auto_cmd, _ = build_play_cmd("venv/bin/python", casual_auto)
         self.assertIn("--auto-start", auto_cmd)
+        self.assertIn("--rematch-probability", auto_cmd)
+        self.assertEqual(
+            auto_cmd[auto_cmd.index("--rematch-probability") + 1], "0.35"
+        )
+        self.assertNotIn("--rematch-probability", cmd)  # arena mode skips rematch
 
         formatted = format_command(cmd, env)
         self.assertTrue(formatted.startswith("DISPLAY=:2 "))
@@ -209,6 +217,10 @@ class TestLauncherConfigAndBuilders(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             build_play_cmd("venv/bin/python", bad_factor)
+
+        bad_rematch = LauncherConfig(arena=False, rematch_probability=1.5)
+        with self.assertRaises(ValueError):
+            build_play_cmd("venv/bin/python", bad_rematch)
 
     def test_build_calibration_and_debug_cmds(self) -> None:
         cfg = LauncherConfig(

@@ -21,7 +21,15 @@ from common.platform_compat import active_window_title, is_capslock_on, play_sou
 from common.game_history import record_completed_game
 
 from engine import Engine
-from common.constants import QUICKNESS, MOUSE_QUICKNESS, DIFFICULTY, RESOLUTION_SCALE
+from common.constants import (
+    QUICKNESS,
+    MOUSE_QUICKNESS,
+    DIFFICULTY,
+    RESOLUTION_SCALE,
+    REMATCH_PROBABILITY,
+    REMATCH_PRE_DELAY_RANGE,
+    REMATCH_RESPONSE_WAIT_RANGE,
+)
 from common.search_constants import (
     FAST_PONDER_MAX_WIDTH,
     FAST_PONDER_MIN_CLOCK,
@@ -2663,6 +2671,69 @@ def new_game(time_control="1+0"):
     LOG += "Seek click-through {}. \n".format("completed" if result else "did not run")
     write_log()
     return result
+
+def maybe_rematch(time_control="1+0", expected_time=None, probability=None):
+    """Optionally offer or accept a rematch after a non-arena game.
+
+    Rolled against ``probability``; on success waits 0.5-2s, clicks the site's
+    Rematch / Accept control, then polls for up to 4-7s for the rematch game to
+    appear. Returns the new game's starting time in seconds if it started
+    during that wait, otherwise ``None`` so the caller can run its normal
+    new-game search.
+    """
+    global LOG
+    prob = REMATCH_PROBABILITY if probability is None else float(probability)
+    prob = max(0.0, min(1.0, prob))
+    if prob <= 0.0:
+        LOG += "Rematch skipped (probability is 0). \n"
+        write_log()
+        return None
+    roll = random.random()
+    if roll >= prob:
+        LOG += "Rematch skipped (roll {:.3f} >= probability {:.3f}). \n".format(roll, prob)
+        write_log()
+        return None
+    if is_capslock_on():
+        LOG += "Rematch skipped: caps lock is on. \n"
+        write_log()
+        return None
+
+    pre_delay = float(random.uniform(*REMATCH_PRE_DELAY_RANGE))
+    LOG += "Rematch roll hit ({:.3f} < {:.3f}); waiting {:.2f}s before offering/accepting. \n".format(
+        roll, prob, pre_delay)
+    write_log()
+    time.sleep(pre_delay)
+
+    try:
+        action = SITE.rematch(_site_actions())
+    except Exception as exc:
+        LOG += "Rematch interaction failed: {}. \n".format(exc)
+        write_log()
+        return None
+    if not action:
+        LOG += "Rematch control not available; falling back to new game search. \n"
+        write_log()
+        return None
+
+    LOG += "Rematch {} sent; waiting for a new game response... \n".format(action)
+    write_log()
+    response_wait = float(random.uniform(*REMATCH_RESPONSE_WAIT_RANGE))
+    wait_start = time.time()
+    deadline = wait_start + response_wait
+    while time.time() < deadline:
+        res = new_game_found(expected_time=expected_time)
+        if res is not None:
+            elapsed = time.time() - wait_start
+            play_sound("assets/audio/new_game_found.mp3")
+            LOG += "Rematch new game appeared after {:.2f}s. \n".format(elapsed)
+            write_log()
+            return res
+        time.sleep(max(0.05, min(0.25, deadline - time.time())))
+
+    LOG += "No rematch response/new game within {:.2f}s; falling back to new game search. \n".format(
+        response_wait)
+    write_log()
+    return None
 
 def find_clicks(move_uci):
     ''' Given a move in uci form, find the click from and click to positions. '''

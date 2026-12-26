@@ -63,6 +63,7 @@ class LauncherConfig:
     arena_tournament_url: str = ""
     arena_tournament_name: str = ""
     auto_start: bool = False
+    rematch_probability: float = 0.5
 
     # Engine & pacing overrides (empty string = use default from constants)
     difficulty: str = ""
@@ -291,6 +292,15 @@ def build_play_cmd(python_exe: str, cfg: LauncherConfig) -> Tuple[List[str], Dic
             cmd.extend(["--arena-max-games", str(max_g)])
     elif cfg.auto_start:
         cmd.append("--auto-start")
+
+    rematch_prob = _parse_optional_float(
+        str(cfg.rematch_probability), "Rematch probability"
+    )
+    if rematch_prob is not None:
+        if not (0.0 <= rematch_prob <= 1.0):
+            raise ValueError("Rematch probability must be between 0 and 1")
+        if not cfg.arena:
+            cmd.extend(["--rematch-probability", f"{rematch_prob:g}"])
 
     difficulty = _parse_optional_int(cfg.difficulty, "Difficulty")
     if difficulty is not None:

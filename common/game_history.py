@@ -431,11 +431,12 @@ def _parse_tc_initial_seconds(time_control: str) -> Optional[float]:
 
 
 def classify_speed_category(time_control: str) -> str:
-    """Classify a time control string into ``bullet``, ``blitz``, ``rapid``, ``classical``, or ``unknown``.
+    """Classify a time control string into ``ultrabullet``, ``bullet``, ``blitz``, ``rapid``, ``classical``, or ``unknown``.
 
     Follows Lichess's standard estimated-duration thresholds
     (``initial_sec + 40 * increment_sec``):
-    - ``< 180s`` -> ``bullet``
+    - ``< 30s`` -> ``ultrabullet``
+    - ``30s .. < 180s`` -> ``bullet``
     - ``180s .. < 480s`` -> ``blitz``
     - ``480s .. < 1500s`` -> ``rapid``
     - ``>= 1500s`` -> ``classical``
@@ -443,6 +444,8 @@ def classify_speed_category(time_control: str) -> str:
     s = (time_control or "").strip().lower()
     if not s:
         return "unknown"
+    if "ultra" in s and "bullet" in s or "ultrabullet" in s:
+        return "ultrabullet"
     for name in ("bullet", "blitz", "rapid", "classical"):
         if name in s:
             return name
@@ -458,6 +461,8 @@ def classify_speed_category(time_control: str) -> str:
 
     if est is None:
         return "unknown"
+    if est < 30.0:
+        return "ultrabullet"
     if est < 180.0:
         return "bullet"
     if est < 480.0:

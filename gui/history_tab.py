@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
 import threading
 import time
 import webbrowser
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -75,8 +77,9 @@ from common.game_reconcile import (
 )
 from gui.theme import COLORS, Card
 
-_SPEED_ORDER = ("bullet", "blitz", "rapid", "classical", "unknown")
+_SPEED_ORDER = ("ultrabullet", "bullet", "blitz", "rapid", "classical", "unknown")
 _SPEED_LABELS = {
+    "ultrabullet": "UltraBullet",
     "bullet": "Bullet",
     "blitz": "Blitz",
     "rapid": "Rapid",
@@ -84,6 +87,7 @@ _SPEED_LABELS = {
     "unknown": "Other",
 }
 _SPEED_COLORS = {
+    "ultrabullet": "#ec4899",
     "bullet": "#f59e0b",
     "blitz": "#3b82f6",
     "rapid": "#22c55e",
@@ -100,44 +104,68 @@ def _pool_label(site: str, account: str, speed: str, show_account: bool = False)
     return f"{site_str}{acct_str} • {speed_str}"
 
 
+@dataclass(frozen=True)
+class _ChartStat:
+    key: str
+    label: str
+    kind: str  # "rating" | "risk_score" | "risk_sigma"
+    color: str
+    family: str = ""
+
+
+_CHART_STATS: Tuple[_ChartStat, ...] = (
+    _ChartStat("rating", "Rating", "rating", _SPEED_COLORS["bullet"]),
+    _ChartStat("game_risk", "Game Risk (0–100)", "risk_score", "#f97316"),
+    _ChartStat("rolling_risk", "Rolling Human Risk (0–100)", "risk_score", "#ef4444"),
+    _ChartStat("rolling_accuracy", "Rolling Accuracy Risk (σ)", "risk_sigma", "#60a5fa", "accuracy"),
+    _ChartStat("rolling_coupling", "Rolling Time-Error Coupling Risk (σ)", "risk_sigma", "#a78bfa", "coupling"),
+    _ChartStat("rolling_pacing", "Rolling Pacing Risk (σ)", "risk_sigma", "#fbbf24", "pacing"),
+    _ChartStat("rolling_cognitive", "Rolling Cognitive Risk (σ)", "risk_sigma", "#2dd4bf", "cognitive"),
+    _ChartStat("rolling_scramble", "Rolling Scramble Risk (σ)", "risk_sigma", "#f472b6", "scramble"),
+)
+_CHART_STAT_BY_KEY: Dict[str, _ChartStat] = {s.key: s for s in _CHART_STATS}
+
+
+@dataclass
+class _ChartPoint:
+    record: GameRecord
+    value: float
+    detail: str = ""
+
+
 class _RatingChartWidget(QWidget):
-    """Antialiased multi-pool (site × account × speed) rating progression chart."""
+    """Single-series antialiased chart for the selected statistic / site / time control."""
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self._records: List[GameRecord] = []
-        self._speeds: Dict[str, str] = {}
-        self._hit_points: List[Tuple[float, float, GameRecord, str]] = []
-        self.setMinimumHeight(155)
+        self._points: List[_ChartPoint] = []
+        self._stat: Optional[_ChartStat] = None
+        self._title: str = ""
+        self._speed_label: str = ""
+        self._empty_text: str = "No data recorded yet — finished games will appear here automatically."
+        self._hit_points: List[Tuple[float, float, _ChartPoint]] = []
+        self.setMinimumHeight(205)
         self.setMouseTracking(True)
 
-    def set_records(self, records: List[GameRecord], speeds: Dict[str, str]) -> None:
-        self._records = list(records)
-        self._speeds = dict(speeds)
-        pools = self._group_pools()
-        rows = 2 if len(pools) > 2 else 1
-        target_h = 260 if rows > 1 else 155
-        if self.minimumHeight() != target_h:
-            self.setMinimumHeight(target_h)
+    def set_series(
+        self,
+        points: List[_ChartPoint],
+        *,
+        stat: _ChartStat,
+        title: str,
+        speed_label: str = "",
+        empty_text: str = "",
+    ) -> None:
+        self._points = list(points)
+        self._stat = stat
+        self._title = title
+        self._speed_label = speed_label
+        if empty_text:
+            self._empty_text = empty_text
         self.update()
 
-    def _group_pools(self) -> List[Tuple[Tuple[str, str, str], List[GameRecord]]]:
-        rated = [r for r in self._records if r.self_rating is not None]
-        grouped: Dict[Tuple[str, str, str], List[GameRecord]] = {}
-        for rec in rated:
-            key = (rec.site or "unknown", rec.account or "", self._speeds.get(rec.game_id, "unknown"))
-            grouped.setdefault(key, []).append(rec)
-
-        def _sort_key(k: Tuple[str, str, str]) -> Tuple[int, str, int]:
-            site, acct, speed = k
-            site_rank = 0 if site == "lichess" else (1 if site == "chess_com" else 2)
-            speed_rank = _SPEED_ORDER.index(speed) if speed in _SPEED_ORDER else 99
-            return (site_rank, acct.lower(), speed_rank)
-
-        return [(k, grouped[k]) for k in sorted(grouped.keys(), key=_sort_key)]
-
     @staticmethod
-    def _nice_y_bounds(ratings: List[int]) -> Tuple[int, int, List[int]]:
+    def _nice_y_bounds(ratings: List[int]) -> Tuple[float, float, List[float]]:
         r_min = min(ratings)
         r_max = max(ratings)
         span = r_max - r_min
@@ -145,7 +173,7 @@ class _RatingChartWidget(QWidget):
             step = 10
             mid = int(round(r_min / step)) * step
             lo, hi = mid - step, mid + step
-            return lo, hi, [lo, mid, hi]
+            return float(lo), float(hi), [float(lo), float(mid), float(hi)]
 
         raw_step = max(span / 2.0, 5.0)
         step = 100
@@ -163,12 +191,63 @@ class _RatingChartWidget(QWidget):
         if (hi - lo) == step:
             lo -= step // 2
             hi += step // 2
-            return lo, hi, [lo, (lo + hi) // 2, hi]
+            return float(lo), float(hi), [float(lo), float((lo + hi) // 2), float(hi)]
 
         ticks = list(range(lo, hi + 1, step))
         if len(ticks) > 5:
             ticks = [lo, (lo + hi) // 2, hi]
+        return float(lo), float(hi), [float(t) for t in ticks]
+
+    @staticmethod
+    def _nice_float_y_bounds(values: List[float]) -> Tuple[float, float, List[float]]:
+        v_min = min(values)
+        v_max = max(values)
+        span = v_max - v_min
+        if span < 1e-9:
+            pad = max(0.5, abs(v_max) * 0.25)
+            lo = max(0.0, v_max - pad) if v_min >= 0 else v_max - pad
+            hi = v_max + pad
+            if hi <= lo:
+                hi = lo + 1.0
+            return lo, hi, [lo, (lo + hi) / 2.0, hi]
+
+        raw_step = max(span / 2.0, 0.05)
+        step = 10.0
+        for cand in (0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 2.5, 5.0, 10.0):
+            if cand >= raw_step:
+                step = cand
+                break
+        else:
+            step = math.ceil(raw_step)
+
+        lo = math.floor(v_min / step) * step
+        hi = math.ceil(v_max / step) * step
+        if v_min >= 0 and lo < 0:
+            lo = 0.0
+        if hi <= lo:
+            hi = lo + step
+        n = max(2, int(round((hi - lo) / step)))
+        ticks = [lo + i * (hi - lo) / n for i in range(n + 1)]
+        if len(ticks) > 5:
+            ticks = [lo, (lo + hi) / 2.0, hi]
         return lo, hi, ticks
+
+    @staticmethod
+    def _format_value(value: float, kind: str) -> str:
+        if kind == "rating":
+            return str(int(round(value)))
+        if kind == "risk_score":
+            return f"{value:.0f}"
+        return f"{value:.2f}σ"
+
+    @staticmethod
+    def _format_tick(value: float, kind: str) -> str:
+        if kind == "rating":
+            return str(int(round(value)))
+        if kind == "risk_score":
+            return str(int(round(value)))
+        text = f"{value:.2f}".rstrip("0").rstrip(".")
+        return text or "0"
 
     def paintEvent(self, _event) -> None:
         painter = QPainter(self)
@@ -185,72 +264,20 @@ class _RatingChartWidget(QWidget):
         painter.drawPath(bg_path)
 
         self._hit_points.clear()
-        pools = self._group_pools()
-        if not pools:
+        if not self._points or self._stat is None:
             painter.setPen(QColor(c["muted"]))
             painter.drawText(
                 self.rect(),
                 Qt.AlignmentFlag.AlignCenter,
-                "No rated games recorded yet — finished games will appear here automatically.",
+                self._empty_text,
             )
             return
+        self._draw_plot(painter, w, h, self._stat)
 
-        distinct_accounts = {k[1] for k, _ in pools}
-        show_account = len(distinct_accounts) > 1 or any(a != "" for a in distinct_accounts)
-
-        n_pools = len(pools)
-        cols = 1 if n_pools == 1 else 2
-        rows = (n_pools + cols - 1) // cols
-        col_gap = 14.0 if cols > 1 else 0.0
-        row_gap = 10.0 if rows > 1 else 0.0
-        panel_w = (w - col_gap * (cols - 1)) / cols
-        panel_h = (h - row_gap * (rows - 1)) / rows
-
-        for idx, ((site, acct, speed), pts) in enumerate(pools):
-            r_idx = idx // cols
-            c_idx = idx % cols
-            x0 = c_idx * (panel_w + col_gap)
-            y0 = r_idx * (panel_h + row_gap)
-            x1 = x0 + panel_w
-            y1 = y0 + panel_h
-
-            if c_idx > 0:
-                sep_x = x0 - col_gap / 2.0
-                painter.setPen(QPen(QColor(c["border"]), 1.0))
-                painter.drawLine(QPointF(sep_x, y0 + 10.0), QPointF(sep_x, y1 - 10.0))
-            if r_idx > 0 and c_idx == 0:
-                sep_y = y0 - row_gap / 2.0
-                painter.setPen(QPen(QColor(c["border"]), 1.0))
-                painter.drawLine(QPointF(10.0, sep_y), QPointF(w - 10.0, sep_y))
-
-            title = _pool_label(site, acct, speed, show_account=show_account)
-            line_hex = _SPEED_COLORS.get(speed, c["accent"])
-            self._draw_subplot(
-                painter,
-                x0=x0,
-                y0=y0,
-                x1=x1,
-                y1=y1,
-                title=title,
-                speed=speed,
-                line_hex=line_hex,
-                points=pts,
-            )
-
-    def _draw_subplot(
-        self,
-        painter: QPainter,
-        x0: float,
-        y0: float,
-        x1: float,
-        y1: float,
-        title: str,
-        speed: str,
-        line_hex: str,
-        points: List[GameRecord],
-    ) -> None:
+    def _draw_plot(self, painter: QPainter, w: float, h: float, stat: _ChartStat) -> None:
         c = COLORS
-        pad_l, pad_r, pad_t, pad_b = 58.0, 18.0, 28.0, 14.0
+        x0, y0, x1, y1 = 0.0, 0.0, w, h
+        pad_l, pad_r, pad_t, pad_b = 62.0, 20.0, 30.0, 24.0
         plot_l = x0 + pad_l
         plot_r = x1 - pad_r
         plot_t = y0 + pad_t
@@ -258,9 +285,23 @@ class _RatingChartWidget(QWidget):
         plot_w = max(10.0, plot_r - plot_l)
         plot_h = max(10.0, plot_b - plot_t)
 
-        ratings = [int(r.self_rating) for r in points if r.self_rating is not None]
-        lo, hi, ticks = self._nice_y_bounds(ratings)
-        y_span = max(1, hi - lo)
+        points = self._points
+        values = [p.value for p in points]
+        if stat.kind == "rating":
+            ints = [int(round(v)) for v in values]
+            lo, hi, ticks = self._nice_y_bounds(ints)
+        elif stat.kind == "risk_score":
+            lo, hi = 0.0, 100.0
+            ticks = [0.0, 20.0, 40.0, 60.0, 80.0, 100.0]
+        else:
+            lo, hi, ticks = self._nice_float_y_bounds(values)
+        y_span = max(1e-9, hi - lo)
+
+        latest = values[-1]
+        if stat.kind == "risk_score":
+            latest_txt = f"{latest:.0f} ({risk_tier(latest)})"
+        else:
+            latest_txt = self._format_value(latest, stat.kind)
 
         # Title
         title_font = QFont(self.font())
@@ -270,7 +311,7 @@ class _RatingChartWidget(QWidget):
         painter.setPen(QColor(c["fg"]))
         painter.drawText(
             QPointF(plot_l, y0 + 17.0),
-            f"{title}   •   latest {ratings[-1]}   (n={len(points)})",
+            f"{self._title}   •   latest {latest_txt}   (n={len(points)})",
         )
 
         # Gridlines & Y labels
@@ -290,20 +331,47 @@ class _RatingChartWidget(QWidget):
                 int(pad_l - 12),
                 14,
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                str(val),
+                self._format_tick(val, stat.kind),
             )
 
-        # Coordinates
-        coords: List[Tuple[float, float, GameRecord]] = []
-        n = len(points)
-        for idx, rec in enumerate(points):
-            assert rec.self_rating is not None
-            x = plot_l + (plot_w * 0.5 if n == 1 else plot_w * idx / (n - 1))
-            y = plot_t + plot_h * (1.0 - (rec.self_rating - lo) / y_span)
-            coords.append((x, y, rec))
-            self._hit_points.append((x, y, rec, speed))
+        if stat.kind == "risk_score":
+            thr_font = QFont(self.font())
+            thr_font.setPointSize(7)
+            painter.setFont(thr_font)
+            for thr, lbl, col_hex in (
+                (45.0, "Watch", "#fbbf24"),
+                (65.0, "Elevated", "#fb923c"),
+                (82.0, "High", "#f87171"),
+            ):
+                y = plot_t + plot_h * (1.0 - (thr - lo) / y_span)
+                col = QColor(col_hex)
+                col.setAlpha(130)
+                painter.setPen(QPen(col, 1.0, Qt.PenStyle.DotLine))
+                painter.drawLine(QPointF(plot_l, y), QPointF(plot_r, y))
+                painter.setPen(QColor(col_hex))
+                painter.drawText(
+                    int(plot_r - 64),
+                    int(y - 12),
+                    60,
+                    11,
+                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                    lbl,
+                )
+            painter.setFont(tick_font)
 
-        line_color = QColor(line_hex)
+        # Coordinates
+        coords: List[Tuple[float, float, _ChartPoint]] = []
+        n = len(points)
+        for idx, point in enumerate(points):
+            value = point.value
+            if stat.kind == "risk_score":
+                value = max(0.0, min(100.0, value))
+            x = plot_l + (plot_w * 0.5 if n == 1 else plot_w * idx / (n - 1))
+            y = plot_t + plot_h * (1.0 - (value - lo) / y_span)
+            coords.append((x, y, point))
+            self._hit_points.append((x, y, point))
+
+        line_color = QColor(stat.color)
         if len(coords) >= 2:
             # Subtle gradient fill under line
             area = QPainterPath()
@@ -338,28 +406,63 @@ class _RatingChartWidget(QWidget):
         }
         r_px = 4.0 if n <= 45 else 2.5
         outline = QPen(QColor(c["console_bg"]), 1.2)
-        for x, y, rec in coords:
+        for x, y, point in coords:
+            if stat.kind == "rating":
+                dot_hex = dot_colors.get(point.record.result, c["muted"])
+            elif stat.kind == "risk_score":
+                dot_hex = risk_color_hex(point.value, muted=c["muted"])
+            else:
+                dot_hex = stat.color
             painter.setPen(outline)
-            painter.setBrush(QColor(dot_colors.get(rec.result, c["muted"])))
+            painter.setBrush(QColor(dot_hex))
             painter.drawEllipse(QPointF(x, y), r_px, r_px)
+
+        # Start / end date labels
+        if n >= 2:
+            date_font = QFont(self.font())
+            date_font.setPointSize(7)
+            painter.setFont(date_font)
+            painter.setPen(QColor(c["muted"]))
+            start_txt = points[0].record.started_dt.strftime("%Y-%m-%d")
+            end_txt = points[-1].record.started_dt.strftime("%Y-%m-%d")
+            painter.drawText(
+                int(plot_l),
+                int(plot_b + 4),
+                86,
+                14,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                start_txt,
+            )
+            painter.drawText(
+                int(plot_r - 86),
+                int(plot_b + 4),
+                86,
+                14,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                end_txt,
+            )
 
     def mouseMoveEvent(self, event) -> None:
         pos = event.position()
-        best: Optional[Tuple[float, GameRecord, str]] = None
-        for x, y, rec, speed in self._hit_points:
+        best: Optional[Tuple[float, _ChartPoint]] = None
+        for x, y, point in self._hit_points:
             d2 = (x - pos.x()) ** 2 + (y - pos.y()) ** 2
             if d2 <= 100.0 and (best is None or d2 < best[0]):
-                best = (d2, rec, speed)
+                best = (d2, point)
         if best is not None:
-            rec, speed = best[1], best[2]
-            delta = f" ({rec.rating_delta:+d})" if rec.rating_delta is not None else ""
-            opp = f" vs {rec.opp_rating}" if rec.opp_rating is not None else ""
+            point = best[1]
+            rec = point.record
             acct = f" ({rec.account})" if rec.account else ""
-            speed_lbl = _SPEED_LABELS.get(speed, speed.capitalize())
+            speed_lbl = self._speed_label or _SPEED_LABELS.get("unknown", "Other")
+            detail = point.detail
+            if not detail and rec.self_rating is not None:
+                delta = f" ({rec.rating_delta:+d})" if rec.rating_delta is not None else ""
+                opp = f" vs {rec.opp_rating}" if rec.opp_rating is not None else ""
+                detail = f"Rating: {rec.self_rating}{delta}{opp}"
             tip = (
                 f"{rec.started_dt.strftime('%Y-%m-%d %H:%M')}  •  {rec.site}{acct} • {speed_lbl}\n"
                 f"{rec.result.capitalize()} ({rec.side.capitalize()}, {rec.time_control or '—'})\n"
-                f"Rating: {rec.self_rating}{delta}{opp}"
+                f"{detail}"
             )
             QToolTip.showText(event.globalPosition().toPoint(), tip, self)
         else:
@@ -472,8 +575,15 @@ class HistoryTab(QWidget):
         bar.addWidget(lbl_speed)
 
         self.cmb_speed = QComboBox()
-        self.cmb_speed.addItems(["All Speeds", "Bullet", "Blitz", "Rapid", "Classical"])
-        self.cmb_speed.setFixedWidth(112)
+        self.cmb_speed.addItems([
+            "All Speeds",
+            "UltraBullet",
+            "Bullet",
+            "Blitz",
+            "Rapid",
+            "Classical",
+        ])
+        self.cmb_speed.setFixedWidth(118)
         self.cmb_speed.currentIndexChanged.connect(self._apply_filters)
         bar.addWidget(self.cmb_speed)
 
@@ -595,11 +705,53 @@ class HistoryTab(QWidget):
         )
         root.addLayout(kpi_row)
 
-        # ---- Rating progression card ----
+        # ---- Single-series performance / risk chart card ----
         chart_card = Card(
-            "Rating Progression",
-            subtitle="Separated by site × account × speed (hover points for details)",
+            "Performance & Risk Graph",
+            subtitle="One graph at a time — choose statistic, site, and time control (hover points for details)",
         )
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(6)
+
+        lbl_chart_stat = QLabel("Statistic")
+        lbl_chart_stat.setObjectName("FieldLabel")
+        controls.addWidget(lbl_chart_stat)
+        self.cmb_chart_stat = QComboBox()
+        for spec in _CHART_STATS:
+            self.cmb_chart_stat.addItem(spec.label, spec.key)
+        self.cmb_chart_stat.setMinimumWidth(280)
+        self.cmb_chart_stat.currentIndexChanged.connect(self._render_chart)
+        controls.addWidget(self.cmb_chart_stat)
+
+        lbl_chart_site = QLabel("Site")
+        lbl_chart_site.setObjectName("FieldLabel")
+        controls.addWidget(lbl_chart_site)
+        self.cmb_chart_site = QComboBox()
+        self.cmb_chart_site.setMinimumWidth(100)
+        self.cmb_chart_site.currentIndexChanged.connect(self._render_chart)
+        controls.addWidget(self.cmb_chart_site)
+
+        lbl_chart_tc = QLabel("Time Control")
+        lbl_chart_tc.setObjectName("FieldLabel")
+        controls.addWidget(lbl_chart_tc)
+        self.cmb_chart_tc = QComboBox()
+        self.cmb_chart_tc.setMinimumWidth(132)
+        self.cmb_chart_tc.currentIndexChanged.connect(self._render_chart)
+        controls.addWidget(self.cmb_chart_tc)
+
+        self.lbl_chart_account = QLabel("Account")
+        self.lbl_chart_account.setObjectName("FieldLabel")
+        self.lbl_chart_account.setVisible(False)
+        controls.addWidget(self.lbl_chart_account)
+        self.cmb_chart_account = QComboBox()
+        self.cmb_chart_account.setMinimumWidth(112)
+        self.cmb_chart_account.setVisible(False)
+        self.cmb_chart_account.currentIndexChanged.connect(self._render_chart)
+        controls.addWidget(self.cmb_chart_account)
+        controls.addStretch(1)
+        chart_card.body.addLayout(controls)
+
         self.chart = _RatingChartWidget()
         chart_card.body.addWidget(self.chart)
         root.addWidget(chart_card)
@@ -681,6 +833,7 @@ class HistoryTab(QWidget):
         self._load_reconcile_cache()
         self._load_audit_cache()
         self._sync_account_filter()
+        self._sync_chart_controls()
         self._apply_filters()
 
     def _load_reconcile_cache(self) -> None:
@@ -733,6 +886,56 @@ class HistoryTab(QWidget):
         self.lbl_account.setVisible(show)
         self.cmb_account.setVisible(show)
 
+    def _sync_chart_controls(self) -> None:
+        """Refresh the graph's site / time-control / account selectors from history."""
+        site_order = {"lichess": 0, "chess_com": 1}
+        sites_present = sorted(
+            {(r.site or "unknown") for r in self._all_records},
+            key=lambda s: (site_order.get(s, 2), s),
+        )
+        prev_site = self.cmb_chart_site.currentData()
+        self.cmb_chart_site.blockSignals(True)
+        self.cmb_chart_site.clear()
+        for site in sites_present:
+            self.cmb_chart_site.addItem(_SITE_TITLES.get(site, site or "Unknown"), site)
+        idx = self.cmb_chart_site.findData(prev_site) if prev_site is not None else -1
+        if idx < 0 and sites_present:
+            pref = "lichess" if "lichess" in sites_present else sites_present[0]
+            idx = self.cmb_chart_site.findData(pref)
+        self.cmb_chart_site.setCurrentIndex(idx if idx >= 0 else -1)
+        self.cmb_chart_site.blockSignals(False)
+
+        speeds_present = sorted(
+            {self._speeds.get(r.game_id, "unknown") for r in self._all_records},
+            key=lambda s: _SPEED_ORDER.index(s) if s in _SPEED_ORDER else 99,
+        )
+        prev_tc = self.cmb_chart_tc.currentData()
+        self.cmb_chart_tc.blockSignals(True)
+        self.cmb_chart_tc.clear()
+        for speed in speeds_present:
+            self.cmb_chart_tc.addItem(_SPEED_LABELS.get(speed, speed.capitalize()), speed)
+        idx = self.cmb_chart_tc.findData(prev_tc) if prev_tc is not None else -1
+        if idx < 0 and speeds_present:
+            pref = "bullet" if "bullet" in speeds_present else speeds_present[0]
+            idx = self.cmb_chart_tc.findData(pref)
+        self.cmb_chart_tc.setCurrentIndex(idx if idx >= 0 else -1)
+        self.cmb_chart_tc.blockSignals(False)
+
+        accounts_present = sorted({r.account or "" for r in self._all_records})
+        show_account = len(accounts_present) > 1
+        prev_acct = self.cmb_chart_account.currentData()
+        self.cmb_chart_account.blockSignals(True)
+        self.cmb_chart_account.clear()
+        for acct in accounts_present:
+            self.cmb_chart_account.addItem(acct or "(default)", acct)
+        idx = self.cmb_chart_account.findData(prev_acct) if prev_acct is not None else -1
+        if idx < 0 and accounts_present:
+            idx = 0
+        self.cmb_chart_account.setCurrentIndex(idx if idx >= 0 else -1)
+        self.cmb_chart_account.blockSignals(False)
+        self.lbl_chart_account.setVisible(show_account)
+        self.cmb_chart_account.setVisible(show_account)
+
     def _poll_history_file(self) -> None:
         try:
             mtime = self.history_file.stat().st_mtime if self.history_file.is_file() else -1.0
@@ -749,6 +952,7 @@ class HistoryTab(QWidget):
                 self._load_audit_cache()
                 self._render_kpis()
                 self._render_table()
+                self._render_chart()
         except OSError:
             pass
 
@@ -766,6 +970,7 @@ class HistoryTab(QWidget):
             self._recompute_rolling_cache()
             self._render_kpis()
             self._render_table()
+            self._render_chart()
 
     def _apply_window_headers(self, w: int) -> None:
         self.lbl_kpi_risk_title.setText(f"Human Risk ({w}g)")
@@ -787,11 +992,13 @@ class HistoryTab(QWidget):
         self._recompute_rolling_cache()
         self._render_kpis()
         self._render_table()
+        self._render_chart()
 
     def _on_auto_audit_updated(self) -> None:
         self._load_audit_cache()
         self._render_kpis()
         self._render_table()
+        self._render_chart()
 
     def _apply_filters(self) -> None:
         site_f = self.cmb_site.currentText()
@@ -827,7 +1034,87 @@ class HistoryTab(QWidget):
         self._filtered_records = filtered
         self._render_kpis()
         self._render_table()
-        self.chart.set_records(self._filtered_records, self._speeds)
+        self._render_chart()
+
+    def _render_chart(self) -> None:
+        """Build the single selected pool series and hand it to the chart widget."""
+        if not hasattr(self, "cmb_chart_stat"):
+            return
+        stat_key = self.cmb_chart_stat.currentData() or "rating"
+        spec = _CHART_STAT_BY_KEY.get(stat_key, _CHART_STATS[0])
+        site = self.cmb_chart_site.currentData() or ""
+        speed = self.cmb_chart_tc.currentData() or ""
+        acct = self.cmb_chart_account.currentData()
+
+        points: List[_ChartPoint] = []
+        for rec in self._all_records:
+            if site and (rec.site or "unknown") != site:
+                continue
+            if speed and self._speeds.get(rec.game_id, "unknown") != speed:
+                continue
+            if acct is not None and (rec.account or "") != acct:
+                continue
+
+            value: Optional[float] = None
+            detail = ""
+            if spec.kind == "rating":
+                if rec.self_rating is None:
+                    continue
+                value = float(rec.self_rating)
+                delta = f" ({rec.rating_delta:+d})" if rec.rating_delta is not None else ""
+                opp = f" vs {rec.opp_rating}" if rec.opp_rating is not None else ""
+                detail = f"Rating: {rec.self_rating}{delta}{opp}"
+            elif spec.key == "game_risk":
+                aud = self._audit_cache.get(rec.game_id)
+                if aud is None or aud.status != "ok" or aud.game_risk is None:
+                    continue
+                value = float(aud.game_risk)
+                detail = f"Game Risk: {value:.1f}/100 ({risk_tier(value)})"
+            elif spec.key == "rolling_risk":
+                snap = self._rolling_cache.get(rec.game_id)
+                if snap is None or snap.rolling_risk is None:
+                    continue
+                value = float(snap.rolling_risk)
+                detail = (
+                    f"Rolling Risk: {value:.1f}/100 ({risk_tier(value)})"
+                    f"  (n={snap.window_n}/{snap.window_target})"
+                )
+            else:
+                snap = self._rolling_cache.get(rec.game_id)
+                if snap is None:
+                    continue
+                raw = snap.family_scores.get(spec.family)
+                if raw is None:
+                    continue
+                value = float(raw)
+                fam_lbl = spec.family.capitalize()
+                detail = f"Rolling {fam_lbl} risk: {value:.2f}σ"
+
+            if value is not None:
+                points.append(_ChartPoint(rec, value, detail))
+
+        if spec.kind == "rating":
+            line_hex = _SPEED_COLORS.get(speed, spec.color)
+            empty_text = "No rated games for this site / time control yet."
+        else:
+            line_hex = spec.color
+            empty_text = (
+                "No audited games for this selection yet — enable Auto-Audit "
+                "or click Audit Unanalysed."
+            )
+        display_spec = _ChartStat(spec.key, spec.label, spec.kind, line_hex, spec.family)
+        title = (
+            f"{_pool_label(site, acct or '', speed)} • {spec.label}"
+            if (site or speed)
+            else spec.label
+        )
+        self.chart.set_series(
+            points,
+            stat=display_spec,
+            title=title,
+            speed_label=_SPEED_LABELS.get(speed, speed.capitalize()) if speed else "",
+            empty_text=empty_text,
+        )
 
     def _render_kpis(self) -> None:
         c = COLORS
@@ -1178,6 +1465,7 @@ class HistoryTab(QWidget):
         self._load_audit_cache()
         self._render_kpis()
         self._render_table()
+        self._render_chart()
         if error:
             self.progress_row.setVisible(False)
             QMessageBox.warning(self, "Audit Failed", error)

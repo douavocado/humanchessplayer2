@@ -36,7 +36,7 @@ from chessimage.image_scrape_utils import (
     read_clock,
 )
 
-from .base import GameEndSignal, Site
+from .base import GameEndSignal, Site, parse_rematch_action
 
 # Confidence needed to accept a notation-panel game-over message.
 GAME_OVER_MESSAGE_MATCH_THRESHOLD = 0.75
@@ -715,6 +715,71 @@ class LichessSite(Site):
         if im is None or im.size == 0:
             return None
         return im[:, :, :3].copy()
+
+    def _ocr_status_panel_words(self):
+        """OCR the status panel and return (text, screen_cx, screen_cy) words."""
+        bbox = self._status_panel_bbox()
+        if bbox is None:
+            return []
+        try:
+            full = SCREEN_CAPTURE.capture()
+        except Exception:
+            return []
+        if full is None or full.size == 0 or full.ndim < 2:
+            return []
+        x = max(0, int(bbox[0]))
+        y = max(0, int(bbox[1]))
+        w = int(bbox[2])
+        h = int(bbox[3])
+        sh, sw = full.shape[:2]
+        if x >= sw or y >= sh:
+            return []
+        w = min(w, sw - x)
+        h = min(h, sh - y)
+        if w <= 0 or h <= 0:
+            return []
+        crop = full[y:y + h, x:x + w]
+        if crop.ndim == 3:
+            crop = crop[:, :, :3]
+        try:
+            gray = cv2.cvtColor(np.ascontiguousarray(crop), cv2.COLOR_BGR2GRAY)
+            if float(np.mean(gray)) < 127.0:
+                gray = 255 - gray
+            data = pytesseract.image_to_data(
+                gray, config="--oem 3 --psm 6",
+                output_type=pytesseract.Output.DICT,
+            )
+        except Exception:
+            return []
+        words = []
+        for i, raw in enumerate(data.get("text", [])):
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            cx = x + int(data["left"][i]) + int(data["width"][i]) // 2
+            cy = y + int(data["top"][i]) + int(data["height"][i]) // 2
+            words.append((text, cx, cy))
+        return words
+
+    def find_rematch_control(self):
+        """Locate Lichess's REMATCH / ACCEPT control in the status panel."""
+        return parse_rematch_action(self._ocr_status_panel_words())
+
+    def rematch(self, actions):
+        control = self.find_rematch_control()
+        if control is None:
+            actions.log("Lichess: no rematch control found on the post-game screen. \n")
+            return ""
+        kind, (x, y) = control
+        label = "Accept rematch" if kind == "accepted" else "Rematch"
+        actions.log(
+            f"Lichess: clicking {label} button at ({x}, {y}). \n"
+        )
+        actions.click(
+            x, y, tolerance=10, clicks=1,
+            duration=np.random.uniform(0.3, 0.7),
+        )
+        return kind
 
     def _ocr_status_panel(self):
         """

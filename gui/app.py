@@ -400,6 +400,25 @@ class HumanChessLauncherApp(QMainWindow):
         self.chk_auto_start.toggled.connect(self._update_command_preview)
         lg.addWidget(self.chk_auto_start, 6, 0, 1, 2)
 
+        rematch_row = QHBoxLayout()
+        rematch_row.setSpacing(8)
+        self.lbl_rematch_probability = _field_label("Rematch probability")
+        rematch_row.addWidget(self.lbl_rematch_probability)
+        self.spn_rematch_probability = QSpinBox()
+        self.spn_rematch_probability.setRange(0, 100)
+        self.spn_rematch_probability.setSingleStep(5)
+        self.spn_rematch_probability.setSuffix("%")
+        self.spn_rematch_probability.setFixedWidth(72)
+        self.spn_rematch_probability.setToolTip(
+            "Chance to offer or accept a rematch after a casual game.\n"
+            "The bot waits 0.5–2s before clicking, then 4–7s for a new game "
+            "before falling back to normal matchmaking."
+        )
+        self.spn_rematch_probability.valueChanged.connect(self._update_command_preview)
+        rematch_row.addWidget(self.spn_rematch_probability)
+        rematch_row.addStretch(1)
+        lg.addLayout(rematch_row, 7, 0, 1, 2)
+
         left_card.body.addLayout(lg)
         left_card.body.addStretch(1)
 
@@ -1137,6 +1156,11 @@ class HumanChessLauncherApp(QMainWindow):
         self.edt_arena_url.setText(c.arena_tournament_url)
         self._arena_name_str = c.arena_tournament_name
         self.chk_auto_start.setChecked(c.auto_start)
+        try:
+            rematch_pct = int(round(float(c.rematch_probability) * 100))
+        except (TypeError, ValueError):
+            rematch_pct = 50
+        self.spn_rematch_probability.setValue(max(0, min(100, rematch_pct)))
 
         # Engine & Pacing
         self.edt_difficulty.setText(c.difficulty)
@@ -1215,6 +1239,7 @@ class HumanChessLauncherApp(QMainWindow):
             arena_tournament_url=self.edt_arena_url.text().strip(),
             arena_tournament_name=self._arena_name_str.strip(),
             auto_start=self.chk_auto_start.isChecked(),
+            rematch_probability=self.spn_rematch_probability.value() / 100.0,
             difficulty=self.edt_difficulty.text().strip(),
             quickness=self.edt_quickness.text().strip(),
             mouse_quickness=self.edt_mouse_quickness.text().strip(),
@@ -1329,6 +1354,8 @@ class HumanChessLauncherApp(QMainWindow):
         is_arena = self.btn_mode_arena.isChecked()
         self.arena_card.setVisible(is_arena)
         self.chk_auto_start.setVisible(not is_arena)
+        self.lbl_rematch_probability.setVisible(not is_arena)
+        self.spn_rematch_probability.setVisible(not is_arena)
         self._sync_arena_site_ui()
         self._sync_berserk_inputs()
         self._update_command_preview()

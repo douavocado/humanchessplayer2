@@ -19,9 +19,34 @@ what it found and lets the caller do the logging, debug-screenshot writing and
 state mutation.
 """
 
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Callable, Dict, FrozenSet, Optional, Tuple
+
+
+def parse_rematch_action(words) -> Optional[Tuple[str, Tuple[int, int]]]:
+    """Pick a rematch/accept control from OCR ``(text, cx, cy)`` words.
+
+    An incoming offer exposes an Accept control (accepted), while the
+    ordinary post-game button offers a new rematch (offered). Accept takes
+    precedence when both appear.
+    """
+    accepted: list[Tuple[int, int]] = []
+    offered: list[Tuple[int, int]] = []
+    for text, cx, cy in words:
+        clean = re.sub(r"[^a-z]", "", str(text or "").lower())
+        if not clean:
+            continue
+        if "accept" in clean:
+            accepted.append((int(cx), int(cy)))
+        elif "rematch" in clean:
+            offered.append((int(cx), int(cy)))
+    if accepted:
+        return ("accepted", accepted[0])
+    if offered:
+        return ("offered", offered[0])
+    return None
 
 
 @dataclass
@@ -251,3 +276,12 @@ class Site(ABC):
     def cancel_search(self, actions: SiteActions) -> bool:
         """Cancel an active casual matchmaking search if one is on screen."""
         return False
+
+    def rematch(self, actions: SiteActions) -> str:
+        """Offer or accept a rematch from the post-game screen.
+
+        Returns ``"accepted"`` when an incoming rematch offer was accepted,
+        ``"offered"`` when a new offer was sent, or ``""`` when no rematch
+        control was available. Sites without rematches need not implement it.
+        """
+        return ""

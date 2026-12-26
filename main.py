@@ -78,6 +78,10 @@ parser.add_argument("--auto-start", action="store_true",
                     help="Immediately seek a new game on startup instead of "
                          "waiting for the initial seek timeout (casual mode "
                          "only; skipped if a live game is already on screen)")
+parser.add_argument("--rematch-probability", type=float, default=None,
+                    help="Probability (0..1) of offering/accepting a rematch "
+                         "after a non-arena game. On a miss or timeout the bot "
+                         "falls back to its normal new-game search")
 parser.add_argument("--seek-timeout", type=int, default=None,
                     help="Seconds to wait per casual seek window before "
                          "re-checking/re-seeking (default: 180s)")
@@ -155,6 +159,8 @@ if args.rule_berserk_gap < 0:
     parser.error("--rule-berserk-gap must be >= 0")
 if not (0 < args.rule_berserk_opp_factor <= 100):
     parser.error("--rule-berserk-opp-factor must be in (0, 100]")
+if args.rematch_probability is not None and not (0.0 <= args.rematch_probability <= 1.0):
+    parser.error("--rematch-probability must be between 0 and 1")
 
 # =============================================================================
 # Initialise Unified Logging System
@@ -233,6 +239,7 @@ from clients.mp_original import (
     await_new_game,
     set_game,
     new_game,
+    maybe_rematch,
     back_to_lobby,
     berserk,
     maybe_rule_berserk,
@@ -1248,6 +1255,12 @@ else:
     games_played = 0
     consecutive_misses = 0
     active_search_waits = 0
+    pending_rematch_res = None
+    rematch_probability = (
+        args.rematch_probability
+        if args.rematch_probability is not None
+        else constants.REMATCH_PROBABILITY
+    )
     seek_wait = (
         max(10, int(args.seek_timeout))
         if args.seek_timeout is not None
@@ -1265,7 +1278,11 @@ else:
     try:
         while games_played < games:
             time.sleep(0.5)
-            res = await_new_game(timeout=seek_wait, expected_time=args.time)
+            if pending_rematch_res is not None:
+                res = pending_rematch_res
+                pending_rematch_res = None
+            else:
+                res = await_new_game(timeout=seek_wait, expected_time=args.time)
             if res is None:
                 if is_search_in_progress(tc_str):
                     # The seek landed and chess.com is genuinely queueing; don't
@@ -1328,7 +1345,13 @@ else:
                 print("Game setup failed, skipping.")
                 session_logger.end_game()
             if games_played < games:
-                new_game(tc_str)
+                pending_rematch_res = maybe_rematch(
+                    time_control=tc_str,
+                    expected_time=args.time,
+                    probability=rematch_probability,
+                )
+                if pending_rematch_res is None:
+                    new_game(tc_str)
     except KeyboardInterrupt:
         session_logger.client_info("Interrupted by user; cancelling any active matchmaking search")
         cancel_active_seek()

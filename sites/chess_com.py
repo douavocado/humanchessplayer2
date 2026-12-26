@@ -30,7 +30,7 @@ from chessimage.image_scrape_utils import (
     read_clock,
 )
 
-from .base import GameEndSignal, Site
+from .base import GameEndSignal, Site, parse_rematch_action
 
 # Modal geometry, as fractions of board size. Measured across the end-state
 # screenshot corpus: the modal is horizontally fixed and vertically centred on
@@ -1151,6 +1151,62 @@ class ChessComSite(Site):
             return None
         panel, _origin = captured
         return panel
+
+    def _ocr_action_words_in_box(self, x0, y0, w, h):
+        """OCR a region and return (text, screen_cx, screen_cy) words."""
+        captured = self._capture_clamped(int(x0), int(y0), int(w), int(h))
+        if captured is None:
+            return []
+        crop, (cx0, cy0) = captured
+        try:
+            gray = cv2.cvtColor(np.ascontiguousarray(crop), cv2.COLOR_BGR2GRAY)
+            # Result modal / post-game panel are dark with light text; decide
+            # inversion from the centre, where a modal covers the board.
+            ch, cw = gray.shape[:2]
+            centre = gray[ch // 4:max(ch // 4 + 1, 3 * ch // 4),
+                          cw // 4:max(cw // 4 + 1, 3 * cw // 4)]
+            if float(np.mean(centre)) < 127.0:
+                gray = 255 - gray
+            data = pytesseract.image_to_data(
+                gray, config="--oem 3 --psm 6",
+                output_type=pytesseract.Output.DICT,
+            )
+        except Exception:
+            return []
+        words = []
+        for i, raw in enumerate(data.get("text", [])):
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            cx = cx0 + int(data["left"][i]) + int(data["width"][i]) // 2
+            cy = cy0 + int(data["top"][i]) + int(data["height"][i]) // 2
+            words.append((text, cx, cy))
+        return words
+
+    def find_rematch_control(self):
+        """Locate chess.com's Rematch / Accept control in modal or post-game panel."""
+        words = []
+        # Result modal (inside the board) or the dismissed-modal right panel.
+        words.extend(self._ocr_action_words_in_box(
+            int(START_X), int(START_Y), int(8 * STEP), int(8 * STEP)))
+        words.extend(self._ocr_action_words_in_box(
+            int(START_X + 8 * STEP), int(START_Y + 5.6 * STEP),
+            int(5.2 * STEP), int(3.2 * STEP)))
+        return parse_rematch_action(words)
+
+    def rematch(self, actions):
+        control = self.find_rematch_control()
+        if control is None:
+            actions.log("chess.com: no rematch control found on the post-game screen. \n")
+            return ""
+        kind, (x, y) = control
+        label = "Accept rematch" if kind == "accepted" else "Rematch"
+        actions.log(f"chess.com: clicking {label} button at ({x}, {y}). \n")
+        actions.click(
+            x, y, tolerance=10, clicks=1,
+            duration=np.random.uniform(0.3, 0.7),
+        )
+        return kind
 
     def _find_green_button_matching(self, x0, y0, w, h, pattern):
         """Find a chess.com action-green button inside ``(x0, y0, w, h)`` whose
