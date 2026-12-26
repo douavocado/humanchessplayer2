@@ -71,6 +71,9 @@ class Site(ABC):
     #: Registry key, and the value expected in `calibration_info.site`.
     name: str = "base"
 
+    #: URL the bot navigates to when the browser is on the wrong site.
+    home_url: str = ""
+
     #: Whether the clock moves to different screen coordinates when the game
     #: state changes. True on Lichess, which is what makes "a clock is
     #: readable at the end-state coordinates" meaningful there. False on
@@ -238,4 +241,13 @@ class Site(ABC):
 
     def back_to_lobby(self, actions: SiteActions) -> bool:
         """Return to the arena lobby after a tournament game."""
+        return False
+
+    def is_search_in_progress(self, time_control: str | None = None) -> bool:
+        """Whether a casual matchmaking search (optionally for ``time_control``)
+        is currently active on screen."""
+        return False
+
+    def cancel_search(self, actions: SiteActions) -> bool:
+        """Cancel an active casual matchmaking search if one is on screen."""
         return False

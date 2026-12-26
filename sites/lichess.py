@@ -106,6 +106,7 @@ _LEGACY_RESULT_FILES = {
 
 class LichessSite(Site):
     name = "lichess"
+    home_url = "https://lichess.org"
 
     # Lichess repositions the clock between start, play and end states, which
     # is what makes the end-coordinate clock probe a usable end-of-game signal.

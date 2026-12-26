@@ -171,6 +171,58 @@ def is_capslock_on():
         return True
 
 
+def active_window_title():
+    """Title of the currently active top-level window, or None if unavailable.
+
+    Used by the client to tell which site the browser is on (the window title
+    carries the page title, e.g. "... - Chess.com - Google Chrome" vs
+    "lichess.org • Free Online Chess - Google Chrome") without touching the
+    address bar on every check.
+    """
+    if IS_WINDOWS:
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetForegroundWindow()
+            if not hwnd:
+                return None
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return None
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            return buf.value.strip() or None
+        except (AttributeError, OSError):
+            return None
+    if not IS_LINUX:
+        return None
+    try:
+        root = subprocess.check_output(
+            ["xprop", "-root", "_NET_ACTIVE_WINDOW"],
+            stderr=subprocess.DEVNULL, timeout=3,
+        ).decode("utf-8", errors="replace")
+        import re
+        m = re.search(r"0x[0-9a-fA-F]+", root)
+        if not m or m.group(0).lower() in ("0x0", "0x00"):
+            return None
+        wid = m.group(0)
+        for prop in ("_NET_WM_NAME", "WM_NAME"):
+            out = subprocess.check_output(
+                ["xprop", "-id", wid, prop],
+                stderr=subprocess.DEVNULL, timeout=3,
+            ).decode("utf-8", errors="replace")
+            if "=" not in out:
+                continue
+            value = out.split("=", 1)[1].strip()
+            if value.startswith('"') and value.endswith('"') and len(value) >= 2:
+                value = value[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+            if value:
+                return value
+        return None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
 # --------------------------------------------------------------------------
 # Sound
 # --------------------------------------------------------------------------

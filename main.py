@@ -231,6 +231,7 @@ from clients.mp_original import (
     is_tournament_finished,
     is_search_in_progress,
     cancel_active_seek,
+    ensure_browser_on_site,
 )
 
 
@@ -1020,6 +1021,17 @@ if args.debug or args.offline:
 
 # Get the logger for game start/end tracking
 session_logger = get_logger()
+
+# The calibration profile's site decides both behaviour and which site the
+# browser must be on. Make the visible page follow the profile before any
+# lobby/game detection runs (navigates via the address bar if needed).
+if not args.offline:
+    try:
+        ensure_browser_on_site()
+    except Exception as _site_exc:
+        session_logger.client_warn(
+            f"Could not verify/switch browser to the profile's site: {_site_exc}"
+        )
 
 # When launched from the Control Center GUI, listen for zero-latency live
 # behaviour-param updates on stdin (blocking daemon thread, no move-loop overhead).

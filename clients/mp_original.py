@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 from common.custom_cursor import CustomCursor
-from common.platform_compat import is_capslock_on, play_sound
+from common.platform_compat import active_window_title, is_capslock_on, play_sound
 from common.game_history import record_completed_game
 
 from engine import Engine
@@ -46,7 +46,12 @@ from chessimage.image_scrape_utils import (SCREEN_CAPTURE, START_X, START_Y, STE
 # Site behaviour (game lifecycle) is chosen by the active calibration
 # profile's "site" field, so which site we are playing on is separate from
 # which screen the coordinates were measured on. See docs/site-abstraction.md.
-from sites import SiteActions, get_site_for_config
+from sites import (
+    SiteActions,
+    get_site_for_config,
+    site_from_window_title,
+    site_url_for,
+)
 
 SITE = get_site_for_config()
 
@@ -506,6 +511,48 @@ def navigate_browser_url(url, address_bar_pos=(520, 56)):
     pyautogui.write(str(url), interval=float(np.random.uniform(0.018, 0.035)))
     time.sleep(0.12)
     pyautogui.press("enter")
+
+
+def ensure_browser_on_site(timeout=15.0):
+    """Make the browser display the site bound to the active calibration profile.
+
+    The profile's ``calibration_info.site`` already selects the behaviour layer
+    (``SITE``); this makes the visible page follow the same attribute. If the
+    active window title shows the other site -- or cannot be identified at all
+    -- the profile's home URL is typed into the address bar and Enter pressed,
+    then the title is polled until the expected site is visible.
+
+    Returns True when the browser is on the expected site, else False.
+    """
+    global LOG
+    desired = getattr(SITE, "name", None) or "lichess"
+    url = site_url_for(desired)
+    title = active_window_title()
+    current = site_from_window_title(title)
+    if current == desired:
+        LOG += "Browser already on site {} ({}). \n".format(desired, title or "unknown title")
+        write_log()
+        return True
+    if is_capslock_on():
+        LOG += "Tried to switch browser to {} but failed as caps lock is on. \n".format(desired)
+        write_log()
+        return False
+    LOG += "Browser is on {} (title={!r}); navigating to {} for profile site {}. \n".format(
+        current or "unknown site", title, url, desired)
+    write_log()
+    navigate_browser_url(url)
+    deadline = time.time() + float(timeout)
+    while time.time() < deadline:
+        time.sleep(0.5)
+        title = active_window_title()
+        if site_from_window_title(title) == desired:
+            LOG += "Browser switched to site {} ({}). \n".format(desired, title)
+            write_log()
+            return True
+    LOG += "WARNING: Browser did not show site {} within {}s after navigating to {} (title={!r}). \n".format(
+        desired, timeout, url, title)
+    write_log()
+    return False
 
 
 def scrape_move_change(side):

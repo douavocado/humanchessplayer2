@@ -190,6 +190,7 @@ CLOCK_TICK_MAX_DROP = 6
 
 class ChessComSite(Site):
     name = "chess_com"
+    home_url = "https://www.chess.com/play/online"
 
     # The clock never moves between game states, so clock position cannot be
     # used to infer that a game has started or ended. There is exactly one
